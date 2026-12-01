@@ -1112,6 +1112,25 @@ class AudioRecorder(QObject):
             self._last_system_speech_at = now
             self._system_ever_active = True
 
+    def _record_scaled_lane_energy(
+        self,
+        roles: list[str],
+        scaled_tracks: list[np.ndarray],
+        audible_indices: set[int],
+    ) -> None:
+        mic_energy = 0.0
+        system_energy = 0.0
+        for index, (role, track) in enumerate(zip(roles, scaled_tracks, strict=True)):
+            if index not in audible_indices or track.size == 0:
+                continue
+            energy = float(np.dot(track, track))
+            if role == "system":
+                system_energy += energy
+            else:
+                mic_energy += energy
+        self._block_mic_energy = mic_energy
+        self._block_system_energy = system_energy
+
     def _mix_balanced_tracks(
         self,
         tracks: list[np.ndarray],
@@ -1120,10 +1139,13 @@ class AudioRecorder(QObject):
         take: int,
     ) -> np.ndarray:
         if not tracks:
+            self._block_mic_energy = 0.0
+            self._block_system_energy = 0.0
             return np.zeros(take, dtype=np.float32)
         audible = [
             index for index, track in enumerate(tracks) if rms_volume(track) >= _DIGITAL_SILENCE_RMS
         ]
+        audible_set = set(audible)
         if len(tracks) == 1:
             role = mix_roles[0]
             only = (
@@ -1133,13 +1155,16 @@ class AudioRecorder(QObject):
             )
             if only.size < take:
                 only = np.concatenate([only, np.zeros(take - only.size, dtype=np.float32)])
+            self._record_scaled_lane_energy([role], [only], {0} if audible else set())
             return only
         if len(audible) == 1:
             # The only lane with sound is not balanced against a silent one.
             index = audible[0]
-            only = self._glide_lane_gain(mix_roles[index], tracks[index], 1.0)
+            role = mix_roles[index]
+            only = self._glide_lane_gain(role, tracks[index], 1.0)
             if only.size < take:
                 only = np.concatenate([only, np.zeros(take - only.size, dtype=np.float32)])
+            self._record_scaled_lane_energy([role], [only], {0})
             return only
         if self._balancer is not None and len(gains) == len(tracks):
             if not audible:
@@ -1151,12 +1176,21 @@ class AudioRecorder(QObject):
                     self._glide_lane_gain(role, track, 1.0) if role in self._lane_gains else track
                     for role, track in zip(mix_roles, tracks, strict=True)
                 ]
+                self._block_mic_energy = 0.0
+                self._block_system_energy = 0.0
             else:
                 scaled = [
                     self._glide_lane_gain(role, track, gain)
                     for role, track, gain in zip(mix_roles, tracks, gains, strict=True)
                 ]
+                self._record_scaled_lane_energy(mix_roles, scaled, audible_set)
             return mix_to_mono(scaled, TARGET_SAMPLE_RATE, gains=[1.0] * len(scaled))
+        non_empty = sum(1 for track in tracks if track is not None and track.size > 0)
+        scale = 1.0 / non_empty if non_empty > 0 else 1.0
+        scaled_unbalanced = [
+            track * np.float32(scale) if scale != 1.0 else track for track in tracks
+        ]
+        self._record_scaled_lane_energy(mix_roles, scaled_unbalanced, audible_set)
         return mix_to_mono(tracks, TARGET_SAMPLE_RATE)
 
     def _drain_mixed_mono(self, final: bool = False) -> Optional[np.ndarray]:
@@ -1178,22 +1212,13 @@ class AudioRecorder(QObject):
         tracks: list[np.ndarray] = []
         mix_roles: list[str] = []
         gains: list[float] = []
-        mic_energy = 0.0
-        system_energy = 0.0
         for role, track in lane_tracks:
             if role not in populated_roles:
                 continue
-            energy = float(np.dot(track, track))
-            if role == "system":
-                system_energy += energy
-            else:
-                mic_energy += energy
             tracks.append(track)
             mix_roles.append(role)
             if self._balancer is not None:
                 gains.append(self._balancer.observe(role, track))
-        self._block_mic_energy = mic_energy
-        self._block_system_energy = system_energy
         return self._mix_balanced_tracks(tracks, mix_roles, gains, take)
 
     def _glide_lane_gain(self, role: str, track: np.ndarray, target: float) -> np.ndarray:
@@ -1804,7 +1829,11 @@ class AudioRecorder(QObject):
         if self._stream_anchor_ms and bounds is not None and bounds[1] - bounds[0] == segment.size:
             self._segment_captured_at = self._stream_anchor_ms + int(bounds[0] * 1000 / TARGET_SAMPLE_RATE)
         if self._boundary_buffer is not None and bounds is not None:
-            acoustics = (getattr(segment, "noise_floor", None), float(getattr(segment, "quiet_level", 0.0)))
+            acoustics = (
+                getattr(segment, "noise_floor", None),
+                float(getattr(segment, "quiet_level", 0.0)),
+                getattr(segment, "lane_energy", None),
+            )
             self._boundary_buffer.capture(
                 segment,
                 bounds,
@@ -1830,7 +1859,12 @@ class AudioRecorder(QObject):
         for audio, metadata in self._boundary_buffer.release(ending=ending):
             self._segment_route, self._segment_captured_at, self._segment_target, acoustics = metadata[:4]
             self._segment_target_snapshot = metadata[4] if len(metadata) > 4 else None
-            audio = attach_segment_acoustics(audio, noise_floor=acoustics[0], quiet_level=acoustics[1])
+            audio = attach_segment_acoustics(
+                audio,
+                noise_floor=acoustics[0],
+                quiet_level=acoustics[1],
+                lane_energy=acoustics[2] if len(acoustics) > 2 else None,
+            )
             self._segment_route_reliable = False
             self._emit_segment_ready(audio)
             released += 1

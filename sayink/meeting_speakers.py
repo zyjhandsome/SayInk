@@ -22,6 +22,7 @@ from sayink.speaker_session import SpeakerSession
 MAX_PROFILE_SAMPLES = 12
 MAX_RECENT_OBSERVATIONS = 512
 MAX_RETAINED_TURNS = 2048
+MAX_PENDING_CROSS_ROUTE = 8
 MATCH_MARGIN = 0.08
 
 
@@ -71,7 +72,27 @@ class _Profile:
         return max((float(sample @ vector) for sample in self.samples.values()), default=-1.0)
 
     def confirmed_score(self, vector: np.ndarray) -> float:
-        return max((float(self.samples[key] @ vector) for key in self.confirmed), default=-1.0)
+        return max((float(self.samples[key] @ vector) for key in self.confirmed if key in self.samples), default=-1.0)
+
+    def centroid(self) -> np.ndarray | None:
+        if not self.samples:
+            return None
+        stacked = np.stack(list(self.samples.values()), axis=0)
+        return _unit(np.mean(stacked, axis=0))
+
+    def can_absorb(self, vector: np.ndarray, *, centroid_floor: float, anchor_floor: float) -> bool:
+        """Prevent gradual single-linkage bridge drift once a profile has >=2 samples."""
+        if len(self.samples) < 2:
+            return True
+        if self.confirmed and self.confirmed_score(vector) >= centroid_floor:
+            return True
+        center = self.centroid()
+        if center is not None and float(center @ vector) < centroid_floor:
+            return False
+        anchor = next(iter(self.samples.values()), None)
+        if anchor is not None and float(anchor @ vector) < anchor_floor:
+            return False
+        return True
 
     def add(self, key: int, vector: np.ndarray, *, confirmed: bool = False) -> None:
         self.samples[key] = vector.copy()
@@ -116,6 +137,7 @@ class MeetingSpeakerSession(SpeakerSession):
         self._max_turns: int | None = None if max_turns is None else max(1, int(max_turns))
         self._profiles: dict[int, _Profile] = {}
         self._observations: OrderedDict[int, _Observation] = OrderedDict()
+        self._pending_cross_route: dict[str, list[tuple[int, np.ndarray]]] = {}
         self._turns: list[TurnObservation] = []
         self._turn_index: dict[int, int] = {}
         self._serial = 0
@@ -188,6 +210,7 @@ class MeetingSpeakerSession(SpeakerSession):
             self.turn_context.reset()
             self._profiles.clear()
             self._observations.clear()
+            self._pending_cross_route.clear()
             self._turns.clear()
             self._turn_index.clear()
             self._serial = 0
@@ -270,7 +293,7 @@ class MeetingSpeakerSession(SpeakerSession):
             route = route if route in ("mic", "system") else ""
             self._serial += 1
             key = int(sample_key) if sample_key is not None else -self._serial
-            speaker_id, train = self._choose(vector, route, start_ms, learnable)
+            speaker_id, train = self._choose(vector, route, start_ms, learnable, key=key)
             if train and vector is not None:
                 profile = self._profiles.setdefault(speaker_id, _Profile(speaker_id, route))
                 profile.add(key, vector)
@@ -298,56 +321,154 @@ class MeetingSpeakerSession(SpeakerSession):
             self._last_end_ms = int(end_ms or start_ms or 0)
             return speaker_id
 
-    def _choose(self, vector, route, start_ms, learnable) -> tuple[int, bool]:
+    def _effective_score(self, raw_score: float, profile: _Profile, route: str) -> float:
+        penalty = max(0.0, self._route_threshold(profile, route) - self._threshold)
+        return raw_score - penalty
+
+    def _can_train_profile(self, profile: _Profile, vector: np.ndarray, route: str, raw_score: float, learnable: bool) -> bool:
+        if not learnable or self._cross_route(profile, route):
+            return False
+        if raw_score < self._threshold + self._margin / 2:
+            return False
+        centroid_floor = max(0.0, self._threshold - self._margin)
+        anchor_floor = (
+            self._sticky_threshold
+            if self._sticky_threshold is not None
+            else max(0.0, self._threshold - 2 * self._margin)
+        )
+        return profile.can_absorb(vector, centroid_floor=centroid_floor, anchor_floor=anchor_floor)
+
+    def _promote_or_buffer_cross_route(self, key: int, vector: np.ndarray, route: str) -> tuple[int, bool]:
+        """Single weak cross-route hit abstains; recurring consistent clear voice on that route founds its own identity."""
+        if not route:
+            return 0, False
+        bucket = self._pending_cross_route.setdefault(route, [])
+        cohesion_bar = max(0.72, min(0.92, self._threshold + 0.12))
+        match_idx = next(
+            (
+                idx
+                for idx in range(len(bucket) - 1, -1, -1)
+                if bucket[idx][1].size == vector.size and float(bucket[idx][1] @ vector) >= cohesion_bar
+            ),
+            None,
+        )
+        if match_idx is not None:
+            if len(self._profiles) >= self._max_speakers:
+                return 0, False
+            prev_key, prev_vec = bucket.pop(match_idx)
+            new_sid = self.reserve_speaker_id()
+            profile = self._profiles.setdefault(new_sid, _Profile(new_sid, route))
+            profile.add(prev_key, prev_vec)
+            prev_obs = self._observations.get(prev_key)
+            if prev_obs is not None:
+                prev_obs.speaker_id = new_sid
+            prev_turn_idx = self._turn_index.get(prev_key)
+            if prev_turn_idx is not None and 0 <= prev_turn_idx < len(self._turns):
+                t = self._turns[prev_turn_idx]
+                self._turns[prev_turn_idx] = TurnObservation(
+                    t.key, new_sid, t.vector, t.duration_ms, t.learnable, t.route
+                )
+            return new_sid, True
+        bucket.append((key, vector.copy()))
+        if len(bucket) > MAX_PENDING_CROSS_ROUTE:
+            del bucket[:-MAX_PENDING_CROSS_ROUTE]
+        return 0, False
+
+    def _choose(self, vector, route, start_ms, learnable, *, key: int = -1) -> tuple[int, bool]:
         if vector is None:
             return 0, False
         # A capture lane is evidence about the recording, not an identity.
         # Consider all profiles so switching inputs cannot force an identical
         # voice into a new group, and conflicting lanes still compete.
-        ranked = sorted(((p.score(vector), p) for p in self._profiles.values()
-                         if self._cross_route_matching or not self._cross_route(p, route)),
-                        key=lambda item: item[0], reverse=True)
-        best, profile = ranked[0] if ranked else (-1.0, None)
-        confirmed = sorted(((p.confirmed_score(vector), p) for _score, p in ranked),
-                           key=lambda item: item[0], reverse=True)
+        candidates = [
+            (p.score(vector), p)
+            for p in self._profiles.values()
+            if self._cross_route_matching or not self._cross_route(p, route)
+        ]
+        raw_best = max((s for s, _p in candidates), default=-1.0)
+        confirmed = sorted(
+            ((p.confirmed_score(vector), p) for _score, p in candidates),
+            key=lambda item: item[0],
+            reverse=True,
+        )
         if confirmed:
             confirmed_best, confirmed_profile = confirmed[0]
             confirmed_next = confirmed[1][0] if len(confirmed) > 1 else -1.0
-            required = max(self._threshold + self._margin,
-                           self._route_threshold(confirmed_profile, route))
-            if (confirmed_best >= required
-                    and confirmed_best - confirmed_next >= self._margin
-                    and confirmed_best >= best - self._margin / 2):
-                # Clear manual evidence takes precedence over a duplicate
-                # automatic group. Conflicting manual samples still abstain.
-                return confirmed_profile.speaker_id, bool(learnable and not self._cross_route(confirmed_profile, route))
-        runner_up = ranked[1][0] if len(ranked) > 1 else -1.0
-        margin = best - runner_up
-        required = max(self._threshold + (0.0 if learnable else self._margin),
-                       self._route_threshold(profile, route))
+            required = max(
+                self._threshold + self._margin,
+                self._route_threshold(confirmed_profile, route),
+            )
+            if confirmed_best >= required:
+                if len(confirmed) > 1:
+                    next_req = max(
+                        self._threshold + self._margin,
+                        self._route_threshold(confirmed[1][1], route),
+                    )
+                    if confirmed_next >= next_req and confirmed_best - confirmed_next < self._margin:
+                        return 0, False
+                if confirmed_best - confirmed_next >= self._margin and confirmed_best >= raw_best - self._margin / 2:
+                    # Clear manual evidence takes precedence over a duplicate
+                    # automatic group. Conflicting manual samples still abstain.
+                    return confirmed_profile.speaker_id, bool(
+                        learnable and not self._cross_route(confirmed_profile, route)
+                    )
+
+        eff_ranked = sorted(
+            ((self._effective_score(raw, p, route), raw, p) for raw, p in candidates),
+            key=lambda item: (item[0], item[1]),
+            reverse=True,
+        )
+        eff_best, best, profile = eff_ranked[0] if eff_ranked else (-1.0, -1.0, None)
+        eff_runner_up = eff_ranked[1][0] if len(eff_ranked) > 1 else -1.0
+        eff_margin = eff_best - eff_runner_up
+        required = max(
+            self._threshold + (0.0 if learnable else self._margin),
+            self._route_threshold(profile, route),
+        )
         if profile is not None and best >= required:
-            if margin < self._margin:
+            if eff_margin < self._margin:
                 return 0, False
             # Cross-lane recognition alone does not teach a new recording
             # condition. A saved manual correction can explicitly link it.
-            return profile.speaker_id, bool(learnable and not self._cross_route(profile, route)
-                                            and best >= self._threshold + self._margin / 2)
+            return profile.speaker_id, self._can_train_profile(profile, vector, route, best, learnable)
         if not learnable:
             return 0, False
+
+        # Same-route continuity check runs before cross-route abstention so an
+        # active speaker continuing within sticky_gap_ms is not interrupted.
+        last_prof = self._profiles.get(self._last_id)
+        if (
+            last_prof is not None
+            and not self._cross_route(last_prof, route)
+            and self._sticky_threshold is not None
+            and start_ms
+            and self._last_end_ms
+            and 0 <= start_ms - self._last_end_ms <= self._sticky_gap_ms
+            and len(last_prof.samples) >= 2
+        ):
+            last_score = last_prof.score(vector)
+            other_eff = max((es for es, _rs, p in eff_ranked if p.speaker_id != self._last_id), default=-1.0)
+            if last_score >= self._sticky_threshold and last_score - other_eff >= self._margin:
+                return last_prof.speaker_id, False
+
+        # Only abstain on a cross-route candidate when it actually clears the
+        # single-lane match threshold (never down in the [sticky, threshold)
+        # band where distinct headphone/VoIP speakers routinely land); promote
+        # once that voice recurs consistently on its own route.
+        best_cross_raw, best_cross_prof = max(
+            ((raw, p) for raw, p in candidates if self._cross_route(p, route)),
+            key=lambda item: item[0],
+            default=(-1.0, None),
+        )
+        if (
+            best_cross_prof is not None
+            and self._threshold <= best_cross_raw < self._route_threshold(best_cross_prof, route)
+        ):
+            return self._promote_or_buffer_cross_route(key, vector, route)
+
         uncertain_floor = self._sticky_threshold if self._sticky_threshold is not None else self._threshold - self._margin
-        if self._cross_route(profile, route) and best >= uncertain_floor:
+        if eff_runner_up >= uncertain_floor and eff_margin < self._margin:
             return 0, False
-        if runner_up >= uncertain_floor and margin < self._margin:
-            return 0, False
-        # Here ``best`` is below the threshold: a same-route match above it
-        # returned earlier, and a cross-route one was caught by the floor.
-        if (profile is not None and profile.speaker_id == self._last_id
-                and not self._cross_route(profile, route)
-                and self._sticky_threshold is not None and start_ms and self._last_end_ms
-                and 0 <= start_ms - self._last_end_ms <= self._sticky_gap_ms
-                and best >= self._sticky_threshold and margin >= self._margin
-                and len(profile.samples) >= 2):
-            return profile.speaker_id, False
         if len(self._profiles) >= self._max_speakers:
             return 0, False
         return self.reserve_speaker_id(), True
@@ -372,6 +493,8 @@ class MeetingSpeakerSession(SpeakerSession):
             observation = self._observations.get(key)
             if observation is None or speaker_id <= 0:
                 return False
+            for bucket in self._pending_cross_route.values():
+                bucket[:] = [(k, v) for k, v in bucket if k != key]
             for sid, profile in list(self._profiles.items()):
                 profile.samples.pop(key, None)
                 profile.confirmed.discard(key)
@@ -403,3 +526,121 @@ class MeetingSpeakerSession(SpeakerSession):
             self._evict_observations()
             self._next_id = max(self._next_id, speaker_id + 1)
             return True
+
+    def apply_reassignments(
+        self,
+        assignments: dict[int, int],
+        *,
+        protected_ids: set[int] | None = None,
+        locked_keys: set[int] | None = None,
+    ) -> int:
+        """Synchronize live turn/observation speaker IDs and rebuild purified profiles."""
+        if not assignments:
+            return 0
+        protected = {int(x) for x in (protected_ids or ()) if int(x) > 0}
+        locked = {int(k) for k in (locked_keys or ())}
+        with self._lock:
+            prev_confirmed = {
+                int(k)
+                for prof in self._profiles.values()
+                for k in prof.confirmed
+            }
+            preserved_protected = {
+                int(sid): prof
+                for sid, prof in self._profiles.items()
+                if int(sid) in protected
+            }
+            changed = 0
+            max_sid = 0
+            resolved_keys: set[int] = set()
+            new_turns: list[TurnObservation] = []
+            for turn in self._turns:
+                key = int(turn.key)
+                cur_sid = int(turn.speaker_id)
+                if (
+                    key >= 0
+                    and key in assignments
+                    and key not in locked
+                    and cur_sid not in protected
+                ):
+                    new_sid = int(assignments[key])
+                else:
+                    new_sid = cur_sid
+                if new_sid > max_sid:
+                    max_sid = new_sid
+                if new_sid > 0:
+                    resolved_keys.add(key)
+                if new_sid != cur_sid:
+                    changed += 1
+                    turn = TurnObservation(
+                        key,
+                        new_sid,
+                        turn.vector,
+                        turn.duration_ms,
+                        turn.learnable,
+                        turn.route,
+                    )
+                new_turns.append(turn)
+
+            for raw_key, raw_sid in assignments.items():
+                key = int(raw_key)
+                if key < 0 or key in locked:
+                    continue
+                obs = self._observations.get(key)
+                if obs is None or int(obs.speaker_id) in protected:
+                    continue
+                target_sid = int(raw_sid)
+                if target_sid > max_sid:
+                    max_sid = target_sid
+                if target_sid > 0:
+                    resolved_keys.add(key)
+                if obs.speaker_id != target_sid:
+                    if key not in self._turn_index:
+                        changed += 1
+                    obs.speaker_id = target_sid
+
+            self._turns = new_turns
+            self._turn_index = {int(t.key): idx for idx, t in enumerate(self._turns)}
+            if self._turns and int(self._turns[-1].key) >= 0:
+                self._last_id = int(self._turns[-1].speaker_id)
+            if max_sid > 0:
+                self._next_id = max(self._next_id, max_sid + 1)
+            if resolved_keys:
+                for bucket in self._pending_cross_route.values():
+                    bucket[:] = [(k, v) for k, v in bucket if k not in resolved_keys]
+
+            rebuilt: dict[int, _Profile] = {}
+            cross_confirmed: set[int] = set()
+            source_rows = (
+                [
+                    (int(t.key), int(t.speaker_id), t.vector, bool(t.learnable), str(t.route or ""))
+                    for t in self._turns
+                ]
+                if self._turns
+                else [
+                    (int(k), int(obs.speaker_id), obs.vector, bool(obs.learnable), str(obs.route or ""))
+                    for k, obs in self._observations.items()
+                ]
+            )
+            for key, sid, vec, learnable, route in source_rows:
+                is_conf = key in prev_confirmed
+                if sid <= 0 or vec is None or not (learnable or is_conf):
+                    continue
+                prof = rebuilt.get(sid)
+                if prof is None:
+                    prof = _Profile(sid, route)
+                    rebuilt[sid] = prof
+                elif not prof.route and route and sid not in cross_confirmed:
+                    prof.route = route
+                elif prof.route and route and prof.route != route:
+                    if is_conf:
+                        prof.route = ""
+                        cross_confirmed.add(sid)
+                    else:
+                        continue
+                prof.add(key, vec, confirmed=is_conf)
+            for sid, old_prof in preserved_protected.items():
+                if sid not in rebuilt:
+                    rebuilt[sid] = old_prof
+            self._profiles = rebuilt
+            return changed

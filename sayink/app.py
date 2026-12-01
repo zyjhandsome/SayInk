@@ -65,6 +65,7 @@ from sayink.speech_recognizer import (
 
 _ORIG_HAS_RAM_FOR_WARM_SWAP = has_ram_for_warm_swap
 from sayink.recognition_settings import RecognitionSettings, aux_model_path
+import sayink.vad_segmenter as _vad_mod
 from sayink.vad_segmenter import SILENCE_HOLD_SEC, VAD_SILERO
 from sayink.history_store import HistoryStore, HistoryStore as _RealHistoryStore, SegmentRecord
 from sayink.meeting_session import (
@@ -2879,6 +2880,11 @@ class App(QObject):
             self._config, context.source, trigger_mode=TRIGGER_MODE_CONTINUOUS,
         )
 
+    def _turn_detector_route(self, context: _SegmentContext, route: str) -> str:
+        if context.source == "mixed" and not context.route_reliable:
+            return "mixed"
+        return f"{context.source}:{route}"
+
     def _begin_transcription(
         self,
         audio: np.ndarray,
@@ -2927,8 +2933,12 @@ class App(QObject):
         elif context is not None and context.recognized_text is not None:
             self._on_final_result(context.recognized_text)
         elif analyze_turns:
-            analyzer = SpeakerTurnDetector(context.embed, context=getattr(context.speakers, "turn_context", None),
-                                           start_ms=context.captured_at, route=f"{context.source}:{route}")
+            analyzer = SpeakerTurnDetector(
+                context.embed,
+                context=getattr(context.speakers, "turn_context", None),
+                start_ms=context.captured_at,
+                route=self._turn_detector_route(context, route),
+            )
             self._recognizer.transcribe_final(audio, retry_empty=True, turn_analyzer=analyzer)
         else:
             # All three modes use the same bounded empty-result retry. Hold
@@ -2970,19 +2980,31 @@ class App(QObject):
                 self._current_seq += extra
         prepared = []
         pending_rec = self._output_pipeline().pending_record
-        route = pending_rec.speaker_route if pending_rec is not None else ""
-        if len(turns) > 1 and context.source == "mixed" and not context.route_reliable:
+        default_route = pending_rec.speaker_route if pending_rec is not None else ""
+        infer_turn_route = len(turns) > 1 and context.source == "mixed" and not context.route_reliable
+        slice_dominant_route = (
+            getattr(_vad_mod, "slice_dominant_route", None) if infer_turn_route else None
+        )
+        if infer_turn_route:
             # A dominant lane for the whole chunk does not identify each
-            # individual turn. A lane that was captured on its own keeps
-            # its route when the turn detector splits that lane.
-            route = ""
+            # individual turn; resolve each sub-slice from per-block lane
+            # energy when available, else leave route empty.
+            default_route = ""
         for index, turn in enumerate(turns):
+            turn_route = default_route
+            if callable(slice_dominant_route):
+                try:
+                    candidate_route = slice_dominant_route(audio, int(turn.start), int(turn.stop))
+                except Exception:
+                    candidate_route = ""
+                if candidate_route in ("mic", "system"):
+                    turn_route = candidate_route
             turn_context = replace(
                 context, seq=context.seq + index,
                 captured_at=context.captured_at + turn.start * 1000 // TARGET_SAMPLE_RATE if context.captured_at else 0,
                 recognized_text=turn.text, speaker_vector=turn.embedding, speaker_learnable=turn.learnable,
             )
-            prepared.append(_QueuedSegment(audio[turn.start:turn.stop], route, turn_context))
+            prepared.append(_QueuedSegment(audio[turn.start:turn.stop], turn_route, turn_context))
         self._segment_queue[0:0] = prepared[1:]
         first = prepared[0]
         self._begin_transcription(first.audio, route=first.route, context=first.context)
@@ -3421,8 +3443,12 @@ class App(QObject):
             not self._continuous_diarization_unused(context)
             and getattr(context.embed, "supports_turn_detection", False) is True
         ):
-            analyzer = SpeakerTurnDetector(context.embed, context=getattr(context.speakers, "turn_context", None),
-                                            start_ms=context.captured_at, route=f"{context.source}:{segment.route}")
+            analyzer = SpeakerTurnDetector(
+                context.embed,
+                context=getattr(context.speakers, "turn_context", None),
+                start_ms=context.captured_at,
+                route=self._turn_detector_route(context, segment.route),
+            )
         segment.prefetch_attempted = True
         self._prefetch_segment = segment
 

@@ -149,3 +149,65 @@ def test_late_batch_after_exit_does_not_create_records_or_shift_queue_ids():
         app._exit_started = True
         app._on_speaker_turn_result(batch())
         assert _enqueued_records(h["history"]) == [] and app._current_seq == before
+
+
+def test_mixed_single_stream_uses_unified_turn_detector_route_in_live_and_prefetch():
+    with app_harness() as h:
+        app = h["app"]
+        _start(app, h, input_source="mixed")
+        h["recorder"].input_source = "mixed"
+        h["recognizer"].supports_prefetch = True
+
+        first = make_context(app, 10_000)
+        assert not first.route_reliable
+        app._begin_transcription(np.full(16000, 0.1, dtype=np.float32), route="mic", context=first)
+        live_analyzer = h["recognizer"].transcribe_final.call_args.kwargs["turn_analyzer"]
+        assert live_analyzer._route == "mixed"
+
+        second = make_context(app, 12_000)
+        assert not second.route_reliable
+        app._enqueue_audio(np.full(16000, 0.1, dtype=np.float32), "system", context=second)
+        app._is_transcribing = False
+        app._output_pipeline()._stage = "polishing"
+        app._prefetch_next_segment()
+        prefetch_analyzer = h["recognizer"].prefetch_final.call_args.kwargs["turn_analyzer"]
+        assert prefetch_analyzer._route == "mixed"
+
+        # Separate-lane capture (route_reliable=True) keeps distinct lane routes.
+        reliable_ctx = make_context(app, 14_000)
+        reliable_ctx.route_reliable = True
+        assert app._turn_detector_route(reliable_ctx, "mic") == "mixed:mic"
+        assert app._turn_detector_route(reliable_ctx, "system") == "mixed:system"
+
+
+def test_mixed_split_turns_resolve_per_slice_dominant_route_when_available():
+    with app_harness({"history.enabled": False}) as h:
+        app = h["app"]
+        _start(app, h, input_source="mixed")
+        h["recorder"].input_source = "mixed"
+        first = make_context(app, 10_000)
+        audio = np.full(48000, 0.1, dtype=np.float32)
+        app._begin_transcription(audio, route="mic", context=first)
+
+        seen_slices: list[tuple[int, int]] = []
+
+        def fake_slice_route(arr, start: int, stop: int) -> str:
+            assert arr is audio
+            seen_slices.append((start, stop))
+            return {
+                (0, 16000): "mic",
+                (16000, 32000): "system",
+                (32000, 48000): "",
+            }[(start, stop)]
+
+        with (
+            patch("sayink.vad_segmenter.slice_dominant_route", fake_slice_route, create=True),
+            patch("sayink.app.QTimer.singleShot"),
+        ):
+            app._on_speaker_turn_result(batch())
+            app._pump_segment_queue()
+            app._pump_segment_queue()
+
+        assert seen_slices == [(0, 16000), (16000, 32000), (32000, 48000)]
+        records = _enqueued_records(h["history"])
+        assert [r.speaker_route for r in records] == ["mic", "system", ""]

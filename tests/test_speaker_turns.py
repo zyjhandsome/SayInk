@@ -615,3 +615,180 @@ class TestOnDemandActivityGuardrail:
         assert emb.activity_guard == "guard-instance"
         assert emb.activity_mode == se.ACTIVITY_MODE_ON_DEMAND
         assert seen_paths == [activity_file]
+
+
+class TestShortHandoffGuardrail:
+    """1.6s-2.8s clips must block blended A+B profile pollution while keeping stable single speakers learnable."""
+
+    @pytest.mark.parametrize(
+        "clip",
+        [
+            np.concatenate([voice(1, 0.8), voice(2, 0.8)]),
+            np.concatenate([voice(1, 1.1), voice(2, 1.1)]),
+            np.concatenate([voice(1, 0.9), np.zeros(int(0.35 * RATE), dtype=np.float32), voice(2, 1.0)]),
+            np.concatenate([voice(1, 0.9), voice(2, 1.7)]),
+        ],
+        ids=["1.6s-tight", "2.2s-even", "2.25s-with-gap", "2.6s-asymmetric"],
+    )
+    def test_short_two_speaker_handoff_marks_turn_unlearnable_and_protects_profiles(self, clip):
+        from sayink.meeting_speakers import MeetingSpeakerSession
+
+        model = Embedder()
+        turns = SpeakerTurnDetector(model)(clip)
+        assert [(t.start, t.stop) for t in turns] == [(0, len(clip))]
+        assert not turns[0].learnable
+
+        session = MeetingSpeakerSession(threshold=0.55, margin=0.08, keep_history=True)
+        assert session.assign(model(voice(1, 3.2)), sample_key=1, learnable=True) == 1
+        session.assign(turns[0].embedding, sample_key=2, learnable=turns[0].learnable)
+        # Speaker 2 arriving cleanly next must open Speaker 2 rather than matching a polluted Speaker 1 profile.
+        assert session.assign(model(voice(2, 3.2)), sample_key=3, learnable=True) == 2
+
+    @pytest.mark.parametrize(
+        "clip",
+        [
+            voice(1, 1.65),
+            voice(1, 2.4),
+            np.concatenate([voice(1, 1.4), np.zeros(int(0.8 * RATE), dtype=np.float32)]),
+        ],
+        ids=["1.65s-clean", "2.4s-clean", "2.2s-trailing-silence"],
+    )
+    def test_short_single_speaker_utterance_remains_learnable_without_guard_overhead(self, clip):
+        class CountingGuard:
+            def __init__(self):
+                self.calls = 0
+
+            def analyze(self, _audio, **_kwargs):
+                self.calls += 1
+                return ActivityEvidence()
+
+        model = Embedder()
+        guard = model.activity_guard = CountingGuard()
+        det = SpeakerTurnDetector(model)
+        turns = det(clip)
+        assert [(t.start, t.stop) for t in turns] == [(0, len(clip))]
+        assert turns[0].learnable
+        assert guard.calls == 0 and det.activity_checks == 0
+
+    def test_short_handoff_triggers_on_demand_guard_and_stays_unlearnable_even_if_guard_approves(self):
+        class SafeGuard:
+            def __init__(self):
+                self.calls = 0
+
+            def analyze(self, _audio, **_kwargs):
+                self.calls += 1
+                return ActivityEvidence()
+
+        model = Embedder()
+        guard = model.activity_guard = SafeGuard()
+        clip = np.concatenate([voice(1, 1.0), voice(2, 1.2)])
+        det = SpeakerTurnDetector(model)
+        turns = det(clip)
+        assert guard.calls == 1 and det.activity_checks == 1
+        assert len(turns) == 1 and not turns[0].learnable
+
+
+class TestBalancedLaneRouteAndSliceRoute:
+    """Per-block post-balancer lane energy survives segmentation and resolves per-turn routes."""
+
+    def test_segmenter_attaches_lane_energy_and_slice_dominant_route_resolves_subturns(self):
+        from sayink.vad_segmenter import SpeechSegmenter, slice_dominant_route
+
+        seg = SpeechSegmenter(
+            speech_threshold=0.002,
+            silence_hold_sec=0.4,
+            min_speech_sec=0.2,
+            pre_roll_sec=0.0,
+            short_speech_sec=0.0,
+            trailing_silence_keep_sec=0.2,
+            adaptive=False,
+        )
+        block_len = 1600
+        # 3.2s user on mic followed immediately by 3.2s remote party on system, then 0.5s silence.
+        for _ in range(32):
+            assert seg.feed(voice(1, 0.1), mic_energy=1.0, system_energy=0.05) is None
+        for _ in range(32):
+            assert seg.feed(voice(2, 0.1), mic_energy=0.05, system_energy=1.0) is None
+        emitted = None
+        for _ in range(5):
+            piece = seg.feed(np.zeros(block_len, dtype=np.float32), mic_energy=0.0, system_energy=0.0)
+            if piece is not None:
+                emitted = piece
+        assert emitted is not None
+        # Overall 1:1 energy has no 3x winner, so segment-level route is empty.
+        assert seg.last_route == ""
+        lane_energy = getattr(emitted, "lane_energy", None)
+        assert lane_energy is not None
+        assert sum(c for c, _m, _s in lane_energy) == emitted.size
+
+        turns = SpeakerTurnDetector(Embedder())(emitted)
+        assert len(turns) == 2
+        assert slice_dominant_route(emitted, turns[0].start, turns[0].stop) == "mic"
+        assert slice_dominant_route(emitted, turns[1].start, turns[1].stop) == "system"
+
+    def test_flush_also_attaches_trimmed_lane_energy_and_handles_edge_queries(self):
+        from sayink.vad_segmenter import SpeechSegmenter, slice_dominant_route
+
+        seg = SpeechSegmenter(
+            speech_threshold=0.002,
+            pre_roll_sec=0.0,
+            trailing_silence_keep_sec=0.1,
+            adaptive=False,
+        )
+        seg.feed(voice(1, 0.5), mic_energy=5.0, system_energy=0.0)
+        seg.feed(voice(2, 0.5), mic_energy=0.0, system_energy=5.0)
+        seg.feed(np.zeros(int(0.4 * RATE), dtype=np.float32), mic_energy=9.0, system_energy=9.0)
+        flushed = seg.flush()
+        assert flushed is not None
+        assert sum(c for c, _m, _s in flushed.lane_energy) == flushed.size
+        assert slice_dominant_route(flushed, 0, int(0.5 * RATE)) == "mic"
+        assert slice_dominant_route(flushed, int(0.5 * RATE), int(1.0 * RATE)) == "system"
+        # Invalid or unannotated queries return empty string safely.
+        assert slice_dominant_route(flushed, 4000, 4000) == ""
+        assert slice_dominant_route(flushed, 8000, 2000) == ""
+        assert slice_dominant_route(np.zeros(8000, dtype=np.float32), 0, 8000) == ""
+
+    def test_audio_recorder_uses_post_balancer_scaled_energy_for_route_attribution(self):
+        from sayink.audio_devices import AudioDeviceInfo, StreamEndpoint
+        from sayink.audio_recorder import AudioRecorder, _CaptureLane
+        from sayink.vad_segmenter import slice_dominant_route
+
+        def make_lane(role):
+            dev = AudioDeviceInfo(0, f"Mock-{role}", "mock", RATE, 1, False, False)
+            return _CaptureLane(StreamEndpoint(role, dev, False))
+
+        rec = AudioRecorder()
+        rec.configure(input_source="mixed")
+        rec._segmenter._adaptive = False
+        mic = make_lane("microphone")
+        system = make_lane("system")
+        rec._lanes = [mic, system]
+
+        # Warm up LaneBalancer: loud local mic (0.15 -> gain ~0.333) and soft remote system (0.008 -> gain 4.0).
+        for _ in range(45):
+            mic.append_chunk(np.full(1600, 0.15, dtype=np.float32))
+            system.append_chunk(np.full(1600, 0.008, dtype=np.float32))
+            rec._drain_mixed_mono()
+        rec._segmenter.reset()
+
+        # Now remote party speaks softly (0.006 RMS; boosted x4 -> 0.024 in mix) while mic has
+        # mild room/breath noise (0.007 RMS > 0.006 raw, but attenuated x0.333 -> 0.0023 in mix).
+        emitted = None
+        for _ in range(12):
+            mic.append_chunk(np.full(1600, 0.007, dtype=np.float32))
+            system.append_chunk(np.full(1600, 0.006, dtype=np.float32))
+            mixed = rec._drain_mixed_mono()
+            assert rec._block_system_energy > rec._block_mic_energy * 10.0
+            rec._feed_segmenter(mixed)
+        # Digital silence (< 1e-4) contributes 0.0 route energy while closing the utterance.
+        for _ in range(18):
+            mic.append_chunk(np.full(1600, 2e-5, dtype=np.float32))
+            system.append_chunk(np.zeros(1600, dtype=np.float32))
+            mixed = rec._drain_mixed_mono()
+            assert rec._block_mic_energy == 0.0 and rec._block_system_energy == 0.0
+            out = rec._feed_segmenter(mixed)
+            if out is not None:
+                emitted = out
+        assert emitted is not None
+        assert rec._segmenter.last_route == "system"
+        assert slice_dominant_route(emitted, 0, emitted.size) == "system"

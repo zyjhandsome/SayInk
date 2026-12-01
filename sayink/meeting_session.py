@@ -363,6 +363,9 @@ def runs_on_this_machine(url: str) -> bool:
 
 
 _MAX_CLUSTER_TURNS = 512
+LIVE_RECLUSTER_DEBOUNCE_MS = 350
+LIVE_RECLUSTER_MIN_TURNS = 3
+LIVE_RECLUSTER_STEP_TURNS = 3
 _PENDING_SIDECAR_FILENAME = "meeting_pending_state.json"
 
 
@@ -640,6 +643,7 @@ class MeetingController(QObject):
     media_import_timeline = pyqtSignal(object)
     media_import_finished = pyqtSignal(str)     # meeting id, or "" when nothing was saved
     media_import_failed = pyqtSignal(str)
+    _live_recluster_requested = pyqtSignal(str)
 
     def __init__(
         self,
@@ -682,6 +686,15 @@ class MeetingController(QObject):
         self._drain_timer = QTimer(self)
         self._drain_timer.setInterval(300)
         self._drain_timer.timeout.connect(self._poll_drain)
+        self._last_live_recluster_seq = -1
+        self._last_live_recluster_count = 0
+        self._last_live_recluster_ts = 0.0
+        self._live_recluster_in_progress = False
+        self._live_recluster_timer = QTimer(self)
+        self._live_recluster_timer.setSingleShot(True)
+        self._live_recluster_timer.setInterval(LIVE_RECLUSTER_DEBOUNCE_MS)
+        self._live_recluster_timer.timeout.connect(self._on_live_recluster_timeout)
+        self._live_recluster_requested.connect(self._schedule_live_recluster)
         self._generator = MinutesGenerator(self)
         self._generator.progress.connect(self._on_generation_progress)
         self._generator.preview.connect(self._on_generation_preview)
@@ -939,6 +952,11 @@ class MeetingController(QObject):
             self._frozen_elapsed_ms = None
             self._capture_stopped_wall_ms = 0
         self._paused_detail = ""
+        self._live_recluster_timer.stop()
+        self._last_live_recluster_seq = -1
+        self._last_live_recluster_count = 0
+        self._last_live_recluster_ts = 0.0
+        self._live_recluster_in_progress = False
         self._set_state(MeetingState.LIVE)
         self._clock.start()
         self._yield_local_model()
@@ -1007,6 +1025,7 @@ class MeetingController(QObject):
         if self._state not in (MeetingState.LIVE, MeetingState.PAUSED):
             return
         self._clock.stop()
+        self._live_recluster_timer.stop()
         now_wall = int(time.time() * 1000)
         self._close_open_pause(now_wall)
         with self._current_lock:
@@ -1034,6 +1053,203 @@ class MeetingController(QObject):
         self._drain_timer.stop()
         self.finalize()
 
+    def _speaker_protection_sets(
+        self,
+        meeting_id: str,
+        segments: list[SegmentRecord],
+    ) -> tuple[set[int], set[int]]:
+        protected = {s.speaker_id for s in self._store.get_speakers(meeting_id) if s.name_locked or s.display_name}
+        locked = {s.seq for s in segments if s.speaker_locked}
+        protected.update(s.speaker_id for s in segments if s.speaker_locked)
+        return protected, locked
+
+    @staticmethod
+    def _sync_speakers_reassignments(
+        speakers: MeetingSpeakerSession,
+        assignments: dict[int, int],
+        *,
+        protected_ids: set[int],
+        locked_keys: set[int],
+    ) -> None:
+        if not assignments:
+            return
+        apply_fn = getattr(speakers, "apply_reassignments", None)
+        if callable(apply_fn):
+            apply_fn(assignments, protected_ids=protected_ids, locked_keys=locked_keys)
+            return
+        from sayink.meeting_speakers import _Profile
+        from sayink.speaker_clustering import TurnObservation
+
+        lock = getattr(speakers, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            turns = getattr(speakers, "_turns", None)
+            observations = getattr(speakers, "_observations", None)
+            profiles = getattr(speakers, "_profiles", None)
+            turn_index = getattr(speakers, "_turn_index", None)
+            if turns is None:
+                return
+            prev_confirmed: set[int] = set()
+            preserved_profiles: dict[int, Any] = {}
+            if isinstance(profiles, dict):
+                for sid, prof in profiles.items():
+                    prev_confirmed.update(getattr(prof, "confirmed", ()))
+                    if int(sid) in protected_ids:
+                        preserved_profiles[int(sid)] = prof
+            max_sid = 0
+            new_turns: list[TurnObservation] = []
+            for turn in turns:
+                key = int(turn.key)
+                cur_sid = int(turn.speaker_id)
+                if (
+                    key >= 0
+                    and key in assignments
+                    and key not in locked_keys
+                    and cur_sid not in protected_ids
+                ):
+                    new_sid = int(assignments[key])
+                else:
+                    new_sid = cur_sid
+                if new_sid > max_sid:
+                    max_sid = new_sid
+                if new_sid != cur_sid:
+                    turn = TurnObservation(
+                        key,
+                        new_sid,
+                        turn.vector,
+                        turn.duration_ms,
+                        turn.learnable,
+                        turn.route,
+                    )
+                new_turns.append(turn)
+                if observations is not None and key in observations:
+                    observations[key].speaker_id = new_sid
+            turns[:] = new_turns
+            if isinstance(turn_index, dict):
+                turn_index.clear()
+                turn_index.update({int(t.key): idx for idx, t in enumerate(new_turns)})
+            if new_turns and int(new_turns[-1].key) >= 0:
+                speakers._last_id = int(new_turns[-1].speaker_id)
+            if max_sid > 0 and hasattr(speakers, "_next_id"):
+                speakers._next_id = max(int(speakers._next_id), max_sid + 1)
+            if isinstance(profiles, dict):
+                rebuilt: dict[int, Any] = {}
+                cross_confirmed: set[int] = set()
+                for turn in new_turns:
+                    sid = int(turn.speaker_id)
+                    is_conf = int(turn.key) in prev_confirmed
+                    if sid <= 0 or turn.vector is None or not (turn.learnable or is_conf):
+                        continue
+                    prof = rebuilt.get(sid)
+                    if prof is None:
+                        prof = _Profile(sid, turn.route)
+                        rebuilt[sid] = prof
+                    elif not prof.route and turn.route and sid not in cross_confirmed:
+                        prof.route = turn.route
+                    elif prof.route and turn.route and prof.route != turn.route:
+                        if is_conf:
+                            prof.route = ""
+                            cross_confirmed.add(sid)
+                        else:
+                            continue
+                    prof.add(int(turn.key), turn.vector, confirmed=is_conf)
+                for sid, old_prof in preserved_profiles.items():
+                    if sid not in rebuilt:
+                        rebuilt[sid] = old_prof
+                profiles.clear()
+                profiles.update(rebuilt)
+
+    def _schedule_live_recluster(self, meeting_id: str) -> None:
+        if (
+            self._shutting_down
+            or self._live_recluster_in_progress
+            or not meeting_id
+            or self.current_id != meeting_id
+            or self._state not in (MeetingState.LIVE, MeetingState.PAUSED)
+            or not isinstance(self._speakers, MeetingSpeakerSession)
+        ):
+            return
+        keyed_turns = [t for t in self._speakers.turns if int(t.key) >= 0]
+        if len(keyed_turns) < LIVE_RECLUSTER_MIN_TURNS:
+            return
+        if max(int(t.key) for t in keyed_turns) <= self._last_live_recluster_seq:
+            return
+        self._live_recluster_timer.start()
+
+    def _on_live_recluster_timeout(self) -> None:
+        self.reconcile_live_speakers()
+
+    def reconcile_live_speakers(self, *, force: bool = False) -> dict[int, int]:
+        """Incrementally re-cluster live/paused meeting turns in the background."""
+        if (
+            self._shutting_down
+            or self._live_recluster_in_progress
+            or self._state not in (MeetingState.LIVE, MeetingState.PAUSED)
+        ):
+            return {}
+        meeting_id = self.current_id
+        speakers = self._speakers
+        if not meeting_id or not isinstance(speakers, MeetingSpeakerSession):
+            return {}
+        keyed_turns = [t for t in speakers.turns if int(t.key) >= 0]
+        if len(keyed_turns) < LIVE_RECLUSTER_MIN_TURNS:
+            return {}
+        segments = self._store.get_segments(meeting_id)
+        if not segments:
+            return {}
+        max_seq = max((int(s.seq) for s in segments), default=-1)
+        if not force:
+            if len(segments) < LIVE_RECLUSTER_MIN_TURNS:
+                return {}
+            if max_seq <= self._last_live_recluster_seq:
+                return {}
+            has_unknown = any(int(s.speaker_id) == 0 and not s.speaker_locked for s in segments)
+            added_segments = len(segments) - self._last_live_recluster_count
+            if not has_unknown and added_segments < LIVE_RECLUSTER_STEP_TURNS:
+                return {}
+
+        self._live_recluster_in_progress = True
+        try:
+            self._last_live_recluster_seq = max(self._last_live_recluster_seq, max_seq)
+            self._last_live_recluster_count = max(self._last_live_recluster_count, len(segments))
+            self._last_live_recluster_ts = time.monotonic()
+
+            embedder = self._embedder
+            protected, locked = self._speaker_protection_sets(meeting_id, segments)
+            threshold = embedder.cluster_threshold if embedder is not None else speakers.threshold
+            assignments = _bounded_final_assignments(
+                speakers,
+                threshold,
+                protected_ids=protected,
+                locked_keys=locked,
+            )
+            if not assignments:
+                return {}
+
+            self._sync_speakers_reassignments(
+                speakers,
+                assignments,
+                protected_ids=protected,
+                locked_keys=locked,
+            )
+            current = {int(s.seq): int(s.speaker_id) for s in segments}
+            changed = {
+                int(seq): int(sid)
+                for seq, sid in assignments.items()
+                if int(seq) >= 0
+                and int(seq) not in locked
+                and current.get(int(seq)) not in (None, int(sid))
+            }
+            if changed:
+                log.debug("会议 %s 会中增量重聚类更新 %d 段", meeting_id[:8], len(changed))
+                ticket = self._store.set_segment_speakers(meeting_id, changed)
+                if ticket > 0 and not isinstance(self._history, HistoryStore):
+                    self.meeting_changed.emit(meeting_id)
+            return changed
+        finally:
+            self._live_recluster_in_progress = False
+
     def _compute_recluster_plan(
         self,
         meeting_id: str,
@@ -1043,9 +1259,7 @@ class MeetingController(QObject):
         if speakers is None:
             return {}, {}
         embedder = self._embedder
-        protected = {s.speaker_id for s in self._store.get_speakers(meeting_id) if s.name_locked or s.display_name}
-        locked = {s.seq for s in segments if s.speaker_locked}
-        protected.update(s.speaker_id for s in segments if s.speaker_locked)
+        protected, locked = self._speaker_protection_sets(meeting_id, segments)
         if isinstance(speakers, MeetingSpeakerSession) and any(t.key >= 0 for t in speakers.turns):
             threshold = embedder.cluster_threshold if embedder is not None else speakers.threshold
             assignments = _bounded_final_assignments(
@@ -1066,6 +1280,11 @@ class MeetingController(QObject):
         return {}, clean_map
 
     def _reset_live_runtime(self) -> None:
+        self._live_recluster_timer.stop()
+        self._last_live_recluster_seq = -1
+        self._last_live_recluster_count = 0
+        self._last_live_recluster_ts = 0.0
+        self._live_recluster_in_progress = False
         self._speakers = None
         self._embedder = None
         self._options = None
@@ -1482,6 +1701,7 @@ class MeetingController(QObject):
         started_at = self._started_wall_ms or cur.started_at
         self._clock.stop()
         self._drain_timer.stop()
+        self._live_recluster_timer.stop()
         now_wall = int(time.time() * 1000)
         self._close_open_pause(now_wall)
         active_end = max(started_at, started_at + self.elapsed_ms())
@@ -1703,6 +1923,7 @@ class MeetingController(QObject):
         started_at = self._started_wall_ms or cur.started_at
         self._clock.stop()
         self._drain_timer.stop()
+        self._live_recluster_timer.stop()
         now_wall = int(time.time() * 1000)
         self._close_open_pause(now_wall)
         active_end = max(started_at, started_at + self.elapsed_ms())
@@ -1779,6 +2000,8 @@ class MeetingController(QObject):
         if meeting_id:
             try:
                 self.meeting_changed.emit(meeting_id)
+                if self._state in (MeetingState.LIVE, MeetingState.PAUSED):
+                    self._live_recluster_requested.emit(meeting_id)
             except RuntimeError:
                 pass
 
@@ -3469,6 +3692,7 @@ class MeetingController(QObject):
             self._history.set_segment_calibrator(None)
         self._clock.stop()
         self._drain_timer.stop()
+        self._live_recluster_timer.stop()
         self._retry_timer.stop()
         self._cached_embedder = None
         self._generator.shutdown(wait_ms=wait_ms)

@@ -164,3 +164,75 @@ def test_tiny_leading_context_cannot_turn_a_whole_long_utterance_unknown(monkeyp
     monkeypatch.setattr(detector, "_analyze", analyze)
     result = detector(current)
     assert len(result) == 1 and result[0].learnable and detector.context_action == "none"
+
+
+def test_forced_cut_240ms_overlap_hits_turn_context_and_deduplicates_tail_waveform(monkeypatch):
+    from sayink.vad_segmenter import FORCED_CUT_OVERLAP_SEC, SpeechSegmenter, attach_segment_acoustics
+
+    # Build a continuous 19.8s stream with distinct sample values around the 15.0s forced cut
+    # so waveform deduplication can be verified sample-for-sample while keeping Embedder markers close to 0.1/0.2.
+    s1_len = int(15.6 * RATE)
+    s2_len = int(4.2 * RATE)
+    ramp = np.linspace(-0.0004, 0.0004, s1_len, dtype=np.float32)
+    stream = np.concatenate([
+        np.full(s1_len, 0.1, dtype=np.float32) + ramp,
+        voice(2, s2_len / RATE),
+    ])
+
+    seg = SpeechSegmenter(adaptive=False, min_speech_sec=0.1, pre_roll_sec=0.0)
+    emitted: list[tuple[np.ndarray, tuple[int, int]]] = []
+    for pos in range(0, stream.size, 1600):
+        out = seg.feed(stream[pos : pos + 1600])
+        if out is not None:
+            emitted.append((out, seg.last_bounds))
+    flushed = seg.flush()
+    assert flushed is not None
+    emitted.append((flushed, seg.last_bounds))
+    assert len(emitted) == 2
+
+    seg1, bounds1 = emitted[0]
+    seg2, bounds2 = emitted[1]
+    overlap = int(RATE * FORCED_CUT_OVERLAP_SEC)
+    assert getattr(seg1, "overlap_samples", 0) == 0
+    assert getattr(seg2, "overlap_samples", 0) == overlap
+    assert bounds1 == (0, 15 * RATE)
+    assert bounds2[0] == 15 * RATE - overlap
+
+    anchor_ms = 1000
+    start_ms_1 = anchor_ms + int(bounds1[0] * 1000 / RATE)
+    start_ms_2 = anchor_ms + int(bounds2[0] * 1000 / RATE)
+    # Regression condition: start_ms_2 steps backward by 240ms relative to stop_ms_1 (15760 vs 16000).
+    assert start_ms_2 - (start_ms_1 + int(len(seg1) * 1000 / RATE)) == -240
+
+    context, model = SpeakerTurnContext(), Embedder()
+    turns1 = run(context, model, seg1, start_ms_1, route="mixed")
+    assert len(turns1) == 1 and turns1[0].learnable
+
+    det2 = SpeakerTurnDetector(model, context=context, start_ms=start_ms_2, route="mixed")
+    seen_prefixes: list[np.ndarray] = []
+    orig_leading = det2._leading_context
+
+    def spy_leading(samples, turns, prefix, cancelled=None):
+        seen_prefixes.append(prefix.copy())
+        return orig_leading(samples, turns, prefix, cancelled=cancelled)
+
+    monkeypatch.setattr(det2, "_leading_context", spy_leading)
+    turns2 = det2(seg2)
+
+    assert len(seen_prefixes) == 1
+    prefix_used = seen_prefixes[0]
+    assert len(prefix_used) == 2 * RATE - overlap
+    # Prefix + seg2 must match the original continuous waveform seamlessly with zero duplicated overlap samples!
+    expected_seamless = stream[13 * RATE : bounds2[1]]
+    assert np.array_equal(np.concatenate([prefix_used, np.asarray(seg2)]), expected_seamless)
+
+    # Speaker 1's ~0.84s post-overlap continuation (0.24s overlap + 0.60s tail) is cleanly split from Speaker 2!
+    assert len(turns2) == 2
+    assert [int(np.argmax(t.embedding)) for t in turns2] == [0, 1]
+    assert abs(turns2[0].stop - int(0.84 * RATE)) <= int(0.15 * RATE)
+
+    # A genuinely non-contiguous segment with overlap_samples set still must not reuse stale context.
+    stale_seg = attach_segment_acoustics(np.r_[voice(1, 0.8), voice(2, 4.0)], overlap_samples=overlap)
+    det_stale = SpeakerTurnDetector(model, context=context, start_ms=start_ms_2 + 10_000, route="mixed")
+    stale_turns = det_stale(stale_seg)
+    assert det_stale.context_action == "none" and len(stale_turns) == 1

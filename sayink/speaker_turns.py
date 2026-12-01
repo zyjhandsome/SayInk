@@ -28,6 +28,23 @@ from sayink.vad_segmenter import attach_segment_acoustics
 def _clear_voice(audio: np.ndarray) -> bool:
     return voice_sample_is_clear(normalize_far_field_voice(audio))
 
+
+def _short_turn_half_clear(audio: np.ndarray) -> bool:
+    """True when a >= MIN_TURN_SEC half-turn holds clear active speech."""
+    if _clear_voice(audio):
+        return True
+    samples = np.asarray(normalize_far_field_voice(audio), dtype=np.float32).reshape(-1)
+    frame = TARGET_SAMPLE_RATE // 50
+    min_samples = int(MIN_TURN_SEC * TARGET_SAMPLE_RATE)
+    if samples.size < min_samples or not np.all(np.isfinite(samples)):
+        return False
+    if np.mean(np.abs(samples) >= 0.99) > 0.02:
+        return False
+    frames = samples[: samples.size // frame * frame].reshape(-1, frame)
+    levels = np.sqrt(np.mean(frames * frames, axis=1))
+    min_voiced_frames = max(int(MIN_ACTIVITY_VERIFY_SEC * 50), int(MIN_TURN_SEC * 50 * 0.75))
+    return int(np.count_nonzero(levels >= 0.005)) >= min_voiced_frames
+
 WINDOW_SEC = 1.2
 HOP_SEC = 0.4
 MIN_TURN_SEC = 0.8
@@ -202,17 +219,44 @@ class SpeakerTurnContext:
 
     def analyze(self, audio, detector, *, start_ms, route, cancelled=None):
         raw_floor = getattr(audio, "noise_floor", None)
+        overlap_samples = max(0, int(getattr(audio, "overlap_samples", 0) or 0))
+        raw_lane_energy = getattr(audio, "lane_energy", None)
         samples = np.asarray(audio, dtype=np.float32).reshape(-1)
         if samples.size == 0 or not np.all(np.isfinite(samples)):
             raise ValueError("invalid audio for speaker-change analysis")
-        if raw_floor is not None:
-            samples = attach_segment_acoustics(samples, noise_floor=raw_floor)
+        overlap_samples = min(overlap_samples, int(samples.size))
+        if raw_floor is not None or overlap_samples > 0 or raw_lane_energy is not None:
+            samples = attach_segment_acoustics(
+                samples,
+                noise_floor=raw_floor,
+                overlap_samples=overlap_samples,
+                lane_energy=raw_lane_energy,
+            )
+        overlap_ms = int(round(overlap_samples * 1000.0 / TARGET_SAMPLE_RATE))
         key = (detector._embed, route)
         with self._lock:
             generation = self._generation
-            tail = self._tail if (start_ms > 0 and self._key is not None
-                                  and self._key[0] is detector._embed and self._key[1] == route
-                                  and abs(start_ms - self._stop_ms) <= CONTEXT_GAP_MS) else None
+            tail = None
+            if (
+                start_ms > 0
+                and self._key is not None
+                and self._key[0] is detector._embed
+                and self._key[1] == route
+            ):
+                contiguous = abs(start_ms - self._stop_ms) <= CONTEXT_GAP_MS or (
+                    overlap_samples > 0
+                    and abs((start_ms + overlap_ms) - self._stop_ms) <= max(CONTEXT_GAP_MS, 80)
+                )
+                if contiguous:
+                    tail = (
+                        (
+                            self._tail[:-overlap_samples]
+                            if overlap_samples < len(self._tail)
+                            else np.zeros(0, dtype=np.float32)
+                        )
+                        if overlap_samples > 0
+                        else self._tail
+                    )
         turns = detector._analyze(samples, cancelled=cancelled)
         if cancelled is not None and cancelled():
             return []
@@ -225,7 +269,12 @@ class SpeakerTurnContext:
             if generation == self._generation:
                 self._record_voices_locked(detector._embed, turns)
                 if stop_ms >= self._stop_ms:
-                    self._tail = samples[-int(CONTEXT_SEC * TARGET_SAMPLE_RATE):].copy()
+                    tail_limit = int(CONTEXT_SEC * TARGET_SAMPLE_RATE)
+                    if tail is not None and samples.size < tail_limit:
+                        combined = np.concatenate((tail, samples))
+                        self._tail = combined[-tail_limit:].copy()
+                    else:
+                        self._tail = samples[-tail_limit:].copy()
                     self._stop_ms, self._key = stop_ms, key
         return turns
 
@@ -699,19 +748,107 @@ class SpeakerTurnDetector:
                 unresolved.append(cut)
         return cuts, unresolved
 
+    def _short_handoff_cut(self, samples: np.ndarray, minimum: int) -> int:
+        lower = minimum
+        upper = samples.size - minimum
+        center = samples.size // 2
+        if lower > upper:
+            return center
+        step = int(0.02 * TARGET_SAMPLE_RATE)
+        options = list(range(lower, upper + 1, max(1, step)))
+        if options:
+            energies = [
+                (
+                    float(np.mean(samples[max(0, at - step // 2) : at + step // 2] ** 2)),
+                    abs(at - center),
+                    at,
+                )
+                for at in options
+            ]
+            median_energy = float(np.median([item[0] for item in energies]))
+            best_energy, _dist, best_at = min(energies)
+            if median_energy > 0.0 and best_energy <= median_energy * 0.25:
+                return best_at
+        cut = self._quiet_cut(samples, center, lower, upper)
+        return center if cut is None else cut
+
+    def _analyze_short_handoff(
+        self, samples: np.ndarray, minimum: int, *, cancelled=None
+    ) -> list[SpeakerTurn]:
+        cut = self._short_handoff_cut(samples, minimum)
+        left_clip = samples[:cut]
+        right_clip = samples[cut:]
+        changed = False
+        if _short_turn_half_clear(left_clip) and _short_turn_half_clear(right_clip):
+            if cancelled is not None and cancelled():
+                return []
+            left_vec = self._embed_or_none(left_clip)
+            if cancelled is not None and cancelled():
+                return []
+            right_vec = self._embed_or_none(right_clip)
+            if cancelled is not None and cancelled():
+                return []
+            if left_vec is not None and right_vec is not None and left_vec.size == right_vec.size:
+                similarity = float(left_vec @ right_vec)
+                if similarity <= CHANGE_SIMILARITY:
+                    changed = True
+                elif similarity < STABLE_SIMILARITY and samples.size > 2 * minimum:
+                    head_clip = samples[:minimum]
+                    tail_clip = samples[-minimum:]
+                    if _short_turn_half_clear(head_clip) and _short_turn_half_clear(tail_clip):
+                        head_vec = self._embed_or_none(head_clip)
+                        if cancelled is not None and cancelled():
+                            return []
+                        tail_vec = self._embed_or_none(tail_clip)
+                        if cancelled is not None and cancelled():
+                            return []
+                        if (
+                            head_vec is not None
+                            and tail_vec is not None
+                            and head_vec.size == tail_vec.size
+                            and float(head_vec @ tail_vec) <= CHANGE_SIMILARITY
+                        ):
+                            changed = True
+        if not changed:
+            return self._single(samples, cancelled=cancelled)
+        verify_min = int(MIN_VERIFY_SEC * TARGET_SAMPLE_RATE)
+        if cut >= verify_min and (samples.size - cut) >= verify_min:
+            turns = []
+            for start, stop in ((0, cut), (cut, samples.size)):
+                if cancelled is not None and cancelled():
+                    return []
+                local = self._single(samples[start:stop], cancelled=cancelled, need_guard=True)
+                if not local and cancelled is not None and cancelled():
+                    return []
+                turns.extend(
+                    SpeakerTurn(start + t.start, start + t.stop, t.embedding, t.learnable)
+                    for t in local
+                )
+            return turns
+        return self._single(samples, uncertain=True, cancelled=cancelled, need_guard=True)
+
     def _analyze(self, audio: np.ndarray, *, cancelled=None) -> list[SpeakerTurn]:
         raw_floor = getattr(audio, "noise_floor", None)
+        overlap_samples = max(0, int(getattr(audio, "overlap_samples", 0) or 0))
+        raw_lane_energy = getattr(audio, "lane_energy", None)
         samples = np.asarray(audio, dtype=np.float32).reshape(-1)
         if samples.size == 0 or not np.all(np.isfinite(samples)):
             raise ValueError("invalid audio for speaker-change analysis")
-        if raw_floor is not None:
-            samples = attach_segment_acoustics(samples, noise_floor=raw_floor)
+        if raw_floor is not None or overlap_samples > 0 or raw_lane_energy is not None:
+            samples = attach_segment_acoustics(
+                samples,
+                noise_floor=raw_floor,
+                overlap_samples=min(overlap_samples, int(samples.size)),
+                lane_energy=raw_lane_energy,
+            )
         window = int(WINDOW_SEC * TARGET_SAMPLE_RATE)
         hop = int(HOP_SEC * TARGET_SAMPLE_RATE)
         minimum = int(MIN_TURN_SEC * TARGET_SAMPLE_RATE)
         if samples.size > int(MAX_ANALYSIS_SEC * TARGET_SAMPLE_RATE):
             return self._plain_single(samples, uncertain=True, mixed=True)
         if samples.size < 2 * window + hop:
+            if samples.size >= 2 * minimum:
+                return self._analyze_short_handoff(samples, minimum, cancelled=cancelled)
             return self._single(samples, cancelled=cancelled)
         starts = list(range(0, samples.size - window + 1, hop))
         if starts[-1] + window < samples.size:

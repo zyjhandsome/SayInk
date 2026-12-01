@@ -358,3 +358,224 @@ def test_old_database_adds_assignment_lock_without_changing_existing_text(tmp_pa
         assert saved.raw_text == before.raw_text and saved.corrected_text == before.corrected_text
     finally:
         history.close(timeout=2)
+
+
+def test_live_incremental_recluster_resolves_unknown_and_merges_without_reentrant_loop(config, tmp_path, monkeypatch):
+    import time
+
+    history = HistoryStore(db_path=tmp_path / "live_inc.db")
+    controller = MeetingController(config, history, pending_segments=lambda: 0)
+    page = MeetingPage(config, controller)
+    try:
+        options = MeetingOptions(title="会中增量重聚类", vad="energy")
+        caps = resolve_capabilities(config, options, dictation_model_id="funasr-nano")
+        record = controller.begin(options, replace(caps, speaker_model_available=False))
+        page.show()
+
+        relabel_calls: list[dict[int, int]] = []
+        orig_set_speakers = controller.store.set_segment_speakers
+
+        def tracked_set_speakers(mid: str, changes: dict[int, int], **kw):
+            relabel_calls.append(dict(changes))
+            return orig_set_speakers(mid, changes, **kw)
+
+        monkeypatch.setattr(controller.store, "set_segment_speakers", tracked_set_speakers)
+
+        voice_a = _unit(1.0, 0.0, 0.0)
+        voice_a_drift = _unit(1.0, 0.6, 0.0)  # cos ~0.857: < 0.88 online mel bar, >= 0.75 cluster bar
+        voice_b = _unit(0.0, 1.0, 0.0)
+
+        plan = [
+            (0, voice_a, "mic", False, "嗯对"),
+            (1, voice_b, "system", True, "我们先看排期"),
+            (2, voice_a, "mic", True, "排期没问题"),
+            (3, voice_a_drift, "mic", True, "周四可以提测"),
+        ]
+        initial_ids = []
+        for seq, vec, route, learnable, text in plan:
+            start = record.started_at + seq * 4000
+            sid = controller.speakers.assign(
+                vec, route, start_ms=start, end_ms=start + 3000, sample_key=seq, learnable=learnable
+            )
+            initial_ids.append(sid)
+            history.enqueue(
+                SegmentRecord(
+                    record.id,
+                    seq,
+                    start + 3000,
+                    raw_text=text,
+                    speaker_id=sid,
+                    speaker_route=route,
+                    trigger_mode="meeting",
+                    duration_ms=3000,
+                    captured_at=start,
+                )
+            )
+        assert initial_ids[0] == 0
+        assert len({initial_ids[2], initial_ids[3]}) == 2
+        assert history.flush(timeout=2.0)
+
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            rows = controller.store.get_segments(record.id)
+            if rows and rows[0].speaker_id > 0 and rows[2].speaker_id == rows[3].speaker_id:
+                break
+            time.sleep(0.02)
+
+        assert controller.state is MeetingState.LIVE
+        rows = {s.seq: s for s in controller.store.get_segments(record.id)}
+        assert rows[0].speaker_id == rows[2].speaker_id == rows[3].speaker_id
+        assert rows[1].speaker_id != rows[2].speaker_id
+        assert len(relabel_calls) == 1
+
+        # Wait past another debounce interval to ensure set_segment_speakers commit does NOT re-trigger reclustering.
+        extra_wait = time.monotonic() + 0.55
+        while time.monotonic() < extra_wait:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert len(relabel_calls) == 1
+        page._render_live()
+        assert "说话人待确认" not in page._live_transcript.toPlainText()
+
+        # Throttling: a single new clear segment without any unknown segment must not re-run until >=3 new segments arrive.
+        reconcile_runs = []
+        orig_bounded = __import__("sayink.meeting_session", fromlist=["_bounded_final_assignments"])._bounded_final_assignments
+        monkeypatch.setattr(
+            "sayink.meeting_session._bounded_final_assignments",
+            lambda *a, **kw: (reconcile_runs.append(1), orig_bounded(*a, **kw))[1],
+        )
+        start4 = record.started_at + 16_000
+        sid4 = controller.speakers.assign(
+            voice_a, "mic", start_ms=start4, end_ms=start4 + 3000, sample_key=4, learnable=True
+        )
+        history.enqueue(
+            SegmentRecord(
+                record.id, 4, start4 + 3000, raw_text="补充一句", speaker_id=sid4,
+                speaker_route="mic", trigger_mode="meeting", duration_ms=3000, captured_at=start4,
+            )
+        )
+        assert history.flush(timeout=2.0)
+        assert controller.reconcile_live_speakers() == {}
+        assert reconcile_runs == []
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_live_incremental_recluster_splits_merged_speakers_and_syncs_memory_profiles(config, tmp_path):
+    from sayink.speaker_clustering import TurnObservation
+
+    history = HistoryStore(db_path=tmp_path / "live_split.db")
+    controller = MeetingController(config, history, pending_segments=lambda: 0)
+    try:
+        options = MeetingOptions(title="拆分误并说话人", vad="energy")
+        caps = resolve_capabilities(config, options, dictation_model_id="funasr-nano")
+        record = controller.begin(options, replace(caps, speaker_model_available=False))
+        speakers = controller.speakers
+
+        voice_a = _unit(1.0, 0.0, 0.0)
+        voice_b = _unit(0.0, 1.0, 0.0)
+        vectors = [voice_a, voice_a, voice_a, voice_b, voice_b, voice_b]
+        for seq, vec in enumerate(vectors):
+            start = record.started_at + seq * 4000
+            speakers.assign(vec, start_ms=start, end_ms=start + 3000, sample_key=seq, learnable=True)
+            # Simulate an online chain-merge that mistakenly stored all 6 turns as speaker 1.
+            history.enqueue(
+                SegmentRecord(
+                    record.id, seq, start + 3000, raw_text=f"发言{seq}", speaker_id=1,
+                    trigger_mode="meeting", duration_ms=3000, captured_at=start,
+                )
+            )
+        with speakers._lock:
+            speakers._turns = [
+                TurnObservation(t.key, 1, t.vector, t.duration_ms, t.learnable, t.route)
+                for t in speakers._turns
+            ]
+        assert history.flush(timeout=2.0)
+
+        hook_calls = []
+        orig_apply = getattr(speakers, "apply_reassignments", None)
+        if callable(orig_apply):
+            def spy_apply(assignments, **kw):
+                hook_calls.append((dict(assignments), kw))
+                return orig_apply(assignments, **kw)
+
+            speakers.apply_reassignments = spy_apply  # type: ignore[method-assign]
+
+        changed = controller.reconcile_live_speakers()
+        assert changed == {3: 2, 4: 2, 5: 2}
+        if callable(orig_apply):
+            assert len(hook_calls) == 1
+        assert controller.store.flush(timeout=2.0)
+
+        saved = [s.speaker_id for s in controller.store.get_segments(record.id)]
+        assert saved == [1, 1, 1, 2, 2, 2]
+        assert [t.speaker_id for t in speakers.turns] == [1, 1, 1, 2, 2, 2]
+
+        # Subsequent online turns match the purified profiles and new voices never collide with speaker 2.
+        assert speakers.assign(voice_b, start_ms=record.started_at + 30_000, end_ms=record.started_at + 33_000, sample_key=6) == 2
+        assert speakers.assign(_unit(0.0, 0.0, 1.0), start_ms=record.started_at + 35_000, end_ms=record.started_at + 38_000, sample_key=7) >= 3
+    finally:
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_live_incremental_recluster_protects_named_speakers_and_locked_segments_while_paused(config, tmp_path):
+    history = HistoryStore(db_path=tmp_path / "live_protect.db")
+    controller = MeetingController(config, history, pending_segments=lambda: 0)
+    try:
+        options = MeetingOptions(title="保护人工修改", vad="energy")
+        caps = resolve_capabilities(config, options, dictation_model_id="funasr-nano")
+        record = controller.begin(options, replace(caps, speaker_model_available=False))
+        speakers = controller.speakers
+
+        # Close enough (>0.75 mel cluster bar, <0.88 online bar) that clustering would merge if unprotected.
+        v1 = _unit(1.0, 0.0, 0.0)
+        v2 = _unit(1.0, 0.6, 0.0)
+        v3 = _unit(0.0, 1.0, 0.0)
+        for seq, vec, dur in ((0, v1, 4000), (1, v2, 3000), (2, v3, 3000)):
+            start = record.started_at + seq * 5000
+            sid = speakers.assign(vec, start_ms=start, end_ms=start + dur, sample_key=seq, learnable=True)
+            history.enqueue(
+                SegmentRecord(
+                    record.id, seq, start + dur, raw_text=f"初判{seq}", speaker_id=sid,
+                    trigger_mode="meeting", duration_ms=dur, captured_at=start,
+                )
+            )
+        assert history.flush(timeout=2.0)
+
+        assert controller.rename_speaker(record.id, 1, "小林") is not None
+        assert controller.rename_speaker(record.id, 2, "小周") is not None
+        assert controller.correct_segment_speaker(record.id, 2, 2)
+        controller.pause("用户暂停核对")
+        assert controller.state is MeetingState.PAUSED
+
+        # Add an unknown short turn (< 0.96 non-learnable online bar, >= 0.75 cluster bar) matching 小林 while paused.
+        v1_soft = _unit(1.0, -0.45, 0.0)
+        start3 = record.started_at + 20_000
+        sid3 = speakers.assign(v1_soft, start_ms=start3, end_ms=start3 + 800, sample_key=3, learnable=False)
+        assert sid3 == 0
+        history.enqueue(
+            SegmentRecord(
+                record.id, 3, start3 + 800, raw_text="收到", speaker_id=sid3,
+                trigger_mode="meeting", duration_ms=800, captured_at=start3,
+            )
+        )
+        assert history.flush(timeout=2.0)
+
+        changed = controller.reconcile_live_speakers()
+        assert changed == {3: 1}
+        assert controller.store.flush(timeout=2.0)
+
+        rows = {s.seq: s for s in controller.store.get_segments(record.id)}
+        assert rows[0].speaker_id == 1
+        assert rows[1].speaker_id == 2
+        assert rows[2].speaker_id == 2 and rows[2].speaker_locked
+        assert rows[3].speaker_id == 1 and not rows[3].speaker_locked
+        assert controller.speaker_names(record.id) == {1: "小林", 2: "小周"}
+        assert controller.state is MeetingState.PAUSED
+    finally:
+        controller.shutdown()
+        history.close(timeout=2)

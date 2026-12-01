@@ -929,3 +929,46 @@ class TestReadmeMeetingNotes:
         assert DEFERRED_APPLY_NOTICE in text
         assert DEFERRED_APPLY_NOTICE in terminology
         assert "reload_coordinator.DEFERRED_APPLY_NOTICE" in terminology
+
+        # Live incremental speaker reclustering & mixed stream continuity are documented in README and shared-recognition.md.
+        shared_doc = (root / "docs" / "shared-recognition.md").read_text(encoding="utf-8")
+        assert "后台增量重聚类" in text
+        assert "会中增量重聚类与会后自动分组都不会合并两个已手动确认的身份" in text
+        assert "增量重聚类" in shared_doc
+        assert "默认混合单流采集统一使用" in shared_doc
+
+    def test_readme_live_meeting_incrementally_reclusters_speakers_before_finalize(self, tmp_path):
+        from dataclasses import replace as dc_replace
+        from sayink.config import Config
+        from sayink.history_store import HistoryStore, SegmentRecord
+        from sayink.meeting_session import MeetingController, MeetingOptions, MeetingState, resolve_capabilities
+
+        cfg = Config(config_dir=tmp_path / "cfg")
+        history = HistoryStore(db_path=tmp_path / "live_readme.db")
+        controller = MeetingController(cfg, history, pending_segments=lambda: 0)
+        try:
+            opts = MeetingOptions(title="增量聚类验证", vad="energy")
+            caps = resolve_capabilities(cfg, opts, dictation_model_id="funasr-nano")
+            record = controller.begin(opts, dc_replace(caps, speaker_model_available=False))
+            v_a = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+            v_b = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+            for seq, (vec, learnable) in enumerate(((v_a, False), (v_a, True), (v_b, True))):
+                start = record.started_at + seq * 4000
+                sid = controller.speakers.assign(
+                    vec, start_ms=start, end_ms=start + 3000, sample_key=seq, learnable=learnable
+                )
+                history.enqueue(
+                    SegmentRecord(
+                        record.id, seq, start + 3000, raw_text=f"段落{seq}", speaker_id=sid,
+                        trigger_mode="meeting", duration_ms=3000, captured_at=start,
+                    )
+                )
+            assert history.flush(timeout=2.0)
+            assert controller.state is MeetingState.LIVE
+            changed = controller.reconcile_live_speakers()
+            assert changed == {0: 1}
+            assert controller.store.flush(timeout=2.0)
+            assert [s.speaker_id for s in controller.store.get_segments(record.id)] == [1, 1, 2]
+        finally:
+            controller.shutdown()
+            history.close(timeout=2.0)

@@ -125,6 +125,7 @@ class SegmentedAudio(np.ndarray):
     noise_floor: float | None
     quiet_level: float
     overlap_samples: int
+    lane_energy: tuple[tuple[int, float, float], ...] | None
 
     def __array_finalize__(self, obj) -> None:
         if obj is None:
@@ -132,6 +133,11 @@ class SegmentedAudio(np.ndarray):
         self.noise_floor = getattr(obj, "noise_floor", None)
         self.quiet_level = getattr(obj, "quiet_level", 0.0)
         self.overlap_samples = int(getattr(obj, "overlap_samples", 0) or 0)
+        self.lane_energy = (
+            getattr(obj, "lane_energy", None)
+            if getattr(obj, "shape", None) == self.shape
+            else None
+        )
 
 
 def attach_segment_acoustics(
@@ -140,16 +146,64 @@ def attach_segment_acoustics(
     noise_floor: float | None = None,
     quiet_level: float = 0.0,
     overlap_samples: int | None = None,
+    lane_energy: tuple[tuple[int, float, float], ...] | None = None,
 ) -> np.ndarray:
     prev_overlap = int(getattr(audio, "overlap_samples", 0) or 0)
+    prev_lane_energy = getattr(audio, "lane_energy", None)
     view = audio.view(SegmentedAudio) if type(audio) is np.ndarray else audio
     try:
         view.noise_floor = None if noise_floor is None else float(noise_floor)
         view.quiet_level = float(quiet_level)
         view.overlap_samples = prev_overlap if overlap_samples is None else max(0, int(overlap_samples))
+        view.lane_energy = prev_lane_energy if lane_energy is None else tuple(lane_energy)
     except AttributeError:
         pass
     return view
+
+
+def slice_dominant_route(
+    audio: np.ndarray,
+    start: int,
+    stop: int,
+    *,
+    ratio: float = 3.0,
+) -> str:
+    """Return dominant capture route (``"mic"`` / ``"system"`` / ``""``) over ``[start, stop]``."""
+    lane_energy = getattr(audio, "lane_energy", None)
+    if not lane_energy:
+        return ""
+    total_size = int(np.asarray(audio).size)
+    begin = max(0, int(start))
+    end = min(total_size, int(stop))
+    if end <= begin:
+        return ""
+    mic = 0.0
+    system = 0.0
+    cursor = 0
+    for entry in lane_energy:
+        if len(entry) < 3:
+            continue
+        count = int(entry[0])
+        if count <= 0:
+            continue
+        block_start = cursor
+        block_stop = cursor + count
+        cursor = block_stop
+        if block_stop <= begin:
+            continue
+        if block_start >= end:
+            break
+        overlap = min(block_stop, end) - max(block_start, begin)
+        if overlap <= 0:
+            continue
+        if overlap == count:
+            mic += float(entry[1])
+            system += float(entry[2])
+        else:
+            fraction = overlap / count
+            mic += float(entry[1]) * fraction
+            system += float(entry[2]) * fraction
+    return dominant_route(mic, system, ratio=ratio)
 
 
 class SpeechGate:
@@ -762,6 +816,7 @@ class SpeechSegmenter:
         if trim:
             out = out[: out.size - trim]
         mic, system, _tail = self._split_energy(out.size)
+        lane_energy = self._head_lane_energy(out.size)
         noise_floor = self.ambient_noise_floor
         quiet_level = self.quiet_level
         self._reset_buffer()
@@ -772,6 +827,7 @@ class SpeechSegmenter:
             noise_floor=noise_floor,
             quiet_level=quiet_level,
             overlap_samples=min(prev_overlap, int(out.size)),
+            lane_energy=lane_energy,
         )
 
     def _remember_block(
@@ -780,6 +836,22 @@ class SpeechSegmenter:
         self._buffer.append(block)
         self._energy.append((int(block.size), float(mic_energy), float(system_energy), float(rms)))
         self._total_samples += int(block.size)
+
+    def _head_lane_energy(self, sample_count: int) -> tuple[tuple[int, float, float], ...]:
+        head: list[tuple[int, float, float]] = []
+        remaining = int(sample_count)
+        for count, mic_part, system_part, _rms in self._energy:
+            count = int(count)
+            if count <= 0 or remaining <= 0:
+                continue
+            if count <= remaining:
+                head.append((count, float(mic_part), float(system_part)))
+                remaining -= count
+                continue
+            fraction = remaining / count
+            head.append((remaining, float(mic_part) * fraction, float(system_part) * fraction))
+            remaining = 0
+        return tuple(head)
 
     def _split_energy(
         self, sample_count: int
@@ -831,6 +903,7 @@ class SpeechSegmenter:
         audio = np.concatenate(self._buffer).astype(np.float32, copy=False)
         take = audio.size if limit is None else min(int(limit), int(audio.size))
         mic, system, tail_energy = self._split_energy(take)
+        lane_energy = self._head_lane_energy(take)
         noise_floor = self.ambient_noise_floor
         quiet_level = self.quiet_level
         overlap_carry = 0
@@ -874,4 +947,5 @@ class SpeechSegmenter:
             noise_floor=noise_floor,
             quiet_level=quiet_level,
             overlap_samples=min(prev_overlap, take),
+            lane_energy=lane_energy,
         )

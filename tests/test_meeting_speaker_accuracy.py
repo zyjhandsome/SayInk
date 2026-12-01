@@ -216,3 +216,72 @@ def test_profile_quality_gate_rejects_short_quiet_nonfinite_and_clipped_audio():
     assert not voice_sample_is_clear(np.ones(16000, dtype=np.float32))
     voice[0] = np.nan
     assert not voice_sample_is_clear(voice)
+
+
+def test_cross_route_sub_threshold_voice_opens_distinct_speaker_immediately():
+    """Headphone user on mic (1) + remote colleague on system with cos=0.50 in [0.45, 0.55) must open speaker 2."""
+    s = MeetingSpeakerSession(threshold=0.55, keep_history=True, sticky_threshold=0.45, sticky_gap_ms=3000)
+    mic_user = unit(1.0, 0.0, 0.0)
+    remote_colleague = unit(0.50, np.sqrt(1.0 - 0.50 ** 2), 0.0)
+    assert s.assign(mic_user, "mic", sample_key=0) == 1
+    assert s.assign(remote_colleague, "system", sample_key=1) == 2
+    assert s.speaker_count == 2
+
+
+def test_recurring_consistent_cross_route_voice_promotes_after_initial_abstention():
+    """Single [0.55, 0.80) cross-route turn abstains against stray bleed; consistent 2nd turn founds its own speaker."""
+    s = MeetingSpeakerSession(threshold=0.55, keep_history=True, sticky_threshold=0.45, sticky_gap_ms=3000)
+    mic_user = unit(1.0, 0.0, 0.0)
+    remote_1 = unit(0.62, np.sqrt(1.0 - 0.62 ** 2), 0.0)
+    remote_2 = unit(0.60, np.sqrt(1.0 - 0.60 ** 2), 0.05)
+    assert s.assign(mic_user, "mic", sample_key=0) == 1
+    # First turn in [0.55, 0.80) abstains conservatively
+    assert s.assign(remote_1, "system", sample_key=1) == 0
+    # Second consistent turn on system promotes and heals turn 1 in memory
+    assert s.assign(remote_2, "system", sample_key=2) == 2
+    assert [t.speaker_id for t in s.turns] == [1, 2, 2]
+
+
+def test_unconfirmed_cross_route_runner_up_does_not_veto_same_route_match():
+    """A 0.54 score against a mic profile (which needs 0.80 cross-route) must not kill a 0.60 system match."""
+    s = MeetingSpeakerSession(threshold=0.55, keep_history=True, sticky_threshold=0.45, sticky_gap_ms=3000)
+    assert s.assign(unit(1.0, 0.0, 0.0), "mic", sample_key=0) == 1
+    assert s.assign(unit(0.0, 1.0, 0.0), "system", sample_key=1) == 2
+    probe = unit(0.54, 0.60, np.sqrt(max(0.0, 1.0 - 0.54 ** 2 - 0.60 ** 2)))
+    assert s.assign(probe, "system", sample_key=2) == 2
+
+
+def test_anchor_and_centroid_guard_blocks_bridge_snowball_into_second_speaker():
+    """A drifted bridge vector may match speaker 1 once, but cannot be absorbed to pull speaker 2 into speaker 1."""
+    s = MeetingSpeakerSession(threshold=0.55, keep_history=True, sticky_threshold=0.45, sticky_gap_ms=3000)
+    a1 = unit(1.0, 0.0, 0.0)
+    a2 = unit(0.96, 0.28, 0.0)
+    # Bridge sits at cos(a2, bridge) ≈ 0.62 >= 0.59, but cos(a1, bridge) = 0.40 < sticky(0.45)
+    bridge = unit(0.40, np.sqrt(1.0 - 0.40 ** 2), 0.0)
+    b_pure = unit(0.0, 1.0, 0.0)
+    assert s.assign(a1, "system", sample_key=0) == 1
+    assert s.assign(a2, "system", sample_key=1) == 1
+    assert s.assign(bridge, "system", sample_key=2) == 1
+    assert len(s.history) == 2  # Bridge was NOT absorbed into speaker 1's profile
+    assert s.assign(b_pure, "system", sample_key=3) == 2
+
+
+def test_apply_reassignments_heals_turns_purifies_profiles_and_respects_locks():
+    s = MeetingSpeakerSession(threshold=0.55, keep_history=True, sticky_threshold=0.45, sticky_gap_ms=3000)
+    v1 = unit(1.0, 0.0, 0.0)
+    v2 = unit(0.0, 1.0, 0.0)
+    v3 = unit(0.0, 0.0, 1.0)
+    assert s.assign(v1, "mic", sample_key=0) == 1
+    assert s.assign(v2, "system", sample_key=1, learnable=False) == 0
+    assert s.assign(v2, "system", sample_key=2) == 2
+    assert s.assign(v3, "system", sample_key=3) == 3
+
+    changed = s.apply_reassignments(
+        {0: 5, 1: 2, 2: 2, 3: 4},
+        protected_ids={1},
+        locked_keys={3},
+    )
+    assert changed == 1
+    assert [(t.key, t.speaker_id) for t in s.turns] == [(0, 1), (1, 2), (2, 2), (3, 3)]
+    # Next auto-reserved ID must stay above any active speaker ID
+    assert s.reserve_speaker_id() >= 4
