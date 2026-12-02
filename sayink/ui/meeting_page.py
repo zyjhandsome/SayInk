@@ -1041,10 +1041,51 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._sync_template_menu_tip()
 
     def _sync_template_menu_tip(self) -> None:
-        text = self._template_combo.currentText()
+        self._apply_template_menu_label()
+
+    def _template_menu_labels(self) -> list[str]:
+        text = self._template_combo.currentText().strip()
+        if not text:
+            return ["模板 ▾"]
         short = text if len(text) <= 8 else text[:7] + "…"
-        self._template_menu_btn.setText(f"模板 · {short} ▾" if short else "模板 ▾")
-        self._template_menu_btn.setToolTip(f"当前模板：{text}" if text else "选择纪要模板")
+        labels = [f"模板 · {short} ▾", f"{short} ▾", "模板 ▾"]
+        unique: list[str] = []
+        for label in labels:
+            if label not in unique:
+                unique.append(label)
+        return unique
+
+    def _apply_template_menu_label(self) -> None:
+        """Show the current template on the collapsed button without wrapping the action row."""
+        btn = self._template_menu_btn
+        text = self._template_combo.currentText().strip()
+        btn.setToolTip(f"当前模板：{text}" if text else "选择纪要模板")
+        labels = self._template_menu_labels()
+        bar = getattr(self, "_notes_bar", None)
+        width = bar.width() if bar is not None else 0
+        actions = []
+        if bar is not None:
+            actions = [
+                widget
+                for widget in (self._generate_btn, self._edit_btn, self._cancel_notes_edit_btn, self._copy_btn)
+                if not widget.isHidden()
+            ]
+        if bar is None or width <= 0 or btn.isHidden() or not actions:
+            chosen = labels[0]
+        else:
+            gap = bar._spacing
+            avail = width - bar._span(actions) - gap
+            chosen = labels[-1]
+            previous = btn.text()
+            for label in labels:
+                btn.setText(label)
+                if btn.sizeHint().width() <= avail:
+                    chosen = label
+                    break
+            if btn.text() != previous and previous:
+                btn.setText(previous)
+        if btn.text() != chosen:
+            btn.setText(chosen)
 
     def _select_template(self, index: int) -> None:
         if self._template_combo.currentIndex() != index:
@@ -1073,12 +1114,14 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         gap = bar._spacing if actions else 0
         compact = bar._span(list(full)) + gap + bar._span(actions) > width
         if compact == self._template_menu_btn.isVisible() and all(widget.isVisible() != compact for widget in full):
+            self._apply_template_menu_label()
             return
         self._fitting_templates = True
         try:
             for widget in full:
                 widget.setVisible(not compact)
             self._template_menu_btn.setVisible(compact)
+            self._apply_template_menu_label()
         finally:
             self._fitting_templates = False
 

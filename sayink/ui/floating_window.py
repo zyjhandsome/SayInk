@@ -1319,7 +1319,11 @@ class FloatingWindow(QWidget):
         self._copy_unsaved_btn.setVisible(show_unsaved)
         self._retry_save_btn.setVisible(show_unsaved)
         can_mark = self._meeting_active and not armed_meeting and not self._meeting_paused and not self._meeting_finishing
-        self._end_btn.setVisible(self._listening_active and not armed_meeting and not self._meeting_finishing)
+        # Draining still shows「结束」so the bar matches the meeting state. Clicks
+        # are ignored while finishing, which is what used to stick the title on「确认结束？」.
+        show_end = self._listening_active and not armed_meeting
+        self._end_btn.setVisible(show_end)
+        self._end_btn.setEnabled(show_end and not self._meeting_finishing)
         self._mark_btn.setVisible(can_mark)
         self._sync_cancel_button()
         self._dismiss_btn.setVisible(self._is_passive_overlay())
