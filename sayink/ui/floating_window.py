@@ -480,6 +480,8 @@ class FloatingWindow(QWidget):
         self._meeting_active = False
         self._meeting_elapsed = "00:00:00"
         self._meeting_paused_detail = ""
+        self._meeting_paused = False
+        self._meeting_finishing = False
         self._meeting_source = ""
         self._meeting_end_armed = False
         self._capture_active = False
@@ -1130,6 +1132,8 @@ class FloatingWindow(QWidget):
             self.dismiss_if_idle()
 
     def _on_end_clicked(self) -> None:
+        if self._meeting_finishing:
+            return
         if self._meeting_active:
             self._arm_meeting_end_confirm()
             return
@@ -1157,11 +1161,15 @@ class FloatingWindow(QWidget):
                 self.show_meeting(self._meeting_elapsed)
 
     def _on_meeting_end_confirmed(self) -> None:
+        finishing = self._meeting_finishing
         self._meeting_end_confirm_timer.stop()
         self._meeting_end_armed = False
         self._meeting_end_confirm_btn.hide()
         self._meeting_end_cancel_btn.hide()
         self.end_requested.emit()
+        if finishing and self._meeting_active:
+            self._set_state("会议结束中", "STATE_WARN", pulse=False)
+            self._present()
 
     def set_placement_preference(self, placement: str) -> None:
         self._placement_pref = normalize_listen_bar_placement(placement)
@@ -1310,8 +1318,9 @@ class FloatingWindow(QWidget):
         self._meeting_end_cancel_btn.setVisible(armed_meeting)
         self._copy_unsaved_btn.setVisible(show_unsaved)
         self._retry_save_btn.setVisible(show_unsaved)
-        self._end_btn.setVisible(self._listening_active and not armed_meeting)
-        self._mark_btn.setVisible(self._meeting_active and not armed_meeting)
+        can_mark = self._meeting_active and not armed_meeting and not self._meeting_paused and not self._meeting_finishing
+        self._end_btn.setVisible(self._listening_active and not armed_meeting and not self._meeting_finishing)
+        self._mark_btn.setVisible(can_mark)
         self._sync_cancel_button()
         self._dismiss_btn.setVisible(self._is_passive_overlay())
         if hasattr(self, "_actions_row"):
@@ -1488,6 +1497,8 @@ class FloatingWindow(QWidget):
             self._meeting_elapsed = elapsed
         self._transient_restore_timer.stop()
         self._meeting_active = True
+        self._meeting_paused = False
+        self._meeting_finishing = False
         self._meeting_paused_detail = ""
         self._model_loading_active = False
         self._listening_active = True
@@ -1536,6 +1547,10 @@ class FloatingWindow(QWidget):
         self._capture_active = False
         self._capture_released = False
         self._speech_capturing = False
+        self._meeting_paused = True
+        self._meeting_finishing = title == "会议结束中"
+        self._meeting_end_armed = False
+        self._meeting_end_confirm_timer.stop()
         self._meeting_paused_detail = detail
         self._set_state(title, "STATE_WARN", pulse=False)
         self._waveform.stop()
@@ -1547,6 +1562,8 @@ class FloatingWindow(QWidget):
         self._reset_transient_overlays()
         self._transient_restore_timer.stop()
         self._meeting_active = False
+        self._meeting_paused = False
+        self._meeting_finishing = False
         self._meeting_paused_detail = ""
         self._meeting_source = ""
         self._listening_active = False

@@ -621,6 +621,17 @@ class MeetingImportController:
 
     def show_import_detail(self) -> None:
         h = self._host
+        from sayink.ui.meeting_page import PAGE_BROWSE, PAGE_LIVE
+
+        if h._ctrl.is_active and h._stack.currentIndex() == PAGE_LIVE:
+            feedback = getattr(h, "_live_speaker_feedback", None)
+            if feedback is not None:
+                feedback.setText("正在录会，导入进度在结束后可到会议列表查看。")
+                feedback.show()
+            h._import_owns_detail = False
+            return
+        if h._stack.currentIndex() != PAGE_BROWSE:
+            h._stack.setCurrentIndex(PAGE_BROWSE)
         h._import_owns_detail = True
         h._set_single_detail_visible(False)
         h._batch_tools.hide()

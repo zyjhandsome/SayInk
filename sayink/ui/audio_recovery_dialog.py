@@ -642,6 +642,9 @@ class AudioRecoveryDialog(QDialog):
         if self.meeting_store is None or self.history_store is None:
             self.status.setText("当前未连接会议数据库，无法补回原会议。")
             return 0
+        if self.meeting_store.get_meeting(meeting.id) is None:
+            self.status.setText("原会议已不存在，未改动本机恢复缓存。")
+            return 0
         _b, last_start, last_end, _m = self._backfill_cutoff(item, meeting)
         fresh: list[tuple[int, int, str]] = []
         for off_ms, dur_ms, text in decoded_segments:

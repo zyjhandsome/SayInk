@@ -519,6 +519,7 @@ class SettingsWindow(QWidget):
         pp.minutes_fields_edited.connect(self._flush_minutes_fields)
         pp.minutes_test_requested.connect(self._test_minutes_model)
         pp.minutes_auto_toggled.connect(self._on_minutes_auto_toggled)
+        pp.minutes_send_notes_toggled.connect(self._on_minutes_send_notes_toggled)
         pp.minutes_auto_reset_requested.connect(self._restore_default_auto_minutes)
         pp.manage_templates_requested.connect(self._manage_minutes_templates)
 
@@ -962,10 +963,12 @@ class SettingsWindow(QWidget):
         self._flush_llm_fields()
 
     def _on_llm_url_editing_finished(self) -> None:
-        if self._loading or not self.isVisible():
+        if self._loading or not self.isVisible() or self._llm_url_error:
             return
-        if self.polish_page.llm_enable_row.isChecked() and not self._llm_url_error:
+        if self.polish_page.llm_enable_row.isChecked():
             self._ensure_llm_remote_consent()
+        if self._config.get("meeting.auto_generate", False):
+            self._confirm_minutes_remote_host()
 
     def _llm_missing_fields(self) -> list[str]:
         return self.polish_page.missing_fields()
@@ -1853,6 +1856,27 @@ class SettingsWindow(QWidget):
                     return
                 confirm_remote_host(self._config, host)
         self._config.set("meeting.auto_generate", enabled)
+
+    def _on_minutes_send_notes_toggled(self, enabled: bool) -> None:
+        if self._loading:
+            return
+        self._config.set("meeting.send_user_notes", bool(enabled))
+        self._config.set("meeting.notes_choice_made", True)
+
+    def _confirm_minutes_remote_host(self) -> None:
+        from sayink.meeting_session import confirm_remote_host, remote_host_needing_confirmation
+
+        host = remote_host_needing_confirmation(self._config)
+        if not host:
+            return
+        if self._confirm(
+            "会后自动生成纪要",
+            f"每场会议结束后，完整文字稿、会议标题、参会人、议程、标记、我的笔记、"
+            f"自定义词汇与说话人称呼会自动发送到 {host} 生成纪要（不发送音频）。\n"
+            "确认后本机记住该地址，之后不再询问。",
+            accept="确认并记住地址",
+        ):
+            confirm_remote_host(self._config, host)
 
     def _apply_hotkey_setting(self, hotkey: str) -> None:
         if self._loading:

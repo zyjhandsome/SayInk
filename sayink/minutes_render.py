@@ -314,6 +314,7 @@ def render_markdown(
     transcript_text: str = "",
     speaker_names: Mapping[int, str] | None = None,
     meta_lines: Sequence[str] = (),
+    extra_lookup_text: str = "",
 ) -> str:
     """Render the structured minutes; missing sections become placeholders."""
     payload = _canonical_speaker_payload(payload or {})
@@ -326,7 +327,11 @@ def render_markdown(
     if meta_lines:
         out.append("")
         out.extend(f"- {line}" for line in meta_lines if line)
-    normalized_transcript = _normalize_for_lookup(transcript_text) if transcript_text else ""
+    corpus = transcript_text
+    extra = (extra_lookup_text or "").strip()
+    if extra:
+        corpus = (corpus + "\n" + extra).strip() if corpus else extra
+    normalized_transcript = _normalize_for_lookup(corpus) if corpus else ""
 
     def section(key: str) -> None:
         out.append("")
@@ -523,6 +528,7 @@ _CJK_ALLOWED_AFTER_SINGLE = (
     "负责审核补充确认说明汇报参加记录整理总结提出建议决定安排介绍解释指出表示问道说讲"
     "的了着过和与及并而把被在从对向给跟同推落完交沟协评复准牵主配支处排修验测核拍签"
     "反更调优拆合发移承运转联通邀出列认觉希预计回答追询展演判担关需已将会要应可能先再后也都还又未没不于就等"
+    "明下周继目当自一"
 )
 _CJK_ALLOWED_AFTER_PHRASES = (
     "强调|跟进|同步|推进|落实|提交|完成|交付|对接|沟通|协调|评审|复盘|准备|牵头|主导|"

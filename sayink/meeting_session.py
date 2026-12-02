@@ -294,8 +294,8 @@ def _confirmed_remote_origins(entries) -> set[tuple[str, str, int]]:
     return origins
 
 
-def remote_host_needing_confirmation(config: Config) -> str:
-    """``scheme://host[:port]`` when the minutes endpoint is remote and not yet confirmed."""
+def minutes_remote_origin(config: Config) -> str:
+    """``scheme://host[:port]`` of the minutes endpoint, or "" when it is local."""
     api_url, _key, _model = minutes_settings(config)
     if not api_url or is_local_endpoint(api_url):
         return ""
@@ -307,8 +307,22 @@ def remote_host_needing_confirmation(config: Config) -> str:
     if not host or scheme not in {"http", "https"}:
         return ""
     port = _effective_port(scheme, parsed.port)
+    return _format_remote_origin(scheme, host, port)
+
+
+def remote_host_needing_confirmation(config: Config) -> str:
+    """``scheme://host[:port]`` when the minutes endpoint is remote and not yet confirmed."""
+    origin = minutes_remote_origin(config)
+    if not origin:
+        return ""
+    parsed, raw_host, error = _url_parts(origin)
+    if error or parsed is None:
+        return origin
+    scheme = (parsed.scheme or "").lower()
+    host = raw_host.strip("[]").lower()
+    port = _effective_port(scheme, parsed.port)
     confirmed = _confirmed_remote_origins(config.get("meeting.confirmed_remote_hosts", []))
-    return "" if (scheme, host, port) in confirmed else _format_remote_origin(scheme, host, port)
+    return "" if (scheme, host, port) in confirmed else origin
 
 
 def confirm_remote_host(config: Config, host: str) -> None:
@@ -3036,6 +3050,9 @@ class MeetingController(QObject):
             transcript_text=render_transcript(
                 lines, names, show_speakers=show_speakers, show_times=show_times, label_unknown=label_unknown,
             ),
+            extra_lookup_text="\n".join(
+                part.strip() for part in (record.agenda, record.notes_user) if (part or "").strip()
+            ),
             speaker_names=names,
             meta_lines=self._meeting_meta_lines(record),
         )
@@ -3135,13 +3152,8 @@ class MeetingController(QObject):
             parts.append("## 标记\n\n" + "\n".join(lines))
         return "\n\n".join(parts)
 
-    def delete_meeting(self, meeting_id: str) -> bool:
-        if self.is_active and self.current_id == meeting_id:
-            return False
-        if self._generating_for == meeting_id:
-            self._cancel_active_generation_worker()
-            self._generating_for = ""
-            self.generation_preview_text = ""
+    def _drop_deleted_meeting_memory(self, meeting_id: str) -> None:
+        """Forget recovery sidecars only after the database row is gone."""
         self._forced_auto_generate_ids.discard(meeting_id)
         self._exclude_user_notes_ids.discard(meeting_id)
         sidecar_changed = False
@@ -3157,12 +3169,22 @@ class MeetingController(QObject):
         self._unrecovered_db_failures.pop(meeting_id, None)
         if sidecar_changed:
             self._save_pending_sidecar()
+
+    def delete_meeting(self, meeting_id: str) -> bool:
+        if self.is_active and self.current_id == meeting_id:
+            return False
+        if self._generating_for == meeting_id:
+            self._cancel_active_generation_worker()
+            self._generating_for = ""
+            self.generation_preview_text = ""
         self._store.delete_meeting(meeting_id)
         deleted = self._store.flush() and self._store.get_meeting(meeting_id) is None
-        if deleted:
-            self.meeting_changed.emit(meeting_id)
+        if not deleted:
+            return False
+        self._drop_deleted_meeting_memory(meeting_id)
+        self.meeting_changed.emit(meeting_id)
         self._pump_queue()
-        return deleted
+        return True
 
     def delete_meetings(self, meeting_ids: list[str]) -> bool:
         """Delete many meetings, then pump the minutes queue once."""
@@ -3173,29 +3195,15 @@ class MeetingController(QObject):
             self._cancel_active_generation_worker()
             self._generating_for = ""
             self.generation_preview_text = ""
-        sidecar_changed = False
-        for mid in ids:
-            self._forced_auto_generate_ids.discard(mid)
-            self._exclude_user_notes_ids.discard(mid)
-            self._unrecovered_db_failures.pop(mid, None)
-            if mid in self._unsaved_finalizes:
-                self._unsaved_finalizes.pop(mid, None)
-                sidecar_changed = True
-            if mid in self._unsaved_segments:
-                self._unsaved_segments.pop(mid, None)
-                sidecar_changed = True
-            if mid in self._asr_failures:
-                self._asr_failures.pop(mid, None)
-                sidecar_changed = True
-        if sidecar_changed:
-            self._save_pending_sidecar()
         self._store.delete_meetings(ids)
         deleted = self._store.flush() and all(self._store.get_meeting(meeting_id) is None for meeting_id in ids)
-        if deleted:
-            for meeting_id in ids:
-                self.meeting_changed.emit(meeting_id)
+        if not deleted:
+            return False
+        for meeting_id in ids:
+            self._drop_deleted_meeting_memory(meeting_id)
+            self.meeting_changed.emit(meeting_id)
         self._pump_queue()
-        return deleted
+        return True
 
     def export_meetings_markdown(self, meeting_ids: list[str]) -> str:
         parts = [self.export_markdown(meeting_id).rstrip() for meeting_id in meeting_ids]
@@ -3268,6 +3276,43 @@ class MeetingController(QObject):
     def confirm_remote_host(self, host: str) -> None:
         confirm_remote_host(self._config, host)
 
+    def _resolve_include_notes(self, meeting_id: str, include_user_notes: bool | None) -> bool:
+        """Whether this job may send 「我的笔记」.
+
+        An explicit choice wins. Otherwise a remote endpoint that the user has
+        not answered the notes checkbox for stays notes-free. Local models keep
+        the notes, because they never leave the machine.
+        """
+        if include_user_notes is not None:
+            return bool(include_user_notes)
+        if meeting_id in self._exclude_user_notes_ids:
+            return False
+        if bool(self._config.get("meeting.notes_choice_made", False)):
+            return bool(self._config.get("meeting.send_user_notes", True))
+        if minutes_remote_origin(self._config):
+            return False
+        return bool(self._config.get("meeting.send_user_notes", True))
+
+    def _glossary_terms_for(self, record: MeetingRecord) -> list[str]:
+        """Union of the meeting snapshot and the current custom vocabulary."""
+        terms: list[str] = []
+        seen: set[str] = set()
+        sources: list[Any] = [getattr(record, "glossary", None) or []]
+        sources.append(self._config.get("stt.glossary", []) or [])
+        for source in sources:
+            if not isinstance(source, list):
+                continue
+            for item in source:
+                term = ""
+                if isinstance(item, dict):
+                    term = str(item.get("term") or "").strip()
+                elif isinstance(item, str):
+                    term = item.strip()
+                if term and term not in seen:
+                    seen.add(term)
+                    terms.append(term)
+        return terms
+
     @staticmethod
     def _safe_int(value: Any, default: int) -> int:
         if value is None or isinstance(value, bool):
@@ -3320,22 +3365,27 @@ class MeetingController(QObject):
         the configuration or the transcript makes it impossible."""
         if self._generating_for == meeting_id:
             return False
-        if include_user_notes is False:
-            self._exclude_user_notes_ids.add(meeting_id)
-        elif include_user_notes is True:
+        resolved_notes = self._resolve_include_notes(meeting_id, include_user_notes)
+        if resolved_notes:
             self._exclude_user_notes_ids.discard(meeting_id)
+        else:
+            self._exclude_user_notes_ids.add(meeting_id)
         template_id = template_id or record_template_id(self._config, self._store.get_notes(meeting_id))
         if self._generating_for:
             # One worker, and its result is stored against the running id.
             problem = self._generation_problem(self._store.get_meeting(meeting_id), template_id, model_name)
         else:
-            problem = self._start(meeting_id, template_id, model_name, include_user_notes=include_user_notes)
+            problem = self._start(
+                meeting_id, template_id, model_name, include_user_notes=resolved_notes,
+            )
         if problem is None:
             return False
         if problem:
             self.generation_failed.emit(meeting_id, problem)
             return False
-        self._store.enqueue_generation(meeting_id, template_id, priority=QUEUE_PRIORITY_USER)
+        self._store.enqueue_generation(
+            meeting_id, template_id, priority=QUEUE_PRIORITY_USER, include_notes=resolved_notes,
+        )
         self._store.flush()
         if self._generating_for != meeting_id:
             self.generation_queued.emit(meeting_id)
@@ -3361,7 +3411,10 @@ class MeetingController(QObject):
         if force and not self.auto_generate_enabled():
             self._forced_auto_generate_ids.add(meeting_id)
         template_id = str(self._config.get("meeting.template_id", GENERAL_TEMPLATE_ID) or GENERAL_TEMPLATE_ID)
-        self._store.enqueue_generation(meeting_id, template_id, priority=QUEUE_PRIORITY_AUTO)
+        include_notes = self._resolve_include_notes(meeting_id, None)
+        self._store.enqueue_generation(
+            meeting_id, template_id, priority=QUEUE_PRIORITY_AUTO, include_notes=include_notes,
+        )
         self._store.flush()
         self.generation_queued.emit(meeting_id)
 
@@ -3390,7 +3443,11 @@ class MeetingController(QObject):
             problem = (
                 f"文字稿与会议资料未发送：{host} 尚未确认。可在会议页点「生成纪要」确认后发送"
                 if host
-                else self._start(job.meeting_id, job.template_id)
+                else self._start(
+                    job.meeting_id,
+                    job.template_id,
+                    include_user_notes=job.include_notes,
+                )
             )
             if problem is None or not problem:
                 return
@@ -3479,11 +3536,7 @@ class MeetingController(QObject):
             started_at_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(record.started_at) / 1000.0))
         except (OSError, OverflowError, ValueError):
             started_at_text = "1970-01-01 00:00"
-        use_notes = (
-            (meeting_id not in self._exclude_user_notes_ids)
-            if include_user_notes is None
-            else bool(include_user_notes)
-        )
+        use_notes = self._resolve_include_notes(meeting_id, include_user_notes)
         context = MeetingContext(
             title=record.title,
             started_at_text=started_at_text,
@@ -3491,7 +3544,7 @@ class MeetingController(QObject):
             agenda=record.agenda,
             notes_user=record.notes_user if use_notes else "",
             marks=marks,
-            glossary_terms=[str(g.get("term")) for g in record.glossary if isinstance(g, dict) and g.get("term")],
+            glossary_terms=self._glossary_terms_for(record),
         )
         raw_chunk_limit = self._safe_int(
             self._config.get("meeting.single_request_char_limit", DEFAULT_CHUNK_CHARS),

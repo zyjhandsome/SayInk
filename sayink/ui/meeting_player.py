@@ -214,6 +214,44 @@ def _prune_stale_playback_wavs(
         pass
 
 
+class _SeekSlider(QSlider):
+    """Click the track or press Left/Right to jump, not only drag the handle."""
+
+    def _seek_ratio(self, event) -> int | None:
+        if self.maximum() <= self.minimum():
+            return None
+        point = event.position() if hasattr(event, "position") else None
+        x = float(point.x()) if point is not None else float(event.x())
+        span = max(1.0, float(self.width()))
+        ratio = min(1.0, max(0.0, x / span))
+        return self.minimum() + int(round(ratio * (self.maximum() - self.minimum())))
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            value = self._seek_ratio(event)
+            if value is not None:
+                self.sliderPressed.emit()
+                self.setValue(value)
+                self.sliderReleased.emit()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        step = 5000
+        if event.key() == Qt.Key.Key_Left:
+            self.setValue(max(self.minimum(), self.value() - step))
+            self.sliderReleased.emit()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Right:
+            self.setValue(min(self.maximum(), self.value() + step))
+            self.sliderReleased.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class _AudioPlayerBar(QFrame):
     """Lightweight embedded audio playback bar for local meeting / imported / recovery audio."""
 
@@ -280,8 +318,9 @@ class _AudioPlayerBar(QFrame):
         self._time_label.setAccessibleName("音频回放进度")
         lay.addWidget(self._time_label, 0)
 
-        self._slider = QSlider(Qt.Orientation.Horizontal)
-        self._slider.setAccessibleName("拖动音频进度")
+        self._slider = _SeekSlider(Qt.Orientation.Horizontal)
+        self._slider.setAccessibleName("拖动或点击音频进度")
+        self._slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._slider.setRange(0, 0)
         self._slider.sliderPressed.connect(self._on_slider_pressed)
         self._slider.sliderReleased.connect(self._on_slider_released)

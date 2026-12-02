@@ -314,6 +314,26 @@ def _classify_markdown_line(stripped: str) -> tuple[str, str]:
     return "", stripped
 
 
+_META_BULLET_RE = re.compile(r"^(?:[-*+]|•)\s*(?:时间|时长|参会人)\s*[:：]")
+
+
+def _strip_docx_preamble(lines: list[str]) -> list[str]:
+    """Drop the leading H1 and time/participant bullets already written as the document header."""
+    index = 0
+    total = len(lines)
+    while index < total and not lines[index].strip():
+        index += 1
+    if index < total and lines[index].strip().startswith("# "):
+        index += 1
+    while index < total and not lines[index].strip():
+        index += 1
+    while index < total and _META_BULLET_RE.match(lines[index].strip()):
+        index += 1
+        while index < total and not lines[index].strip():
+            index += 1
+    return lines[index:]
+
+
 def _starts_with_matching_h1(lines: Sequence[str], clean_title: str) -> bool:
     if not clean_title:
         return False
@@ -347,6 +367,8 @@ def _build_document_xml(
 
     clean_title = title.strip()
     body_lines = (markdown_body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if metadata_rows:
+        body_lines = _strip_docx_preamble(body_lines)
     skip_duplicate_h1 = _starts_with_matching_h1(body_lines, clean_title)
 
     if clean_title:

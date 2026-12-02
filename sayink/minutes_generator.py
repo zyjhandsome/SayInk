@@ -352,13 +352,14 @@ class MinutesWorker(QThread):
 
     async def _refine(self, client, httpx) -> tuple[dict, bool]:
         req = self._req
+        spoken = [line for line in req.lines if getattr(line, "route", "") != "asr_gap"]
         size = min(req.chunk_chars, max(200, req.max_output_tokens * 2 // 3))
         while True:
-            chunks = refinement_chunks(req.lines, max_chars=size)
+            chunks = refinement_chunks(spoken, max_chars=size)
             if all(self._fits(REFINE_SYSTEM_PROMPT, self._refine_prompt(chunks, i)) for i in range(len(chunks))):
                 break
             if size <= 200:
-                raise LLMContextError("原文精整提示词或术语表超过输入预算，请调整模型上下文设置")
+                raise LLMContextError("原文精整内容超过模型一次能读入的长度，请换用上下文更长的模型")
             size = max(200, size // 2)
         paragraphs = []
         for index in range(len(chunks)):
@@ -411,7 +412,7 @@ class MinutesWorker(QThread):
         parts = split_refinement_units(units) if depth < 8 else None
         if parts is None:
             raise RefinementValidationError(
-                f"{label}已缩小至最小处理片段，模型仍未完整输出。本次结果未保存；请增加输出预算或换用支持更长输出的模型"
+                f"{label}已缩小至最小处理片段，模型仍未完整输出。本次结果未保存；请换用支持更长输出的模型，或缩短文字稿后再试"
             ) from cause
         self._split_occurred = True
         detail = "未通过核对" if isinstance(cause, RefinementValidationError) else "输出空间不足"
@@ -540,7 +541,15 @@ class MinutesWorker(QThread):
             payload = await self._markdown_chunk_fallback(client, httpx, raw, text, active_ctx)
             self._remember(system, prompt, json.dumps(payload, ensure_ascii=False))
             return payload
-        validate_minutes(payload)
+        try:
+            validate_minutes(payload)
+        except LLMResponseError:
+            if not allow_markdown_fallback:
+                raise
+            log.warning("%s的 JSON 未通过结构校验，改用 Markdown 兜底", self._stage)
+            payload = await self._markdown_chunk_fallback(client, httpx, raw, text, active_ctx)
+            self._remember(system, prompt, json.dumps(payload, ensure_ascii=False))
+            return payload
         self._remember(system, prompt, raw)
         return payload
 
@@ -687,9 +696,18 @@ class MinutesWorker(QThread):
                     return
                 if isinstance(exc, httpx.HTTPStatusError):
                     status = exc.response.status_code
-                    hint = {401: "请检查接口密钥", 403: "请检查模型访问权限", 429: "请检查限流、余额或配额"}.get(
-                        status, "请稍后重试，已完成的分段会保留")
-                    self.error.emit(f"{action}失败: HTTP {status}；{hint}")
+                    if status in (400, 404):
+                        from sayink.llm.errors import http_status_message
+
+                        hint = http_status_message(status) + "已完成的分段会保留。"
+                    else:
+                        hint = {
+                            401: "请检查接口密钥",
+                            403: "请检查模型访问权限",
+                            429: "请检查限流、余额或配额",
+                        }.get(status, "请稍后重试，已完成的分段会保留")
+                    self.error.emit(f"{action}失败: HTTP {status}；{hint}" if status not in (400, 404)
+                                    else f"{action}失败: {hint}")
                     return
             except ImportError:
                 pass
@@ -776,6 +794,14 @@ class MinutesWorker(QThread):
                 clear_timeline(payload)
             if req.speaker_names:
                 payload["_speaker_names"] = {str(sid): name for sid, name in req.speaker_names.items()}
+            lookup_extra = "\n".join(
+                part.strip()
+                for part in (
+                    req.context.agenda,
+                    req.context.notes_user if req.include_user_notes else "",
+                )
+                if (part or "").strip()
+            )
             markdown = render_markdown(
                 payload,
                 template=req.template,
@@ -784,6 +810,7 @@ class MinutesWorker(QThread):
                 transcript_text=transcript_text,
                 speaker_names=req.speaker_names,
                 meta_lines=req.meta_lines,
+                extra_lookup_text=lookup_extra,
             )
             json_payload = json.dumps(payload, ensure_ascii=False)
         else:
@@ -791,6 +818,14 @@ class MinutesWorker(QThread):
                 markdown_text = strip_clock_citations(markdown_text)
             markdown = apply_speaker_names(markdown_text.strip(), req.speaker_names) + "\n"
             json_payload = ""
+        if req.template.is_refinement:
+            gap_lines = [
+                line.text.strip()
+                for line in req.lines
+                if getattr(line, "route", "") == "asr_gap" and (line.text or "").strip()
+            ]
+            if gap_lines:
+                markdown = markdown.rstrip() + "\n\n" + "\n\n".join(gap_lines) + "\n"
         self.finished_ok.emit(
             MinutesResult(
                 json_payload=json_payload,
@@ -829,6 +864,9 @@ def _slice_context_for_span(
         started_at_text=context.started_at_text,
         participants=context.participants,
         agenda=context.agenda,
+        # Map chunks must not see the full notes. Repeating them in every
+        # segment makes the model treat private notes as spoken facts.
+        # The final merge still receives the notes.
         notes_user="",
         marks=sliced_marks,
         glossary_terms=list(context.glossary_terms),

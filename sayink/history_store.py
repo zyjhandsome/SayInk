@@ -114,7 +114,8 @@ CREATE TABLE IF NOT EXISTS meeting_generation_queue (
   attempts    INTEGER NOT NULL DEFAULT 0,
   not_before  INTEGER NOT NULL DEFAULT 0,
   state       TEXT    NOT NULL DEFAULT 'pending',
-  last_error  TEXT    NOT NULL DEFAULT ''
+  last_error  TEXT    NOT NULL DEFAULT '',
+  include_notes INTEGER
 );
 """
 
@@ -171,6 +172,12 @@ def _ensure_meeting_note_columns(conn: sqlite3.Connection) -> None:
           AND (user_markdown IS NULL OR user_markdown = '')
         """
     )
+
+
+def _ensure_generation_queue_columns(conn: sqlite3.Connection) -> None:
+    present = {row[1] for row in conn.execute("PRAGMA table_info(meeting_generation_queue)")}
+    if present and "include_notes" not in present:
+        conn.execute("ALTER TABLE meeting_generation_queue ADD COLUMN include_notes INTEGER")
 
 
 _PAGED_SESSION_SUMMARY_SQL = """
@@ -408,6 +415,7 @@ class HistoryStore:
             conn.executescript(_DDL)
             _ensure_speaker_columns(conn)
             _ensure_meeting_note_columns(conn)
+            _ensure_generation_queue_columns(conn)
             if current_version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version={SCHEMA_VERSION};")
             conn.commit()

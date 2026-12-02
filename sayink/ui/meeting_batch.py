@@ -5,20 +5,23 @@ from __future__ import annotations
 from PyQt6.QtWidgets import QPushButton, QSizePolicy
 
 
-def batch_delete_copy(count: int, live_count: int) -> tuple[str, str]:
-    text = f"删除 {count} 场已结束的会议？"
+def batch_delete_copy(count: int, live_count: int, *, title: str = "") -> tuple[str, str]:
+    if count == 1 and title.strip():
+        text = f"删除「{title.strip()}」？"
+    else:
+        text = f"删除 {count} 场已结束的会议？"
     info = "文字稿、笔记、标记与纪要会一起删除，无法撤销。"
     if live_count:
         info += f"另有 {live_count} 场正在进行，不会删除。"
     return text, info
 
 
-def confirm_batch_delete(parent, count: int, live_count: int) -> bool:
+def confirm_batch_delete(parent, count: int, live_count: int, *, title: str = "") -> bool:
     if count <= 0:
         return False
     from sayink.ui.prompts import confirm_box
 
-    text, info = batch_delete_copy(count, live_count)
+    text, info = batch_delete_copy(count, live_count, title=title)
     box, delete = confirm_box(
         parent,
         "删除会议",

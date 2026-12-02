@@ -247,6 +247,11 @@ class TemplateEditorDialog(QDialog):
         if mode == "minutes" and not sections:
             self._show_error("请至少选择一个输出章节。")
             return
+        taken = getattr(self, "_taken_names", ())
+        if name in taken:
+            self._show_error("已有同名模板，请换一个名称。")
+            self._name.setFocus()
+            return
         self.entry = {
             "id": self.template_id,
             "name": name,
@@ -393,12 +398,20 @@ class MinutesTemplatesDialog(QDialog):
         editor = TemplateEditorDialog(template, self)
         if new:
             editor.template_id = "custom-" + uuid.uuid4().hex
+        from sayink.minutes_prompts import list_templates
+
+        editor._taken_names = {
+            template.name.strip()
+            for template in list_templates(self._custom)
+            if template.id != editor.template_id and template.name.strip()
+        }
         if editor.exec() != QDialog.DialogCode.Accepted:
             return
         entry = editor.entry
+        keep_id = entry["id"] if new else self.selected_template_id
         self._custom = [t for t in self._custom if t.get("id") != entry["id"]]
         self._custom.append(entry)
-        self._reload(entry["id"])
+        self._reload(keep_id)
 
     def _new(self) -> None:
         from sayink.minutes_prompts import MinutesTemplate

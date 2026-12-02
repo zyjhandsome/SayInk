@@ -106,6 +106,7 @@ class PolishSettingsPage(SettingsPage):
     minutes_fields_edited = pyqtSignal()
     minutes_test_requested = pyqtSignal()
     minutes_auto_toggled = pyqtSignal(bool)
+    minutes_send_notes_toggled = pyqtSignal(bool)
     minutes_auto_reset_requested = pyqtSignal()
     manage_templates_requested = pyqtSignal()
     proxy_settings_requested = pyqtSignal()
@@ -142,6 +143,7 @@ class PolishSettingsPage(SettingsPage):
     minutes_manage_btn: QPushButton
     minutes_language_combo: ElidedComboBox
     minutes_auto_row: ToggleOptionRow
+    minutes_send_notes_row: ToggleOptionRow
     minutes_auto_reset_btn: QPushButton
     polish_tab_chain: list[QWidget]
 
@@ -473,6 +475,12 @@ class PolishSettingsPage(SettingsPage):
         )
         self.minutes_auto_row.toggled.connect(self.minutes_auto_toggled.emit)
         lay.addWidget(self.minutes_auto_row)
+        self.minutes_send_notes_row = ToggleOptionRow(
+            "向远端模型发送「我的笔记」",
+            "关闭后，生成纪要不会上传我的笔记。本机模型不受影响。可随时在这里改，也会记住会议页确认框里的选择。",
+        )
+        self.minutes_send_notes_row.toggled.connect(self.minutes_send_notes_toggled.emit)
+        lay.addWidget(self.minutes_send_notes_row)
         self.minutes_auto_reset_btn = _ghost_button(
             "自动纪要恢复默认",
             self.minutes_auto_reset_requested.emit,
@@ -658,6 +666,7 @@ class PolishSettingsPage(SettingsPage):
         populate_template_combo(self.minutes_template_combo, config)
         set_combo_by_data(self.minutes_language_combo, config.get("meeting.output_language", "auto"))
         self.minutes_auto_row.setChecked(bool(config.get("meeting.auto_generate", False)))
+        self.minutes_send_notes_row.setChecked(bool(config.get("meeting.send_user_notes", True)))
 
     def focus_connection(self) -> None:
         self.ensureWidgetVisible(self.llm_connection_section)

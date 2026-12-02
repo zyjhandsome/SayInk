@@ -264,17 +264,24 @@ def http_status_message(code: int | None, body: object = "") -> str:
     return f"HTTP 错误: {code}"
 
 
+_RETRY_AFTER_CAP_SEC = 60.0
+
+
 def retry_after_seconds(response: Any, fallback: float) -> float:
-    """Parse ``Retry-After`` header (delta-seconds or HTTP-date), falling back cleanly."""
+    """Parse ``Retry-After`` header (delta-seconds or HTTP-date), falling back cleanly.
+
+    A huge ``Retry-After`` must not park the minutes worker for many minutes.
+    """
     headers = getattr(response, "headers", None)
     value = headers.get("retry-after", "") if headers is not None else ""
     try:
-        return max(0.0, float(value))
+        delay = max(0.0, float(value))
     except (ValueError, TypeError):
         try:
             stamp = parsedate_to_datetime(value)
             if stamp.tzinfo is None:
                 stamp = stamp.replace(tzinfo=timezone.utc)
-            return max(0.0, (stamp - datetime.now(timezone.utc)).total_seconds())
+            delay = max(0.0, (stamp - datetime.now(timezone.utc)).total_seconds())
         except (ValueError, TypeError, OverflowError):
-            return fallback
+            delay = max(0.0, float(fallback))
+    return min(_RETRY_AFTER_CAP_SEC, delay)

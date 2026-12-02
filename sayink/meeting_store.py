@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable
 
 import sayink.audio_recovery as _audio_recovery_mod
@@ -187,6 +187,8 @@ class QueuedGeneration:
     not_before: int = 0
     state: str = QUEUE_PENDING
     last_error: str = ""
+    # None: queued before the flag existed, follow the saved notes preference.
+    include_notes: bool | None = None
 
     @property
     def automatic(self) -> bool:
@@ -197,13 +199,17 @@ class QueuedGeneration:
         return self.state == QUEUE_FAILED
 
 
-_QUEUE_COLUMNS = "meeting_id, template_id, priority, enqueued_at, attempts, not_before, state, last_error"
+_QUEUE_COLUMNS = (
+    "meeting_id, template_id, priority, enqueued_at, attempts, not_before, state, last_error, include_notes"
+)
 
 
 def _row_to_queued(r: tuple) -> QueuedGeneration:
+    include = r[8] if len(r) > 8 else None
     return QueuedGeneration(
         meeting_id=r[0], template_id=r[1] or "", priority=int(r[2] or 0), enqueued_at=int(r[3] or 0),
         attempts=int(r[4] or 0), not_before=int(r[5] or 0), state=r[6] or QUEUE_PENDING, last_error=r[7] or "",
+        include_notes=None if include is None else bool(int(include)),
     )
 
 
@@ -721,6 +727,23 @@ class MeetingStore:
         ]
         if not segments:
             return None
+        if len(ids) > 1:
+            # Each history session numbers speakers from 1. Copying those ids
+            # unchanged would merge unrelated 「说话人1」 into one person.
+            mapping: dict[tuple[str, int], int] = {}
+            next_sid = 1
+            remapped: list[SegmentRecord] = []
+            for seg in segments:
+                old_sid = int(seg.speaker_id or 0)
+                if old_sid <= 0:
+                    remapped.append(seg)
+                    continue
+                key = (seg.session_id, old_sid)
+                if key not in mapping:
+                    mapping[key] = next_sid
+                    next_sid += 1
+                remapped.append(replace(seg, speaker_id=mapping[key]))
+            segments = remapped
 
         started_candidates = [
             int(s.captured_at) if int(s.captured_at or 0) > 0 else int(s.created_at)
@@ -1619,24 +1642,27 @@ class MeetingStore:
     # -- minutes queue -----------------------------------------------------
 
     def enqueue_generation(self, meeting_id: str, template_id: str, *, priority: int,
-                           enqueued_at: int | None = None) -> None:
+                           enqueued_at: int | None = None,
+                           include_notes: bool | None = None) -> None:
         """Queue an ended meeting. A user request replaces any earlier job for
         the meeting (failed ones included); an automatic job never displaces
         an existing one."""
         stamp = now_ms() if enqueued_at is None else int(enqueued_at)
         user = priority != QUEUE_PRIORITY_AUTO
+        notes_flag = None if include_notes is None else (1 if include_notes else 0)
 
         def _enqueue(conn: sqlite3.Connection) -> None:
             row = conn.execute("SELECT status FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
             if row is None or row[0] not in (STATUS_ENDED, STATUS_INTERRUPTED):
                 return
             conn.execute(
-                f"INSERT INTO meeting_generation_queue ({_QUEUE_COLUMNS}) VALUES (?, ?, ?, ?, 0, 0, ?, '') "
+                f"INSERT INTO meeting_generation_queue ({_QUEUE_COLUMNS}) VALUES (?, ?, ?, ?, 0, 0, ?, '', ?) "
                 + ("ON CONFLICT(meeting_id) DO UPDATE SET template_id = excluded.template_id, "
                    "priority = excluded.priority, enqueued_at = excluded.enqueued_at, attempts = 0, "
-                   "not_before = 0, state = excluded.state, last_error = ''" if user else
+                   "not_before = 0, state = excluded.state, last_error = '', "
+                   "include_notes = excluded.include_notes" if user else
                    "ON CONFLICT(meeting_id) DO NOTHING"),
-                (meeting_id, template_id, int(priority), stamp, QUEUE_PENDING),
+                (meeting_id, template_id, int(priority), stamp, QUEUE_PENDING, notes_flag),
             )
 
         self._write(_enqueue)
@@ -1831,7 +1857,19 @@ class MeetingStore:
             )
             current_meta = _note_metadata(conn, meeting_id)
             user_meta = json.dumps({**current_meta, "user_edited": 1}, ensure_ascii=False)
-            if not keep_backup and not ex_prev_markdown and ex_markdown and not ex_user_edited:
+            # Back up the text being replaced when previous is empty, and also
+            # when the current text is already a hand edit (so a second edit can
+            # still restore the previous hand version). An existing AI backup is
+            # left in place: 恢复上一版 keeps that older draft, and the new hand
+            # edit is stored in user_markdown. keep_backup is a re-render.
+            rotate = (
+                (not keep_backup)
+                and bool(ex_markdown)
+                and ex_markdown != markdown
+                and (not ex_prev_markdown or ex_user_edited)
+            )
+            kept_flag = ex_tx_changed if keep_backup else 0
+            if rotate:
                 conn.execute(
                     """
                     UPDATE meeting_notes
@@ -1839,10 +1877,11 @@ class MeetingStore:
                         previous_metadata = ?,
                         previous_transcript_changed = ?,
                         markdown = ?,
+                        transcript_changed = 0,
                         user_edited = 1,
                         user_markdown = ?,
                         user_metadata = ?,
-                        user_transcript_changed = ?
+                        user_transcript_changed = 0
                     WHERE meeting_id = ?
                     """,
                     (
@@ -1852,7 +1891,6 @@ class MeetingStore:
                         markdown,
                         markdown,
                         user_meta,
-                        ex_tx_changed,
                         meeting_id,
                     ),
                 )
@@ -1861,14 +1899,58 @@ class MeetingStore:
                     """
                     UPDATE meeting_notes
                     SET markdown = ?,
+                        transcript_changed = ?,
                         user_edited = 1,
                         user_markdown = ?,
                         user_metadata = ?,
                         user_transcript_changed = ?
                     WHERE meeting_id = ?
                     """,
-                    (markdown, markdown, user_meta, ex_tx_changed, meeting_id),
+                    (markdown, kept_flag, markdown, user_meta, kept_flag, meeting_id),
                 )
+
+        self._write(_update)
+
+    def retitle_notes_heading(self, meeting_id: str, old_titles: list[str], new_title: str) -> None:
+        """Replace a leading ``# old title`` so the page header and the notes stay in sync.
+
+        Does not mark the notes hand-edited and does not rotate the backup slot.
+        """
+        new = (new_title or "").strip()
+        olds = {item.strip() for item in old_titles if item and item.strip() and item.strip() != new}
+        if not new or not olds:
+            return
+
+        def _swap(text: str) -> str:
+            lines = text.splitlines()
+            for index, line in enumerate(lines):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("# ") and stripped[2:].strip() in olds:
+                    lines[index] = f"# {new}"
+                    joined = "\n".join(lines)
+                    if text.endswith("\n"):
+                        joined += "\n"
+                    return joined
+                break
+            return text
+
+        def _update(conn: sqlite3.Connection) -> None:
+            row = conn.execute(
+                "SELECT markdown, user_markdown FROM meeting_notes WHERE meeting_id = ?",
+                (meeting_id,),
+            ).fetchone()
+            if row is None:
+                return
+            markdown = _swap(row[0] or "")
+            user_markdown = _swap(row[1] or "") if row[1] else row[1]
+            if markdown == (row[0] or "") and user_markdown == row[1]:
+                return
+            conn.execute(
+                "UPDATE meeting_notes SET markdown = ?, user_markdown = ? WHERE meeting_id = ?",
+                (markdown, user_markdown or "", meeting_id),
+            )
 
         self._write(_update)
 

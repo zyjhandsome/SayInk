@@ -36,6 +36,7 @@ from sayink.ui.reading import fit_reading_width
 _STATUS_TEXT = {STATUS_LIVE: "进行中", STATUS_INTERRUPTED: "已中断", STATUS_ENDED: "已结束"}
 _HEADER_META_PREFIXES = ("- 时间：", "- 时长：")
 _CITATION = re.compile(r"\[(\d{1,2}):(\d{2}):(\d{2})\](?!\()")
+_CITATION_MS = re.compile(r"\[(\d{1,3}):(\d{2})\](?!\()")
 _PARAGRAPH_RE = re.compile(r"<p\b[^>]*>.*?</p>", re.DOTALL)
 _SPEAKER_ANCHOR_RE = re.compile(
     r"<a href='((?:live-)?speaker:\d+)' title='([^']*)' style='[^']*'><b>([^<]*)</b></a>"
@@ -90,7 +91,11 @@ def _meeting_row_meta(record: MeetingRecord, minutes: str = "") -> str:
     if duration:
         bits.append(duration)
     if minutes:
-        bits.append(minutes)
+        # Generation state is easy to clip when it sits at the end of an elided row.
+        if minutes.startswith("纪要"):
+            bits.insert(0, minutes)
+        else:
+            bits.append(minutes)
     return " · ".join(bits)
 
 
@@ -107,13 +112,17 @@ def speaker_color(speaker_id: int) -> str:
 
 
 def link_citations(markdown: str) -> str:
-    """Turn ``[00:01:23]`` citations into ``ts:`` links to the transcript."""
+    """Turn ``[00:01:23]`` and ``[12:30]`` citations into ``ts:`` links to the transcript."""
 
     def repl(match: re.Match) -> str:
         h, m, s = (int(g) for g in match.groups())
         return f"[\\[{match.group(1)}:{match.group(2)}:{match.group(3)}\\]](ts:{h * 3600 + m * 60 + s})"
 
-    return _CITATION.sub(repl, markdown)
+    def repl_ms(match: re.Match) -> str:
+        minutes, seconds = int(match.group(1)), int(match.group(2))
+        return f"[\\[{match.group(1)}:{match.group(2)}\\]](ts:{minutes * 60 + seconds})"
+
+    return _CITATION_MS.sub(repl_ms, _CITATION.sub(repl, markdown))
 
 
 def notes_for_display(markdown: str, title: str) -> str:
@@ -627,6 +636,19 @@ class _ReadingView(QTextBrowser):
         self._reading_key = None
         self._reading_timer.stop()
         super().clear()
+
+    def createMimeDataFromSelection(self):
+        """Copy the visible text. Internal ``ts:`` jumps must not become dead links."""
+        mime = super().createMimeDataFromSelection()
+        html_text = mime.html()
+        if html_text and "ts:" in html_text:
+            mime.setHtml(re.sub(
+                r"<a\b[^>]*\bhref=(['\"])ts:[^'\"]*\1[^>]*>(.*?)</a>",
+                r"\2",
+                html_text,
+                flags=re.IGNORECASE | re.DOTALL,
+            ))
+        return mime
 
     def keyPressEvent(self, event) -> None:
         if (

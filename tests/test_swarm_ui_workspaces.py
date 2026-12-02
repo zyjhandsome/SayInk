@@ -442,9 +442,9 @@ def test_empty_notes_action_bar_keeps_bordered_disabled_buttons_and_restores_acc
     _pump(4)
 
     assert page._copy_btn.isVisible() and not page._copy_btn.isEnabled()
-    assert page._edit_btn.isVisible() and not page._edit_btn.isEnabled()
+    assert page._edit_btn.isVisible() and page._edit_btn.isEnabled()
+    assert page._edit_btn.text() == "手写纪要"
     assert f"background: {tok.SURFACE_PEARL}" in page._copy_btn.styleSheet()
-    assert f"background: {tok.SURFACE_PEARL}" in page._edit_btn.styleSheet()
 
     ctrl.store.save_notes(
         rec.id, template_id="general", model="qwen2.5:7b", json_payload="", markdown="## 结论\n已完成。"

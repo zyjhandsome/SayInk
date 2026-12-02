@@ -297,6 +297,13 @@ def _sync_live_marks_height(page, has_marks: bool | None = None) -> None:
 
 def show_compact_list(page) -> None:
     """Return to the meeting list pane in compact narrow mode."""
+    player = getattr(page, "_audio_player", None)
+    if player is not None:
+        player.stop()
+    save = getattr(page, "_save_notes_draft", None)
+    if callable(save):
+        save(announce=True)
+    page._import_owns_detail = False
     page._compact_showing_detail = False
     page._apply_compact_pane_visibility()
 
@@ -330,12 +337,14 @@ def _apply_compact_pane_visibility(page) -> None:
         page._browse_left.setVisible(not show_detail)
         page._detail_pane.setVisible(show_detail)
         if hasattr(page, "_back_to_list_btn"):
-            page._back_to_list_btn.setVisible(show_detail and not (importing and page._import_owns_detail))
+            page._back_to_list_btn.setVisible(show_detail)
     else:
         page._browse_left.setVisible(True)
         page._detail_pane.setVisible(bool(page._records) or page._editing_notes or importing)
         if hasattr(page, "_back_to_list_btn"):
             page._back_to_list_btn.hide()
+    if hasattr(page, "_place_batch_tools"):
+        page._place_batch_tools()
 
 
 def _sync_materials_and_overlay(page) -> None:
@@ -612,7 +621,10 @@ def export_meeting_to_path(page, meeting_id: str, path, *, scope: str = "all") -
             _has_speakers, has_times = page._ctrl.transcript_shape(record)
             if not has_times:
                 return False
-            mp.atomic_write_text(target, page._ctrl.export_transcript_srt(record.id), encoding="utf-8")
+            srt_text = page._ctrl.export_transcript_srt(record.id)
+            if not (srt_text or "").strip():
+                return False
+            mp.atomic_write_text(target, srt_text, encoding="utf-8")
             return True
         if kind == "txt":
             if effective_scope == "notes":
@@ -694,6 +706,9 @@ def export_single_meeting(page, scope: str = "all") -> None:
             )
         elif kind == "srt":
             text = page._ctrl.export_transcript_srt(record.id)
+            if not (text or "").strip():
+                page._set_status("没有可导出的字幕内容", tone="error")
+                return
             srt_note = getattr(page._ctrl, "srt_skip_note", "") or ""
             mp.atomic_write_text(path, text, encoding="utf-8")
         elif kind == "txt":
@@ -757,7 +772,9 @@ def confirm_remote_ai_consent(
     notes_cb: QCheckBox | None = None
     if not is_refinement:
         notes_cb = QCheckBox("发送时包含「我的笔记」", page)
-        notes_cb.setChecked(True)
+        cfg = getattr(page, "_config", None)
+        checked = True if cfg is None else bool(cfg.get("meeting.send_user_notes", True))
+        notes_cb.setChecked(checked)
         set_cb = getattr(box, "setCheckBox", None)
         if callable(set_cb):
             set_cb(notes_cb)
@@ -854,6 +871,9 @@ def sync_detail_integrity_and_empty_state(
         (callable(asr_fn) and asr_fn(record.id))
         or (callable(unsaved_fn) and unsaved_fn(record.id))
     )
+    from sayink.meeting_store import STATUS_INTERRUPTED
+
+    interrupted = record.status == STATUS_INTERRUPTED
     zero_spoken = (
         is_live_recorded
         and record.status != STATUS_LIVE
@@ -866,7 +886,17 @@ def sync_detail_integrity_and_empty_state(
             play_btn.setVisible(zero_spoken and has_audio)
         if device_btn is not None:
             device_btn.setVisible(zero_spoken)
-    if zero_spoken:
+    recover_btn = getattr(page, "_empty_recover_btn", None)
+    if recover_btn is not None:
+        recover_btn.setVisible(bool(interrupted and zero_spoken))
+    if zero_spoken and interrupted:
+        empty_msg = "这场会议已中断。若本机还有未保存录音，点「恢复未保存录音」。已写下的文字稿可以直接生成纪要。"
+        page._transcript_view.setPlaceholderText("会议已中断")
+        if not markdown and not generating and not page._editing_notes:
+            page._notes_view.setPlaceholderText(empty_msg)
+            page._notes_empty.setText(empty_msg)
+            page._notes_stack.setCurrentWidget(page._notes_empty)
+    elif zero_spoken:
         empty_msg = "本场未录到发言，暂无文字稿。"
         if has_audio:
             empty_msg += "可点击「回放本场录音」核对原始声音，或点击「检查音频设备」排查麦克风与电脑声回环设置。"

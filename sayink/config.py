@@ -150,6 +150,13 @@ DEFAULT_CONFIG = {
         "template_id": "general",
         # 会议结束后按默认模板在后台排队生成纪要；会把文字稿发给 AI 服务，故默认关闭。
         "auto_generate": False,
+        # Whether minutes prompts may include 「我的笔记」. Remembered across
+        # meetings and restarts; the consent checkbox and AI settings edit it.
+        "send_user_notes": True,
+        # False until the user has seen the notes checkbox (or the settings switch).
+        # Remote jobs stay notes-free until then, so a transcript-only confirm
+        # cannot silently upload private notes later.
+        "notes_choice_made": False,
         "list_sort": "recent",     # recent = 按最近添加/开会置顶；started_at = 按会议时间排序
         "custom_templates": [],
         "output_language": "auto",

@@ -3670,6 +3670,12 @@ class App(QObject):
 
     def _request_meeting_start(self, options: MeetingOptions) -> None:
         """User asked for a meeting: offer the helper models once, then start."""
+        if self._meeting_refusal(options):
+            # The speech model has to be present before the one-time helper-model
+            # prompt, otherwise that prompt consumes its only chance and the user
+            # still cannot start.
+            self._start_meeting_or_show_browse(options)
+            return
         decision = self._offer_aux_download()
         if decision == "cancel":
             return
@@ -3847,7 +3853,10 @@ class App(QObject):
         if recording or self._pipeline_busy() or self._segment_queue:
             return "正在转写，请完成后再导入音视频"
         if not getattr(self._recognizer, "is_ready", False):
-            return "语音模型未就绪，请等待模型加载完成后再导入音视频"
+            model_id = self._resolve_media_import_model_id()
+            if model_id and not self._is_asr_model_downloaded(model_id):
+                return "语音模型尚未下载，请先到 设置 → 引擎 下载后再导入音视频"
+            return "语音模型正在加载，请稍后再导入音视频"
         return ""
 
     def _resolve_media_import_model_id(self) -> str:
@@ -4604,6 +4613,9 @@ class App(QObject):
             meeting_page.pause_requested.connect(self.pause_meeting_capture)
             meeting_page.resume_requested.connect(self.resume_meeting_capture)
             meeting_page.aux_models_changed.connect(self._on_models_changed)
+            recover = getattr(meeting_page, "recovery_requested", None)
+            if recover is not None and hasattr(recover, "connect"):
+                recover.connect(self._show_audio_recovery)
         pending_silent = self._safe_attr("_pending_system_silent_warning", "")
         if pending_silent and self._meeting_active() and meeting_page is not None:
             shower = getattr(meeting_page, "show_system_silent_warning", None)
@@ -5301,7 +5313,7 @@ class App(QObject):
             elif minutes_busy:
                 box.setText("会议纪要正在生成")
                 box.setInformativeText(
-                    "后台正在生成会议纪要；立即退出将中断本次生成，下次启动后可重新生成。\n"
+                    "后台正在生成会议纪要；立即退出会暂停这次生成，下次启动后会自动继续，已完成的分段会保留。\n"
                     "建议等待纪要生成完成后再退出。"
                 )
             else:
