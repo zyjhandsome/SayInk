@@ -167,6 +167,7 @@ DEFAULT_CONFIG = {
         "single_request_char_limit": 8000,
         "context_window_tokens": 32768,
         "max_output_tokens": 4096,
+        "disable_thinking": False,
     },
     "update": {
         "auto_check": True,

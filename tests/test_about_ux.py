@@ -211,3 +211,35 @@ def test_about_page_init_with_saved_check_timestamp_never_creates_top_level_labe
         assert "上次检查：" in label.text()
     finally:
         page.deleteLater()
+
+
+def test_about_page_exports_redacted_diagnostics_bundle_and_reports_status(about_window, config, tmp_path, monkeypatch):
+    import zipfile
+
+    settings = about_window.settings_panel
+    page = settings.about_page
+    config.set("llm.api_key", "sk-about-secret-123456")
+    logs_dir = config.config_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "sayink.log").write_text("request with sk-about-secret-123456\n", encoding="utf-8")
+
+    out_zip = tmp_path / "exported-diag.zip"
+    monkeypatch.setattr(
+        "sayink.ui.settings_window.QFileDialog.getSaveFileName",
+        lambda *_a, **_kw: (str(out_zip), "诊断压缩包 (*.zip)"),
+    )
+    page.about_diagnostics_btn.click()
+    assert out_zip.is_file()
+    assert "已导出：exported-diag.zip" in page.about_diagnostics_status.text()
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        assert "summary.json" in zf.namelist()
+        assert "sk-about-secret-123456" not in zf.read("logs/sayink.log").decode("utf-8")
+
+    # Cancelling the dialog leaves the previous status untouched.
+    monkeypatch.setattr(
+        "sayink.ui.settings_window.QFileDialog.getSaveFileName",
+        lambda *_a, **_kw: ("", ""),
+    )
+    page.about_diagnostics_btn.click()
+    assert "exported-diag.zip" in page.about_diagnostics_status.text()
+

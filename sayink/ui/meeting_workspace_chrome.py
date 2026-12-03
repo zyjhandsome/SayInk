@@ -300,9 +300,18 @@ def show_compact_list(page) -> None:
     player = getattr(page, "_audio_player", None)
     if player is not None:
         player.stop()
-    save = getattr(page, "_save_notes_draft", None)
-    if callable(save):
-        save(announce=True)
+    flush = getattr(page, "flush_all_drafts", None)
+    if callable(flush):
+        try:
+            saved = flush(sync=True)
+        except TypeError:
+            saved = flush()
+        if not saved:
+            return
+    else:
+        save = getattr(page, "_save_notes_draft", None)
+        if callable(save):
+            save(announce=True)
     page._import_owns_detail = False
     page._compact_showing_detail = False
     page._apply_compact_pane_visibility()
@@ -888,9 +897,9 @@ def sync_detail_integrity_and_empty_state(
             device_btn.setVisible(zero_spoken)
     recover_btn = getattr(page, "_empty_recover_btn", None)
     if recover_btn is not None:
-        recover_btn.setVisible(bool(interrupted and zero_spoken))
+        recover_btn.setVisible(bool(interrupted and is_live_recorded))
     if zero_spoken and interrupted:
-        empty_msg = "这场会议已中断。若本机还有未保存录音，点「恢复未保存录音」。已写下的文字稿可以直接生成纪要。"
+        empty_msg = "这场会议已中断，还没有文字稿。若本机还有未保存录音，点「恢复未保存录音」。"
         page._transcript_view.setPlaceholderText("会议已中断")
         if not markdown and not generating and not page._editing_notes:
             page._notes_view.setPlaceholderText(empty_msg)

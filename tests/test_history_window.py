@@ -1839,6 +1839,88 @@ def test_history_deferred_sync_viewport_width_preserves_explicit_host_width(qapp
         shell.close()
 
 
+def test_history_long_session_polishes_in_sequential_chunks_atomically(qapp):
+    from PyQt6.QtCore import QObject, pyqtSignal
+
+    class FakePolisher(QObject):
+        polish_complete = pyqtSignal(str)
+        polish_error = pyqtSignal(str)
+
+        def __init__(self):
+            super().__init__()
+            self.texts: list[str] = []
+            self.cancelled = False
+
+        def polish(self, text, *args, **kwargs):
+            self.texts.append(text)
+
+        def cancel(self):
+            self.cancelled = True
+
+    class FakeConfig:
+        def get(self, key, default=None):
+            return {
+                "llm.api_url": "https://api.example.com/v1",
+                "llm.api_key": "sk-test",
+                "llm.model_name": "deepseek-chat",
+                "llm.prompt": "",
+                "llm.mode": "polish",
+                "llm.enabled": True,
+                "stt.glossary": [],
+            }.get(key, default)
+
+    store = FakeHistoryStore()
+    store.segments["older"] = [
+        SegmentRecord(
+            "older",
+            i,
+            1_700_000_000_000 + i * 1000,
+            f"第{i}段讨论研发里程碑。" * 35,
+            "",
+            "mic",
+            1000,
+            "Notepad.exe",
+            "hotkey",
+            "tiny",
+        )
+        for i in range(6)
+    ]
+    polisher = FakePolisher()
+    window = HistoryWindow(store, config=FakeConfig(), polisher=polisher)
+    window.show()
+    try:
+        window._session_list.setCurrentItem(window.session_items()[1])
+        window._polish_btn.click()
+        total = len(window._polishing_chunks)
+        assert total >= 2
+        assert len(polisher.texts) == 1
+        assert window._polish_btn.text() == f"正在润色 (1/{total})"
+
+        # Error on chunk 2 aborts without partially writing chunk 1 to the store.
+        polisher.polish_complete.emit(polisher.texts[0])
+        assert len(polisher.texts) == 2
+        assert window._polish_btn.text() == f"正在润色 (2/{total})"
+        assert store.updated_polished == []
+        polisher.polish_error.emit("润色超时，请稍后重试")
+        assert store.updated_polished == []
+        assert f"第 2/{total} 段" in window._feedback_label.text()
+
+        # Retry to completion: all chunks run sequentially, then one atomic write lands.
+        polisher.texts.clear()
+        window._polish_btn.click()
+        for idx in range(total):
+            assert len(polisher.texts) == idx + 1
+            polisher.polish_complete.emit(polisher.texts[-1].replace("讨论", "确认"))
+        assert len(store.updated_polished) == 1
+        sid, mapping = store.updated_polished[0]
+        assert sid == "older" and set(mapping.keys()) == set(range(6))
+        assert all("确认" in val for val in mapping.values())
+        assert "已完成润色" in window._feedback_label.text()
+    finally:
+        window.close()
+
+
+
 
 
 

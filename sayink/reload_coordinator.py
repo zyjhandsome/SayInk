@@ -622,6 +622,7 @@ class ReloadCoordinator:
         if (
             self.meeting_active()
             or bool(getattr(self.recorder, "is_recording", False))
+            or bool(getattr(self.recorder, "is_continuous", False))
             or self.pipeline_busy()
             or self.has_queued_segments()
         ):
@@ -668,12 +669,14 @@ class ReloadCoordinator:
             self.sync_recognition_runtime_status()
             self._publish_deferred_notice()
             return
-        if getattr(self.recorder, "is_recording", False) and not getattr(
-            self.recorder, "is_continuous", False
+        if (
+            getattr(self.recorder, "is_continuous", False)
+            or getattr(self.recorder, "is_recording", False)
+            or self.pipeline_busy()
         ):
-            # Rebuilding the segmenter under an open single-shot hold resets the
-            # audio anchor mid-sentence. Keep this utterance, apply once it is done.
-            log.info("单次录音进行中，音频与引擎设置将在本次录音结束后生效")
+            # Keep the open utterance and any queued audio. Apply once that
+            # work has left the pipeline; do not discard it or stop listening.
+            log.info("转写进行中，音频与引擎设置将在当前内容处理完后生效")
             self._defer_audio_settings()
             return
         self.commit_audio_settings(clear_queue=True)

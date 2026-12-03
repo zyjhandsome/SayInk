@@ -1055,6 +1055,9 @@ class TestSystemIdentitySoundAndDevTooling:
                 if calls["n"] >= 2:
                     done.set()
 
+        import sayink.audio_devices  # noqa: F401  (bind the real sounddevice before faking it)
+
+        monkeypatch.setitem(sys.modules, "winsound", None)  # exercise the PortAudio path
         monkeypatch.setitem(sys.modules, "sounddevice", types.SimpleNamespace(play=fake_play))
         mgr = SoundManager(enabled=True)
         mgr.play_start()

@@ -416,8 +416,11 @@ class AsrFailureSpan:
         )
 
 
-def format_asr_gap_notice(offset_ms: int) -> str:
-    return f"[{format_timestamp(max(0, int(offset_ms)))} 语音片段识别失败]"
+def format_asr_gap_notice(offset_ms: int, reason: str = "") -> str:
+    ts = format_timestamp(max(0, int(offset_ms)))
+    if str(reason or "").startswith("audio_overflow"):
+        return f"[{ts} 音频采集输入溢出，可能有录音缺口]"
+    return f"[{ts} 语音片段识别失败]"
 
 
 def _segment_to_dict(seg: SegmentRecord) -> dict[str, Any]:
@@ -551,6 +554,62 @@ class UnsavedMediaImport:
             apath = str(raw[3] or "") if len(raw) >= 4 else ""
             opts = dict(raw[4]) if len(raw) >= 5 and isinstance(raw[4], dict) else {}
             return cls(result=res, title=title, meeting_id=mid, audio_path=apath, options=opts)
+
+    def to_dict(self) -> dict[str, Any]:
+        result = self.result
+        turns = []
+        for turn in getattr(result, "turns", ()) or ():
+            turns.append({
+                "speaker_id": int(getattr(turn, "speaker_id", 0) or 0),
+                "offset_ms": int(getattr(turn, "offset_ms", 0) or 0),
+                "duration_ms": int(getattr(turn, "duration_ms", 0) or 0),
+                "text": str(getattr(turn, "text", "") or ""),
+            })
+        return {
+            "title": self.title,
+            "meeting_id": self.meeting_id,
+            "audio_path": self.audio_path,
+            "options": dict(self.options or {}),
+            "result": {
+                "turns": turns,
+                "cancelled": bool(getattr(result, "cancelled", False)),
+                "audio_ms": int(getattr(result, "audio_ms", 0) or 0),
+                "error": str(getattr(result, "error", "") or ""),
+                "audio_path": str(getattr(result, "audio_path", "") or self.audio_path),
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> UnsavedMediaImport | None:
+        if not isinstance(raw, dict):
+            return None
+        from sayink.media_import import MediaTurn, RecognitionResult
+
+        result_raw = raw.get("result") if isinstance(raw.get("result"), dict) else {}
+        turns = tuple(
+            MediaTurn(
+                speaker_id=int(item.get("speaker_id", 0) or 0),
+                offset_ms=int(item.get("offset_ms", 0) or 0),
+                duration_ms=int(item.get("duration_ms", 0) or 0),
+                text=str(item.get("text") or ""),
+            )
+            for item in (result_raw.get("turns") or [])
+            if isinstance(item, dict)
+        )
+        result = RecognitionResult(
+            turns=turns,
+            cancelled=bool(result_raw.get("cancelled", False)),
+            audio_ms=int(result_raw.get("audio_ms", 0) or 0),
+            error=str(result_raw.get("error") or ""),
+            audio_path=str(result_raw.get("audio_path") or raw.get("audio_path") or ""),
+        )
+        return cls(
+            result=result,
+            title=str(raw.get("title") or ""),
+            meeting_id=str(raw.get("meeting_id") or ""),
+            audio_path=str(raw.get("audio_path") or ""),
+            options=dict(raw.get("options") or {}) if isinstance(raw.get("options"), dict) else {},
+        )
         return None
 
 
@@ -1028,6 +1087,10 @@ class MeetingController(QObject):
     def paused_detail(self) -> str:
         return self._paused_detail
 
+    @property
+    def capture_stopped_wall_ms(self) -> int:
+        return int(getattr(self, "_capture_stopped_wall_ms", 0) or 0)
+
     def pending_segment_count(self) -> int:
         try:
             return max(0, int(self._pending_segments() or 0))
@@ -1359,15 +1422,20 @@ class MeetingController(QObject):
                 ]
                 if parsed_asr:
                     self._asr_failures[str(mid)] = parsed_asr
+        media = UnsavedMediaImport.from_dict(payload.get("unsaved_media"))
+        if media is not None:
+            self._unsaved_media = media
 
     def _save_pending_sidecar(self) -> None:
         sidecar = self._pending_sidecar_path()
         if sidecar is None:
             return
+        media = UnsavedMediaImport.coerce(self._unsaved_media)
         has_any = bool(
             self._unsaved_finalizes
             or any(self._unsaved_segments.values())
             or any(self._asr_failures.values())
+            or media is not None
         )
         if not has_any:
             try:
@@ -1388,6 +1456,7 @@ class MeetingController(QObject):
                 for mid, spans in self._asr_failures.items()
                 if spans
             },
+            "unsaved_media": media.to_dict() if media is not None else None,
         }
         try:
             sidecar.parent.mkdir(parents=True, exist_ok=True)
@@ -1456,6 +1525,7 @@ class MeetingController(QObject):
         reason: str = "",
         *,
         meeting_id: str | None = None,
+        notify: bool = True,
     ) -> bool:
         """Record a meeting ASR decode failure span and surface an explicit gap notice."""
         if isinstance(captured_at, str) and meeting_id is None:
@@ -1498,10 +1568,11 @@ class MeetingController(QObject):
         self._asr_failures.setdefault(target_id, []).append(span)
         self._save_pending_sidecar()
         offset_ms = max(0, stamp_ms - started_at) if started_at > 0 else max(0, stamp_ms)
-        gap_text = format_asr_gap_notice(offset_ms)
+        gap_text = format_asr_gap_notice(offset_ms, clean_reason)
         if not self._shutting_down:
             try:
-                self.notice.emit("语音片段识别失败", gap_text)
+                if notify:
+                    self.notice.emit("语音片段识别失败", gap_text)
                 self.meeting_changed.emit(target_id)
             except RuntimeError:
                 pass
@@ -1526,7 +1597,7 @@ class MeetingController(QObject):
                 TranscriptLine(
                     offset_ms=offset,
                     speaker_id=0,
-                    text=format_asr_gap_notice(offset),
+                    text=format_asr_gap_notice(offset, span.reason),
                     route="asr_gap",
                     duration_ms=max(0, int(span.duration_ms)),
                     time_known=True,
@@ -1909,6 +1980,21 @@ class MeetingController(QObject):
         pending = self._unsaved_finalizes.pop(target_id, None) if target_id else None
         if pending is None:
             return False
+        record = self._store.get_meeting(pending.meeting_id) if pending.meeting_id else None
+        if record is not None and record.status == STATUS_LIVE:
+            ended = int(getattr(record, "ended_at", 0) or 0) or int(getattr(record, "started_at", 0) or 0)
+            try:
+                self._store.end_meeting(
+                    pending.meeting_id,
+                    ended or None,
+                    status=STATUS_INTERRUPTED,
+                )
+            except Exception:
+                log.exception("放弃未保存结束状态后无法改为已中断")
+                self._unsaved_finalizes[pending.meeting_id] = pending
+                self._save_pending_sidecar()
+                self.error.emit("数据库仍不可写，暂无法解除进行中状态，请检查磁盘后重试。")
+                return False
         self._save_pending_sidecar()
         self.meeting_changed.emit(pending.meeting_id)
         return True
@@ -2042,7 +2128,7 @@ class MeetingController(QObject):
 
     def add_mark(self, note: str = "") -> int | None:
         cur = self.current
-        if cur is None or not self.is_active:
+        if cur is None or self._state not in (MeetingState.LIVE, MeetingState.PAUSED):
             return None
         offset = self.elapsed_ms()
         cleaned = note.strip()
@@ -2542,6 +2628,7 @@ class MeetingController(QObject):
             return False
         self._unsaved_media = None
         self.media_import_notice = ""
+        self._save_pending_sidecar()
         if not self._shutting_down:
             self._kick_media_queue()
             if not self._importing_media:
@@ -2752,6 +2839,7 @@ class MeetingController(QObject):
             pending = UnsavedMediaImport.coerce(self._unsaved_media)
             if pending is None or pending.result is result:
                 self._unsaved_media = None
+                self._save_pending_sidecar()
             self.auto_name_speakers(saved.id, _emit=False, record=saved)
             self._importing_media = False
             if effective_auto_generate and saved.status == STATUS_ENDED and not self._shutting_down:
@@ -2816,6 +2904,7 @@ class MeetingController(QObject):
             if late_saved is not None:
                 self._unsaved_media = None
                 self.media_import_notice = ""
+                self._save_pending_sidecar()
                 self.auto_name_speakers(meeting_id, _emit=False, record=late_saved)
                 want_auto = bool(opts.get("auto_generate", False))
                 if want_auto and late_saved.status == STATUS_ENDED and not self._shutting_down:
@@ -2899,6 +2988,7 @@ class MeetingController(QObject):
             audio_path=audio_path,
             options=merged_opts,
         )
+        self._save_pending_sidecar()
 
     def _kick_media_queue(self) -> None:
         # Starting the next file used to replace the only copy of a transcript
@@ -3553,6 +3643,8 @@ class MeetingController(QObject):
         req_kwargs: dict[str, Any] = {}
         if "include_user_notes" in MinutesRequest.__dataclass_fields__:
             req_kwargs["include_user_notes"] = use_notes
+        if "disable_thinking" in MinutesRequest.__dataclass_fields__:
+            req_kwargs["disable_thinking"] = bool(self._config.get("meeting.disable_thinking", False))
         request = MinutesRequest(
             api_url=api_url,
             api_key=api_key,
@@ -3658,9 +3750,17 @@ class MeetingController(QObject):
         flushed = self._store.flush()
         saved = self._store.get_notes(meeting_id)
         if not flushed or saved is None or saved.markdown != result.markdown or saved.json_payload != result.json_payload:
+            log.warning(
+                "纪要保存校验失败 meeting=%s template=%s flushed=%s readback=%s",
+                meeting_id, result.template_id, flushed, "missing" if saved is None else "mismatch",
+            )
             self._record_failure(meeting_id, "纪要保存失败，已完成的分段会保留，请重试", transient=True)
             self._pump_queue()
             return
+        log.info(
+            "纪要已保存 meeting=%s template=%s chunked=%s chars=%d duration_ms=%d",
+            meeting_id, result.template_id, result.chunked, len(result.markdown), result.duration_ms,
+        )
         self._exclude_user_notes_ids.discard(meeting_id)
         self._store.clear_generation_checkpoints(meeting_id)
         self._store.dequeue_generation(meeting_id)
@@ -3674,7 +3774,9 @@ class MeetingController(QObject):
         self._generating_for = ""
         self.generation_preview_text = ""
         if meeting_id:
-            self._record_failure(meeting_id, message, transient=self._generator.last_error_transient)
+            transient = self._generator.last_error_transient
+            log.warning("纪要未保存 meeting=%s transient=%s", meeting_id, transient)
+            self._record_failure(meeting_id, message, transient=transient)
         self._pump_queue()
 
     @property

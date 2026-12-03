@@ -56,6 +56,12 @@ _ASCII_OEM_VK_FALLBACK = {
 _HOLD_WATCH_POLL_MS = 100
 _HEALTH_CHECK_INTERVAL_MS = 5000
 _SLEEP_WAKE_GAP_S = 20.0
+_WM_POWERBROADCAST = 0x0218
+_WM_WTSSESSION_CHANGE = 0x02B1
+_WTS_SESSION_LOCK = 0x7
+_WTS_SESSION_UNLOCK = 0x8
+_NOTIFY_FOR_THIS_SESSION = 0
+_PBT_RESUME_EVENTS = frozenset({0x0006, 0x0007, 0x0012})  # CRITICAL, SUSPEND, AUTOMATIC
 _CONTINUOUS_TOGGLE_DEBOUNCE_S = 0.35
 
 
@@ -199,6 +205,7 @@ class HotKeyManager(QObject):
     esc_cancel_requested = pyqtSignal()
     hotkey_tap_too_short = pyqtSignal()
     listener_status = pyqtSignal(bool, str)
+    session_lock_changed = pyqtSignal(bool)
     # 从 pynput 线程投递到 Qt 主线程，再启动 QTimer
     _arm_hold_on_main = pyqtSignal()
     # 将钩子线程日志异步投递到主线程，避免 RotatingFileHandler 同步磁盘 I/O 触发 LowLevelHooksTimeout
@@ -243,6 +250,10 @@ class HotKeyManager(QObject):
         self._health_timer.setInterval(_HEALTH_CHECK_INTERVAL_MS)
         self._health_timer.timeout.connect(self._on_health_tick)
         self._last_health_wall = time.time()
+        self._last_health_mono = time.monotonic()
+        self._power_resume_pending = False
+        self._power_filter = None
+        self._session_hwnds: set[int] = set()
         self._hold_pending = False
         self._hold_kind = "dictate"
         self._hold_activated = False
@@ -492,7 +503,110 @@ class HotKeyManager(QObject):
             listener.suppress_event()
         return True
 
+    def _install_power_filter(self, app) -> None:
+        if sys.platform != "win32" or self._power_filter is not None or app is None:
+            return
+        try:
+            import ctypes.wintypes as wt
+            from PyQt6.QtCore import QAbstractNativeEventFilter
+
+            mgr_ref = self
+
+            class _PowerResumeFilter(QAbstractNativeEventFilter):
+                def nativeEventFilter(self, event_type, message):
+                    try:
+                        if bytes(event_type) == b"windows_generic_MSG" and message is not None:
+                            msg = wt.MSG.from_address(int(message))
+                            if msg.message == _WM_POWERBROADCAST and int(msg.wParam) in _PBT_RESUME_EVENTS:
+                                mgr_ref.notify_power_resume()
+                            elif msg.message == _WM_WTSSESSION_CHANGE:
+                                event = int(msg.wParam)
+                                if event == _WTS_SESSION_LOCK:
+                                    mgr_ref.session_lock_changed.emit(True)
+                                elif event == _WTS_SESSION_UNLOCK:
+                                    mgr_ref.session_lock_changed.emit(False)
+                    except Exception:
+                        pass
+                    return False, 0
+
+            filt = _PowerResumeFilter()
+            app.installNativeEventFilter(filt)
+            self._power_filter = filt
+            self.register_session_notifications()
+        except Exception:
+            self._power_filter = None
+
+    def register_session_notifications(self) -> None:
+        """Ask Windows to deliver lock and unlock events to current Qt windows."""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            from PyQt6.QtWidgets import QApplication
+
+            app = QApplication.instance()
+            if app is None:
+                return
+            wts = ctypes.windll.wtsapi32
+            hwnds = getattr(self, "_session_hwnds", None)
+            if hwnds is None:
+                self._session_hwnds = set()
+                hwnds = self._session_hwnds
+            for widget in app.topLevelWidgets():
+                try:
+                    hwnd = int(widget.winId())
+                except Exception:
+                    continue
+                if not hwnd or hwnd in hwnds:
+                    continue
+                if wts.WTSRegisterSessionNotification(hwnd, _NOTIFY_FOR_THIS_SESSION):
+                    hwnds.add(hwnd)
+        except Exception:
+            log.debug("注册锁屏通知失败", exc_info=True)
+
+    def _unregister_session_notifications(self) -> None:
+        hwnds = list(getattr(self, "_session_hwnds", ()) or ())
+        self._session_hwnds = set()
+        if sys.platform != "win32" or not hwnds:
+            return
+        try:
+            import ctypes
+
+            wts = ctypes.windll.wtsapi32
+            for hwnd in hwnds:
+                try:
+                    wts.WTSUnRegisterSessionNotification(hwnd)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _remove_power_filter(self) -> None:
+        filt = getattr(self, "_power_filter", None)
+        if filt is None:
+            return
+        self._power_filter = None
+        try:
+            from PyQt6.QtCore import QCoreApplication
+
+            app = QCoreApplication.instance()
+            if app is not None:
+                app.removeNativeEventFilter(filt)
+        except Exception:
+            pass
+        self._unregister_session_notifications()
+
+    def notify_power_resume(self) -> None:
+        """Mark a confirmed OS suspend/resume notification for hotkey recovery."""
+        self._power_resume_pending = True
+        if not self._stopped:
+            try:
+                QTimer.singleShot(0, self._on_health_tick)
+            except Exception:
+                pass
+
     def _stop_listener_quietly(self, *_args) -> None:
+        self._remove_power_filter()
         listener = getattr(self, "_listener", None)
         if listener is not None and isinstance(listener, keyboard.Listener):
             try:
@@ -513,6 +627,8 @@ class HotKeyManager(QObject):
         app = QCoreApplication.instance()
         if app is not None and QThread.currentThread() is self._health_timer.thread():
             self._last_health_wall = time.time()
+            self._last_health_mono = time.monotonic()
+            self._install_power_filter(app)
             if not self._health_timer.isActive():
                 self._health_timer.start(_HEALTH_CHECK_INTERVAL_MS)
 
@@ -523,6 +639,7 @@ class HotKeyManager(QObject):
         if app is None or QThread.currentThread() is self._hold_watch_timer.thread():
             self._hold_watch_timer.stop()
             self._health_timer.stop()
+            self._remove_power_filter()
 
     def _restart_listener(self) -> None:
         old = self._listener
@@ -545,21 +662,41 @@ class HotKeyManager(QObject):
             self._health_timer.stop()
             return
         now_wall = time.time()
+        now_mono = time.monotonic()
         wall_delta = now_wall - self._last_health_wall
+        mono_delta = now_mono - self._last_health_mono
         self._last_health_wall = now_wall
+        self._last_health_mono = now_mono
 
-        woke_from_sleep = wall_delta >= _SLEEP_WAKE_GAP_S
+        power_resumed = self._power_resume_pending
+        self._power_resume_pending = False
         listener = self._listener
         is_alive_fn = getattr(listener, "is_alive", None) if listener is not None else None
         listener_dead = listener is None or (callable(is_alive_fn) and not is_alive_fn())
 
-        if woke_from_sleep:
-            log.info("检测到系统睡眠唤醒 (间隔 %.1fs)，正在自愈全局热键监听", wall_delta)
-            self._poll_recording_keys_held()
-            self._restart_listener()
+        if power_resumed:
+            cause = "power_resume"
+        elif mono_delta >= _SLEEP_WAKE_GAP_S:
+            cause = "timer_delay"
+        elif wall_delta >= _SLEEP_WAKE_GAP_S:
+            cause = "wall_clock_jump"
         elif listener_dead:
-            log.warning("检测到全局热键监听线程已停止，正在自动恢复")
-            self._restart_listener()
+            cause = "listener_dead"
+        else:
+            return
+
+        started = time.monotonic()
+        if cause != "listener_dead":
+            self._poll_recording_keys_held()
+        self._restart_listener()
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        if cause == "listener_dead":
+            log.warning("检测到全局热键监听线程已停止 cause=%s elapsed_ms=%.1f，已自动恢复", cause, elapsed_ms)
+        else:
+            log.info(
+                "全局热键监听已重建 cause=%s wall_delta=%.1fs mono_delta=%.1fs elapsed_ms=%.1f",
+                cause, wall_delta, mono_delta, elapsed_ms,
+            )
 
     def _poll_recording_keys_held(self) -> None:
         """100ms GetAsyncKeyState fallback while recording in hold-to-talk mode.

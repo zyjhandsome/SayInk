@@ -320,6 +320,7 @@ class MainWindow(QWidget):
         self._dwm_round_corners = False
         self._dwm_corners_unsupported = False
         self._model_runtime_text = "正在启动…"
+        self._continuous_listening = False
         self._model_runtime_state = RuntimeState.LOADING
         # A live meeting owns the dot while it runs (see _refresh_usage_summary).
         self._status_tone_override = ""
@@ -794,6 +795,14 @@ class MainWindow(QWidget):
             self._output_label.setText(f"保存会议录音：{'已开启' if save_on else '已关闭'}")
             self._output_label.setProperty("outputWarning", False)
             self._shortcut_label.setText("点「开始」录制会议 · 结果保存到会议记录")
+        elif getattr(self, "_continuous_listening", False):
+            self._status_tone_override = "STATE_RECORD"
+            self._runtime_label.setText("持续转写中")
+            self._runtime_label.setToolTip("麦克风正在持续监听。可再次长按快捷键、点转写条「结束」或用托盘菜单结束。")
+            self._mode_label.setText(f"{hints.source} · 持续转写")
+            self._shortcut_label.setText("再次长按快捷键、点转写条「结束」或托盘菜单结束")
+            self._output_label.setText(hints.output)
+            self._output_label.setProperty("outputWarning", hints.output_warning)
         else:
             self._status_tone_override = ""
             self._runtime_label.setText(self._model_runtime_text)
@@ -804,6 +813,10 @@ class MainWindow(QWidget):
             self._output_label.setProperty("outputWarning", hints.output_warning)
         self._paint_status_dot()
         self._paint_output_hint()
+
+    def set_continuous_listening(self, active: bool) -> None:
+        self._continuous_listening = bool(active)
+        self._refresh_usage_summary()
 
     def sidebar_summary_texts(self) -> dict[str, str]:
         """Public snapshot of the left sidebar runtime/mode/output/shortcut hints."""
@@ -1098,8 +1111,12 @@ class MainWindow(QWidget):
             self._sync_max_glyph()
         # State changes already resize. Do not restyle or remask here: both
         # run on the UI thread and show up as a pause, then a corner pop.
+        # Fullscreen and maximize do reparent Qt's title-bar helper to (0, 0);
+        # hide that on the next turn, after this state change has settled.
         self._sync_frame_margin()
         self._position_frame_edges()
+        if self.isFullScreen() or self.isMaximized():
+            self._schedule_bury_surrogates()
 
     def _toggle_maximized(self) -> None:
         # One paint of the final size. Clearing the rounded region or growing
@@ -2045,8 +2062,12 @@ class MainWindow(QWidget):
         finally:
             self._burying_titlebars = False
 
-    def _schedule_bury_surrogates(self) -> None:
-        """Hide helper captions again after show() returns them to the desktop."""
+    def _schedule_bury_surrogates(self, *, restart: bool = True) -> None:
+        """Hide helper captions again after a show path puts them back on screen.
+
+        Streaming previews pass ``restart=False`` so a burst of text updates
+        still hides the caption once, instead of postponing it until the burst ends.
+        """
         from PyQt6.QtCore import QTimer
 
         timer = getattr(self, "_bury_timer", None)
@@ -2055,6 +2076,8 @@ class MainWindow(QWidget):
             timer.setSingleShot(True)
             timer.timeout.connect(self._bury_surrogate_titlebars)
             self._bury_timer = timer
+        if not restart and timer.isActive():
+            return
         timer.start(0)
 
     def _sync_native_size(self) -> None:

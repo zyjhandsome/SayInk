@@ -76,9 +76,40 @@ class MeetingPageDelegates:
         self._audio_player.stop()
         self._stack.setCurrentIndex(PAGE_LIVE)
 
+    def prepare_to_start_meeting(self) -> bool:
+        if not self.flush_all_drafts(sync=True):
+            self._set_status("会议资料尚未保存，请先保存后再开始。")
+            return False
+        player = getattr(self, "_audio_player", None)
+        if player is not None and callable(getattr(player, "stop", None)):
+            player.stop()
+        return True
+
+    def _abandon_open_notes_edit(self) -> bool:
+        from sayink.ui.prompts import confirm_box
+
+        box, accept = confirm_box(
+            self,
+            "恢复上一版",
+            "放弃当前编辑并恢复上一版？",
+            accept="放弃编辑并恢复",
+            cancel="返回",
+            destructive=True,
+            informative_text="当前编辑框里还没保存的修改会被丢掉。",
+        )
+        box.exec()
+        if box.clickedButton() is not accept:
+            return False
+        self._editing_notes = False
+        self._notes_edit.hide()
+        self._notes_stack.setCurrentWidget(self._notes_view)
+        return True
+
     def _start_meeting_from_toolbar(self) -> None:
         if bool(self._config.get("meeting.show_start_card", True)):
             self.show_start_card()
+            return
+        if not self.prepare_to_start_meeting():
             return
         from sayink.meeting_session import MeetingOptions
 
@@ -139,6 +170,48 @@ class MeetingPageDelegates:
             return
         if not self._store.flush():
             self._set_status("参会人尚未保存，输入已保留。")
+            return
+        self._announce_materials_updated(meeting_id)
+
+    @staticmethod
+    def _draft_untouched(text: str, notes) -> bool:
+        """True when the editor holds nothing beyond the saved notes.
+
+        An empty 「手写纪要」 editor on a meeting without notes is not a draft:
+        saving "" would only dequeue (or cancel) the AI minutes it is waiting for.
+        """
+        if notes is None:
+            return not text.strip()
+        return text == notes.markdown
+
+    def _keep_open_draft(self, meeting_id: str) -> None:
+        """A draft the user is still typing must not be replaced by the model."""
+        text = self._notes_edit.toPlainText()
+        notes = self._store.get_notes(meeting_id)
+        if self._draft_untouched(text, notes):
+            self._editing_notes = False
+            return
+        saved = self._save_notes_draft()
+        self._ctrl.remove_from_queue(meeting_id)
+        if meeting_id != self._detail_id:
+            return
+        # Cancellation announces itself first. Say what actually happened to
+        # this draft, or the status bar keeps claiming generation is running.
+        if saved:
+            self._set_status(f"已保留正在编辑的{self._result_label()}，未用生成结果覆盖。")
+        else:
+            self._set_status("修改尚未保存，请重试；可先复制草稿保留内容。")
+
+    def _keep_surrogate_titlebar_hidden(self) -> None:
+        """A streaming repaint can show Qt's title-bar helper at the screen origin."""
+        window = self.window()
+        schedule = getattr(window, "_schedule_bury_surrogates", None)
+        if callable(schedule):
+            schedule(restart=False)
+
+    def _announce_materials_updated(self, meeting_id: str) -> None:
+        if getattr(self._ctrl, "generating_for", "") == meeting_id:
+            self._set_status("会议资料已更新；本次生成仍使用开始时的资料，完成后重新生成才会写入。", transient=True)
             return
         notes = self._store.get_notes(meeting_id)
         if notes is not None and notes.markdown.strip():

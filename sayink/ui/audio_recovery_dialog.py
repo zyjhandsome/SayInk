@@ -206,13 +206,15 @@ class AudioRecoveryDialog(QDialog):
         self._busy = False
         self._decoded_key: tuple[str, str] | None = None
         self._decoded_segments: list[tuple[int, int, str]] = []
+        self._decoded_partial = False
         self._pending_backfill_target: tuple[str, object, int] | None = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(tok.SPACE_MD, tok.SPACE_MD, tok.SPACE_MD, tok.SPACE_MD)
         layout.setSpacing(10)
 
         self._note_label = QLabel(
-            "录音仅保存在本机。正常结束的缓存保留 7 天，总量上限 5 GB，超出时自动清理最早的旧录音。\n"
+            "录音仅保存在本机。已关联会议的录音会保留到你删除会议或在这里手动清理；"
+            "未完成的异常缓存仍按 7 天、总量 5 GB 自动清理。\n"
             "可导出录音或重新识别。恢复文字显示在这里，可另存为文本。"
         )
         self._note_label.setWordWrap(True)
@@ -466,7 +468,12 @@ class AudioRecoveryDialog(QDialog):
 
     def _has_cached_segments_for_selected(self) -> bool:
         key = self._item_key(self._selected())
-        return bool(key is not None and self._decoded_key == key and self._decoded_segments)
+        return bool(
+            not getattr(self, "_decoded_partial", False)
+            and key is not None
+            and self._decoded_key == key
+            and self._decoded_segments
+        )
 
     def _sync_backfill_btn(self) -> None:
         matched = self._matched_meeting_for(self._selected())
@@ -572,7 +579,11 @@ class AudioRecoveryDialog(QDialog):
         self.worker = None
         if worker is not None:
             worker.deleteLater()
-        if pending_target is not None and not failed and not cancelled:
+        if cancelled:
+            self._decoded_partial = True
+            self._decoded_key = None
+            return
+        if pending_target is not None and not failed:
             mid, item, base_ms = pending_target
             meeting = self.meeting_store.get_meeting(mid) if self.meeting_store is not None else None
             if meeting is not None:
@@ -590,6 +601,7 @@ class AudioRecoveryDialog(QDialog):
         rec = self._current_recognizer()
         if (item := self._selected()) and rec is not None:
             self.output.clear()
+            self._decoded_partial = False
             self._decoded_key = self._item_key(item)
             self._decoded_segments = []
             self._pending_backfill_target = None

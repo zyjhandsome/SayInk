@@ -1118,6 +1118,7 @@ class TextPaster:
         self._restore_expected: tuple[int | None, str] | None = None
         self._last_fallback_seq_num: int | None = None
         self._last_fallback_text: str = ""
+        self._last_fallback_hwnd: int = 0
 
     @property
     def _restore_snapshot(self) -> ClipboardSnapshot | None:
@@ -1135,6 +1136,7 @@ class TextPaster:
         """Clear consecutive continuous-mode clipboard fallback accumulation state."""
         self._last_fallback_seq_num = None
         self._last_fallback_text = ""
+        self._last_fallback_hwnd = 0
 
     def cancel(self) -> None:
         """Forget a paste whose shortcut has not been sent yet and clear pending restore."""
@@ -1155,8 +1157,12 @@ class TextPaster:
             return
         self._copy_clipboard_with_retry(text)
 
-    def _can_append_to_fallback_clipboard(self, append_fallback: bool) -> bool:
+    def _can_append_to_fallback_clipboard(
+        self, append_fallback: bool, target_hwnd: int | None = None,
+    ) -> bool:
         if not append_fallback or not self._last_fallback_text:
+            return False
+        if int(target_hwnd or 0) != int(self._last_fallback_hwnd or 0):
             return False
         current_seq = self._current_clipboard_seq()
         if self._last_fallback_seq_num is not None and current_seq is not None:
@@ -1168,16 +1174,21 @@ class TextPaster:
         except Exception:
             return False
 
-    def _prepare_fallback_text(self, text: str, *, append_fallback: bool) -> str:
-        if self._can_append_to_fallback_clipboard(append_fallback):
+    def _prepare_fallback_text(
+        self, text: str, *, append_fallback: bool, target_hwnd: int | None = None,
+    ) -> str:
+        if self._can_append_to_fallback_clipboard(append_fallback, target_hwnd):
             return f"{self._last_fallback_text}\n{text}"
         return text
 
-    def _record_fallback_clipboard(self, written_text: str, *, enabled: bool) -> None:
+    def _record_fallback_clipboard(
+        self, written_text: str, *, enabled: bool, target_hwnd: int | None = None,
+    ) -> None:
         if not enabled:
             self.reset_fallback_accumulator()
             return
         self._last_fallback_text = written_text
+        self._last_fallback_hwnd = int(target_hwnd or 0)
         self._last_fallback_seq_num = self._current_clipboard_seq()
 
     def _capture_clipboard_snapshot(self) -> ClipboardSnapshot:
@@ -1427,11 +1438,14 @@ class TextPaster:
         *,
         prior_fallback: str,
         append_fallback: bool,
+        target_hwnd: int | None = None,
     ) -> None:
         fallback_text = f"{prior_fallback}\n{text}" if (append_fallback and prior_fallback) else text
         try:
             self._write_clipboard_text(fallback_text, exclude_from_history=False)
-            self._record_fallback_clipboard(fallback_text, enabled=append_fallback)
+            self._record_fallback_clipboard(
+                fallback_text, enabled=append_fallback, target_hwnd=target_hwnd,
+            )
         except Exception:
             log.debug("回退写入剪贴板（保留 Win+V）失败", exc_info=True)
 
@@ -1465,13 +1479,19 @@ class TextPaster:
             stripped = text.rstrip("\r\n")
             if "\r" in stripped or "\n" in stripped:
                 self._publish_delayed_fallback(
-                    stripped, prior_fallback=prior_fallback, append_fallback=append_fallback
+                    stripped,
+                    prior_fallback=prior_fallback,
+                    append_fallback=append_fallback,
+                    target_hwnd=hwnd,
                 )
                 finish(PasteResult("skipped", target_app=target_app, detail="terminal_multiline"))
                 return
         if skip_now:
             self._publish_delayed_fallback(
-                text, prior_fallback=prior_fallback, append_fallback=append_fallback
+                text,
+                prior_fallback=prior_fallback,
+                append_fallback=append_fallback,
+                target_hwnd=hwnd,
             )
             status = "skipped" if skip_now in ("readonly_target", "terminal_multiline") else "clipboard"
             finish(PasteResult(status, target_app=target_app, detail=skip_now))
@@ -1484,7 +1504,10 @@ class TextPaster:
         except Exception as exc:
             log.warning("模拟粘贴失败: %s", exc)
             self._publish_delayed_fallback(
-                text, prior_fallback=prior_fallback, append_fallback=append_fallback
+                text,
+                prior_fallback=prior_fallback,
+                append_fallback=append_fallback,
+                target_hwnd=hwnd,
             )
             finish(PasteResult("clipboard", target_app=target_app))
             return
@@ -1560,10 +1583,15 @@ class TextPaster:
 
         if not has_target:
             self._clear_clipboard_restore()
-            fallback_text = self._prepare_fallback_text(text, append_fallback=append_fallback)
+            fallback_hwnd = int(target_hwnd or 0)
+            fallback_text = self._prepare_fallback_text(
+                text, append_fallback=append_fallback, target_hwnd=fallback_hwnd,
+            )
             try:
                 self._write_clipboard_text(fallback_text, exclude_from_history=False)
-                self._record_fallback_clipboard(fallback_text, enabled=append_fallback)
+                self._record_fallback_clipboard(
+                    fallback_text, enabled=append_fallback, target_hwnd=fallback_hwnd,
+                )
             except Exception as exc:
                 log.error("写入剪贴板失败: %s", exc)
                 callback(PasteResult("error", target_app=resolved_app, detail=str(exc)))
@@ -1574,7 +1602,7 @@ class TextPaster:
 
         prior_fallback = (
             self._last_fallback_text
-            if self._can_append_to_fallback_clipboard(append_fallback)
+            if self._can_append_to_fallback_clipboard(append_fallback, int(target_hwnd or 0))
             else ""
         )
         old_snapshot = self._prepare_clipboard_backup()
@@ -1674,10 +1702,15 @@ class TextPaster:
 
         if not has_target:
             self._clear_clipboard_restore()
-            fallback_text = self._prepare_fallback_text(text, append_fallback=append_fallback)
+            fallback_hwnd = int(target_hwnd or 0)
+            fallback_text = self._prepare_fallback_text(
+                text, append_fallback=append_fallback, target_hwnd=fallback_hwnd,
+            )
             try:
                 self._write_clipboard_text(fallback_text, exclude_from_history=False)
-                self._record_fallback_clipboard(fallback_text, enabled=append_fallback)
+                self._record_fallback_clipboard(
+                    fallback_text, enabled=append_fallback, target_hwnd=fallback_hwnd,
+                )
             except Exception as exc:
                 return PasteResult("error", target_app=resolved_app, detail=str(exc))
             status = "skipped" if skip_detail in ("readonly_target", "terminal_multiline") else "clipboard"
@@ -1685,7 +1718,7 @@ class TextPaster:
 
         prior_fallback = (
             self._last_fallback_text
-            if self._can_append_to_fallback_clipboard(append_fallback)
+            if self._can_append_to_fallback_clipboard(append_fallback, int(target_hwnd or 0))
             else ""
         )
         old_snapshot = self._prepare_clipboard_backup()
@@ -1707,7 +1740,10 @@ class TextPaster:
         except Exception:
             self._clear_clipboard_restore()
             self._publish_delayed_fallback(
-                text, prior_fallback=prior_fallback, append_fallback=append_fallback
+                text,
+                prior_fallback=prior_fallback,
+                append_fallback=append_fallback,
+                target_hwnd=hwnd,
             )
             return PasteResult("clipboard", target_app=resolved_app)
         finally:

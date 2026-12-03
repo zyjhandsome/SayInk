@@ -761,11 +761,21 @@ class SpeechSegmenter:
 
     def _should_drop(self) -> bool:
         spoken = self._total_samples - self._lead_samples
+        relax = int(getattr(self, "_relax_flush_samples", 0) or 0)
         if spoken < self._min_samples or self._loud_samples < self._min_loud_samples:
             # This is the tail of speech we already accepted, not an isolated
             # click. Do not discard it merely because the time limit split it.
-            return not (self._continuation and self._loud_samples > 0)
+            if self._continuation and self._loud_samples > 0:
+                return False
+            if relax and spoken >= relax and self._loud_samples > 0 and not self._noise_only():
+                self._relax_flush_samples = 0
+                return False
+            return True
         return self._noise_only()
+
+    def relax_final_hold_flush(self, min_sec: float = 0.08) -> None:
+        """Let one final hold flush keep a short clear word such as 「好」."""
+        self._relax_flush_samples = max(1, int(self._rate * float(min_sec)))
 
     def _noise_only(self) -> bool:
         # A segment opened by loud noise before the floor was trusted: once it

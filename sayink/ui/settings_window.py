@@ -528,6 +528,7 @@ class SettingsWindow(QWidget):
         ap.update_install_requested.connect(self.update_install_requested.emit)
         ap.auto_update_toggled.connect(self._on_about_auto_update_toggled)
         ap.setting_navigation_requested.connect(self._open_about_setting)
+        ap.diagnostics_export_requested.connect(self._export_diagnostics_bundle)
 
     def reapply_theme(self) -> None:
         """Refresh dialog chrome after design tokens were activated."""
@@ -578,6 +579,34 @@ class SettingsWindow(QWidget):
         self.show_page(0)
         self.navigation_requested.emit("general")
         self.general_page.reveal_proxy_settings()
+
+    def _export_diagnostics_bundle(self) -> None:
+        from pathlib import Path
+
+        from sayink.diagnostics_export import export_diagnostics_bundle, suggest_diagnostics_filename
+        from sayink.ui.history_export import export_save_path
+
+        default_path = export_save_path(suggest_diagnostics_filename())
+        with native_file_dialog(self):
+            chosen, _selected_filter = QFileDialog.getSaveFileName(
+                self,
+                "导出脱敏诊断包",
+                default_path,
+                "诊断压缩包 (*.zip);;所有文件 (*)",
+            )
+        if not chosen:
+            return
+        target = Path(chosen)
+        if not target.suffix:
+            target = target.with_suffix(".zip")
+        try:
+            result = export_diagnostics_bundle(target, config=self._config)
+        except OSError as exc:
+            log.warning("导出脱敏诊断包失败: %s", exc)
+            self.about_page.set_diagnostics_status("导出失败，请检查目标目录权限后重试", error=True)
+            return
+        log.info("已导出脱敏诊断包: %s (%d files)", result.path.name, len(result.included_files))
+        self.about_page.set_diagnostics_status(f"已导出：{result.path.name}")
 
     def _open_about_setting(self, page: str, focus: str = "") -> None:
         self.show_page({"general": 0, "engine": 1, "polish": 2}[page])
@@ -1197,6 +1226,8 @@ class SettingsWindow(QWidget):
             return True
         if callable(self._preserves_pending_checker) and bool(self._preserves_pending_checker()):
             return True
+        # Busy capture is deferred by the reload coordinator, so the dialog
+        # must not offer to discard speech that will actually be kept.
         if callable(self._capture_active_checker) and bool(self._capture_active_checker()):
             return True
         if callable(self._recording_busy) and bool(self._recording_busy()):
@@ -1832,6 +1863,15 @@ class SettingsWindow(QWidget):
         self._config.set("meeting.model_name", pp.minutes_model_edit.text().strip())
         self._config.set("meeting.template_id", str(pp.minutes_template_combo.currentData() or "general"))
         self._config.set("meeting.output_language", str(pp.minutes_language_combo.currentData() or "auto"))
+        max_out = int(pp.minutes_max_output_spin.value())
+        ctx_win = max(int(pp.minutes_context_spin.value()), max_out + 4096)
+        if ctx_win != pp.minutes_context_spin.value():
+            blocker = QSignalBlocker(pp.minutes_context_spin)
+            pp.minutes_context_spin.setValue(min(pp.minutes_context_spin.maximum(), ctx_win))
+            del blocker
+        self._config.set("meeting.max_output_tokens", max_out)
+        self._config.set("meeting.context_window_tokens", int(pp.minutes_context_spin.value()))
+        self._config.set("meeting.disable_thinking", bool(pp.minutes_disable_thinking_row.isChecked()))
 
     def _on_minutes_auto_toggled(self, enabled: bool) -> None:
         if self._loading:
@@ -1899,6 +1939,13 @@ class SettingsWindow(QWidget):
                 f"{format_hotkey(hotkey)} 是系统或常用软件的快捷键，"
                 "占用后它在其他软件里会失效。请换一个组合，例如 Alt + X。"
             )
+        else:
+            taken = {
+                str(self._config.get("audio.paste_last_hotkey", "") or "").strip().lower(),
+                str(self._config.get("audio.rewrite_hotkey", "") or "").strip().lower(),
+            }
+            if hotkey.lower() in taken:
+                problem = f"{format_hotkey(hotkey)} 已被重贴上一句或选中改写占用，请换一个组合。"
         if problem:
             saved_hotkey = self._config.get("hotkey", DEFAULT_HOTKEY)
             self._loading = True
@@ -1930,6 +1977,7 @@ class SettingsWindow(QWidget):
             return
         parts = [p.strip() for p in cleaned.split("+") if p.strip()]
         modifiers = {"ctrl", "alt", "shift", "win", "cmd"}
+        non_mods = [p for p in parts if p not in modifiers]
         has_mod = any(p in modifiers for p in parts)
         other_key = (
             "audio.rewrite_hotkey"
@@ -1945,6 +1993,14 @@ class SettingsWindow(QWidget):
             problem = f"{format_hotkey(cleaned)} 是系统常用快捷键，请换一个组合。"
         elif cleaned in {primary, sibling}:
             problem = f"{format_hotkey(cleaned)} 已被其他功能绑定，请换一个组合。"
+        elif (
+            config_key == "audio.paste_last_hotkey"
+            and len(parts) == 2
+            and "shift" in parts
+            and len(non_mods) == 1
+            and len(non_mods[0]) == 1
+        ):
+            problem = "重贴上一句不要只用 Shift + 字母，松键会把这个字母打进输入框。请改用 Alt 或 Ctrl。"
         if problem:
             prev = str(self._config.get(config_key, "") or "")
             self._loading = True
@@ -2053,11 +2109,7 @@ class SettingsWindow(QWidget):
         if not checked or self._loading:
             return
         was_active = self._is_capture_or_processing_active()
-        self._preserving_change_in_flight = True
-        try:
-            confirmed = self._confirm_discard_pending()
-        finally:
-            self._preserving_change_in_flight = False
+        confirmed = self._confirm_discard_pending()
         if not confirmed:
             self._revert_trigger_mode_radios()
             return

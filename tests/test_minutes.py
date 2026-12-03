@@ -40,7 +40,7 @@ from sayink.minutes_render import (
     replace_names_in_markdown,
 )
 from sayink.transcript_refiner import (
-    REFINE_SYSTEM_PROMPT, RefinementValidationError, RefinementUnit,
+    REFINE_SYSTEM_PROMPT, RefinementReadabilityError, RefinementValidationError, RefinementUnit, _CLAUSE_RESTART,
     refinement_chunks, refinement_user_prompt, render_refinement, validate_refinement,
 )
 
@@ -787,6 +787,42 @@ class TestRefinement:
             [RefinementUnit(1, 1, source)],
         )
 
+    def test_structured_refinement_preserves_markdown_through_generation(self, fake_httpx):
+        lines = [
+            TranscriptLine(0, 1, "API 试点只看登录和导出。如果用旧设备，导出限时15秒。"),
+            TranscriptLine(1000, 1, "先测登录，再测导出。"),
+        ]
+        units = refinement_chunks(lines)[0]
+        body = ("### API 试点\n\nAPI 试点只看以下内容。\n\n"
+                "- 登录。\n- 导出。如果用旧设备，导出限时15秒。\n\n"
+                "1. 先测登录。\n2. 再测导出。")
+        fake_httpx.script.append(_refined(units, body))
+        results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
+        assert errors == [] and results[0].markdown == body + "\n"
+        assert len(fake_httpx.calls) == 1
+
+    @pytest.mark.parametrize("body,reason", [
+        ("### 15秒\n\n1. 登录。\n2. 导出。", "数字"),
+        ("### 30秒\n\n- 登录。\n- 导出限时15秒。", "数字"),
+        ("### 验收条件", "正文"),
+        ("- 登录。\n- 说话人2：导出限时15秒。", "对话"),
+    ])
+    def test_headings_and_list_markers_cannot_supply_missing_facts(self, body, reason):
+        units = [RefinementUnit(1, 1, "登录。导出限时15秒。")]
+        with pytest.raises(RefinementValidationError, match=reason):
+            validate_refinement({"paragraphs": [{"source_ids": [1], "text": body}]}, units)
+
+    def test_spoken_list_labels_can_become_bullets(self):
+        units = [RefinementUnit(1, 1, "第一，登录。第二，导出限时15秒。")]
+        body = "- 登录。\n- 导出限时15秒。"
+        validate_refinement({"paragraphs": [{"source_ids": [1], "text": body}]}, units)
+
+    def test_list_number_cannot_replace_business_number(self):
+        units = [RefinementUnit(1, 1, "先记录缺陷数量2，再分配。")]
+        body = "1. 先记录缺陷数量。\n2. 再分配。"
+        with pytest.raises(RefinementValidationError, match="数字"):
+            validate_refinement({"paragraphs": [{"source_ids": [1], "text": body}]}, units)
+
     def test_repeated_qualifier_cannot_be_dropped(self):
         source = "可能下周评审，也可能再议。"
         edited = "可能下周评审，再议。"
@@ -813,6 +849,193 @@ class TestRefinement:
         assert len(fake_httpx.calls) == 2 and any("重新核对" in p for p in progress)
         retry_prompt = fake_httpx.calls[1]["payload"]["messages"][1]["content"]
         assert "上次结果未通过检查" in retry_prompt and "本月83万元" in retry_prompt
+
+    def test_fragmented_interview_answer_is_retried_with_context(self, fake_httpx):
+        fragments = [
+            "我我又你看这个什么是什么情况的？后现代怎么样？这个很多时候我我自己拍电影呢，我都是很很。",
+            "很感觉的去，我的感觉是这样子。然后我就朋就是很简单的感觉，然后我就觉得啊，应该是这样子。我可能我的对这个很多东西没有。",
+            "这呃要把它分分分析分施啊，还有就是很多理论呢，说真的我我真的是不懂，嗯，但是呃他们都把它全都。",
+            "嗯，理论理论化出来，呃，还有分分开来分得很清楚很清楚的。这个是他们的能力，这这个是他们也是非常，我觉得他们他们。",
+            "都比我厉害的，应该是这样，应该是这样子说。",
+        ]
+        lines = [TranscriptLine(i * 1000, 2, text) for i, text in enumerate(fragments)]
+        units = refinement_chunks(lines)[0]
+        quoted_copy = "“" + "".join(fragments) + "”"
+        edited = (
+            "说到后现代，我自己拍电影，很多时候是凭感觉。我的感觉很简单：我觉得应该是这样，就这样拍了。"
+            "很多东西，我可能没有去分析。还有很多理论，说真的，我真的不懂。"
+            "但他们能把这些东西都理论化，分开来分析，分得很清楚、很清楚。我觉得这是他们的能力。他们都比我厉害，应该这么说。"
+        )
+        fake_httpx.script.extend([_refined(units, quoted_copy), _refined(units, edited)])
+        results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
+        assert not errors and results[0].markdown == edited + "\n"
+        assert len(fake_httpx.calls) == 2
+        retry = fake_httpx.calls[1]["payload"]["messages"][1]["content"]
+        assert "原样照录的口吃" in retry and "我我又" in retry
+        assert [u["text"] for u in json.loads(retry.split("\n", 1)[1])["units"]] == fragments
+        for old, new, reason in [("可能", "", "条件"), ("不懂", "懂", "否定")]:
+            with pytest.raises(RefinementValidationError, match=reason):
+                validate_refinement(json.loads(_refined(units, edited.replace(old, new))), units)
+
+    @pytest.mark.parametrize("malformed", [1, True, "不是数组", {}, None])
+    def test_malformed_paragraphs_retry_from_original(self, fake_httpx, malformed):
+        lines = [TranscriptLine(0, 1, "先确认是否交付。")]
+        units = refinement_chunks(lines)[0]
+        fake_httpx.script.extend([json.dumps({"paragraphs": malformed}), _refined(units)])
+        results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
+        assert not errors and results[0].markdown.strip() == lines[0].text
+        first, second = [c["payload"]["messages"][1]["content"] for c in fake_httpx.calls]
+        assert "未返回正文段落" in second and "上一版如下" not in second
+        assert json.loads(first.split("\n", 1)[1]) == json.loads(second.split("\n", 1)[1])
+
+    def test_failed_fact_check_keeps_draft_and_fact_values_out_of_logs(self, fake_httpx, caplog):
+        lines = [TranscriptLine(0, 1, "内部样例合同预算18万元。")]
+        units = refinement_chunks(lines)[0]
+        bad = _refined(units, "内部样例合同预算19万元。")
+        fake_httpx.script.extend([bad, bad])
+        with caplog.at_level("INFO", logger="SayInk"):
+            results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
+        assert not results and len(errors) == 1 and len(fake_httpx.calls) == 2
+        retry = fake_httpx.calls[1]["payload"]["messages"][1]["content"]
+        assert "上一版如下" in retry and "内部样例合同预算19万元" in retry
+        assert "数字或单位被改动" in errors[0] and "数字或单位被改动" in caplog.text
+        for private in ("内部样例合同", "180000", "190000", "上一版如下"):
+            assert private not in errors[0] and private not in caplog.text
+
+    def test_repeated_unedited_answer_does_not_split_into_shorter_fragments(self, fake_httpx):
+        lines = [TranscriptLine(0, 1, "我我觉得要先听。"), TranscriptLine(1000, 1, "这这个问题很重要。")]
+        raw = _refined(refinement_chunks(lines)[0])
+        fake_httpx.script.extend([raw, raw])
+        results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
+        assert not results and "重新整理后仍未理顺" in errors[0]
+        assert len(fake_httpx.calls) == 2
+
+    def test_saved_interview_fragment_is_rejected_and_a_joined_answer_passes(self):
+        raw = [
+            "呃，内地啊，无论是这个电影的评论家，还是一般的学生呢，都喜欢把你的电影呢理解得比较高深一点啊。比如我看过一些文章啊，那就写的说是你的这个电影呢代表了什么？",
+            "什么什么结构啦，什么后现代主义啦，都是上升到很理论性的高度啊。啊，你是不是会觉得很很惊讶？因为你拍的时候可能都没有想到过这些词。",
+            "从来都是很多事情，我我都。",
+            "不知道的，他们这么说你是不是也挺高兴？",
+            "哈哈，我觉得啊。",
+            "我我又你看这个什么是什么情况的？后现代怎么样？这个很多时候我我自己拍电影呢，我都是很很。",
+            "很感觉的去，我的感觉是这样子。然后我就朋就是很简单的感觉，然后我就觉得啊，应该是这样子。我可能我的对这个很多东西没有。",
+            "这呃要把它分分分析分施啊，还有就是很多理论呢，说真的我我真的是不懂，嗯，但是呃他们都把它全都。",
+            "嗯，理论理论化出来，呃，还有分分开来分得很清楚很清楚的。这个是他们的能力，这这个是他们也是非常，我觉得他们他们。",
+            "都比我厉害的，应该是这样，应该是这样子说。",
+        ]
+        units = [RefinementUnit(i, 1 if i in (1, 2, 4) else 2, text) for i, text in enumerate(raw, 1)]
+        saved = [
+            ([1, 2], "内地无论是电影的评论家，还是一般的学生，都喜欢把你的电影理解得比较高深一点。比如我看过一些文章，说你的这个电影代表了什么什么结构，什么后现代主义，都是上升到很理论性的高度。你是不是会觉得很惊讶？因为你拍的时候可能都没有想到过这些词。"),
+            ([3, 4, 5, 6], "“从来都是很多事情，我我都不知道的。”\n\n“他们这么说你是不是也挺高兴？”\n\n“哈哈，我觉得啊。我又……你看这个什么是什么情况的？后现代怎么样？很多时候我自己拍电影呢，我都是很很……”"),
+            ([7], "很凭感觉地去，我的感觉是这样子。然后就是很简单地感觉，然后我就觉得啊，应该是这样子。我可能对我的很多东西没有……"),
+            ([8], "这要把它分析、分析、分施啊，还有就是很多理论，说真的我真的是不懂。嗯，但是他们都把它全都……"),
+            ([9], "嗯，理论化出来，还有分开来，分得很清楚、很清楚的。这个是他们的能力，这个是他们也非常，我觉得他们……"),
+            ([10], "都比我厉害的，应该是这样，应该是这样子说。"),
+        ]
+        with pytest.raises(RefinementReadabilityError) as caught:
+            validate_refinement(
+                {"paragraphs": [{"source_ids": ids, "text": text} for ids, text in saved]},
+                units,
+            )
+        message = caught.value.retry_hint
+        assert "我我都" in message and "分施" in message and "省略号" in message and "下一位" in message
+        assert "分施" not in str(caught.value)
+
+        joined = [
+            ([1, 2], "内地无论是电影的评论家，还是一般的学生，都喜欢把你的电影理解得比较高深一点。比如我看过一些文章，说你的电影代表了什么什么结构、什么后现代主义，都上升到很理论性的高度。你是不是会觉得很惊讶？因为你拍的时候可能都没有想到过这些词。"),
+            ([3], "“从来都是很多事情，我都……”"),
+            ([4], "“不知道的，他们这么说你是不是也挺高兴？”"),
+            ([5], "“哈哈，我觉得……”"),
+            ([6, 7, 8, 9, 10], "说到后现代怎么样，我自己拍电影，很多时候是凭感觉去的。我的感觉是这样，很简单，我觉得应该是这样，就这样拍了。很多东西，我可能没有拿来分析。还有很多理论，说真的，我真的不懂。但是他们都把它理论化出来，还能分开来，分得很清楚、很清楚。这个是他们的能力。我觉得他们都比我厉害，应该是这样，应该是这样子说。"),
+        ]
+        validate_refinement({"paragraphs": [{"source_ids": ids, "text": text} for ids, text in joined]}, units)
+        validate_refinement(
+            {"paragraphs": [{"source_ids": [1], "text": "她说得很清楚，很清楚。"}]},
+            [RefinementUnit(1, 1, "她说得很清楚很清楚。")],
+        )
+        with pytest.raises(RefinementReadabilityError, match="说话人"):
+            validate_refinement(
+                {"paragraphs": [{"source_ids": [1], "text": "说话人2说：先讨论预算。"}]},
+                [RefinementUnit(1, 1, "先讨论预算。")],
+            )
+        # Preserving the continuation's words doesn't make “都是很……” a readable sentence.
+        continued = [
+            ([1, 2], joined[0][1]),
+            ([3], joined[1][1]),
+            ([4], joined[2][1]),
+            ([5, 6], "我觉得啊。我又，你看这个什么是什么情况的？后现代怎么样？很多时候我自己拍电影，我都是很……"),
+            ([7, 8, 9, 10], "很凭感觉地去，我的感觉是这样子。然后就是很简单的感觉，我觉得应该是这样子。我可能对很多东西没有。这要把它分析啊，还有很多理论，说真的我真的不懂。但是他们都把它理论化出来，分开来，分得很清楚、很清楚。这个是他们的能力。我觉得他们都比我厉害，应该是这样，应该是这样子说。"),
+        ]
+        with pytest.raises(RefinementReadabilityError, match="连续发言"):
+            validate_refinement(
+                {"paragraphs": [{"source_ids": ids, "text": text} for ids, text in continued]},
+                units,
+            )
+        with pytest.raises(RefinementReadabilityError, match="省略号"):
+            validate_refinement(
+                {"paragraphs": [
+                    {"source_ids": [1], "text": "我自己拍电影，我都是很……"},
+                    {"source_ids": [2], "text": "然后就换了一个话题。"},
+                ]},
+                [
+                    RefinementUnit(1, 2, "我自己拍电影呢，我都是很很。"),
+                    RefinementUnit(2, 2, "很感觉的去，我的感觉是这样子。"),
+                ],
+            )
+
+    def test_emphasis_and_interrupted_laughter_can_be_preserved(self):
+        source = "哈哈，我觉得……她说得很清楚，很清楚。我还是想再听听。"
+        units = [RefinementUnit(1, 2, source)]
+        validate_refinement(json.loads(_refined(units, source)), units)
+
+    @pytest.mark.parametrize("ending", ["……", "。"])
+    def test_same_speaker_continuation_gets_a_joined_retry(self, fake_httpx, ending):
+        lines = [TranscriptLine(0, 2, "拍电影的时候，我都是很很。"), TranscriptLine(1, 2, "很凭感觉的。")]
+        units = refinement_chunks(lines)[0]
+        broken = [{"source_ids": [1], "text": "拍电影，我都是很" + ending},
+                  {"source_ids": [2], "text": "很凭感觉的。"}]
+        joined = "我拍电影的时候都是凭感觉。"
+        fake_httpx.script.extend([json.dumps({"paragraphs": broken}, ensure_ascii=False), _refined(units, joined)])
+        results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
+        assert not errors and results[0].markdown.strip() == joined
+        assert len(fake_httpx.calls) == 2 and "连续发言" in fake_httpx.calls[1]["payload"]["messages"][1]["content"]
+
+    def test_chunking_keeps_a_restarted_phrase_together_when_it_fits(self):
+        lines = [TranscriptLine(0, 1, "这是前一个话题。" * 22), TranscriptLine(1, 2, "谈到自己拍电影，我都是很很。"),
+                 TranscriptLine(2, 2, "很凭感觉的。" + "接着讨论镜头怎么拍。" * 5)]
+        chunks = refinement_chunks(lines, max_chars=200)
+        assert [[u.source_id for u in chunk] for chunk in chunks] == [[1], [2, 3]]
+
+    @pytest.mark.parametrize("first,second", [
+        ("先做比较。", "比较完再决定。"), ("这个方案很特别。", "特别之处是成本低。"),
+    ])
+    def test_complete_sentences_can_repeat_a_word_at_the_boundary(self, first, second):
+        units = [RefinementUnit(1, 2, first), RefinementUnit(2, 2, second)]
+        validate_refinement(json.loads(_refined(units)), units)
+
+    def test_unavoidable_chunk_boundary_still_checks_the_dangling_phrase(self, fake_httpx):
+        first = "新的议题开始了。" * 22 + "拍电影的时候，我都是很很。"
+        second = "很凭感觉的。" + "我自己的感受是这样的。" * 5
+        lines = [TranscriptLine(0, 2, first), TranscriptLine(1, 2, second)]
+        left, right = refinement_chunks(lines, max_chars=200)
+        corrected = first.replace("我都是很很。", "说说我的感受。")
+        fake_httpx.script.extend([_refined(left, first.replace("很很。", "很……")),
+                                  _refined(left, corrected), _refined(right, second)])
+        results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"), chunk_chars=200)))
+        assert not errors and results[0].markdown == corrected + "\n\n" + second + "\n"
+        assert len(fake_httpx.calls) == 3
+
+    def test_truncated_request_splits_before_the_unfinished_sentence(self, fake_httpx):
+        lines = [TranscriptLine(0, 1, "你怎么看？"), TranscriptLine(1, 2, "我自己拍电影呢，我都是很很。"),
+                 TranscriptLine(2, 2, "很凭感觉的。")]
+        units = refinement_chunks(lines)[0]
+        joined = "我自己拍电影，就是凭感觉。"
+        fake_httpx.script.extend([(200, "", "length"), _refined(units[:1]), _refined(units[1:], joined)])
+        results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
+        assert not errors and results[0].markdown == lines[0].text + "\n\n" + joined + "\n"
+        inputs = [json.loads(c["payload"]["messages"][1]["content"].split("\n", 1)[1])["units"]
+                  for c in fake_httpx.calls]
+        assert [[u["source_id"] for u in group] for group in inputs] == [[1, 2, 3], [1], [2, 3]]
 
     def test_truncated_reply_is_retried_even_if_it_is_valid_json(self, fake_httpx):
         lines = [TranscriptLine(0, 1, "不能改变原意。")]
@@ -885,9 +1108,11 @@ def test_fingerprint_covers_source_provider_model_template_and_language():
     baseline = request_fingerprint(request)
     for key, value in dict(api_url="https://other.test", api_key="other", model_name="other", output_language="en",
                            template=get_template("standup"), context=MeetingContext(notes_user="changed"),
-                           lines=[TranscriptLine(0, 1, "different")], max_output_tokens=2048).items():
+                           lines=[TranscriptLine(0, 1, "different")]).items():
         assert request_fingerprint(replace(request, **{key: value})) != baseline
     assert request_fingerprint(replace(request, checkpoints={"ignored": "ignored"})) == baseline
+    # Steps are keyed by their exact prompt, so a larger budget may reuse them.
+    assert request_fingerprint(replace(request, max_output_tokens=2048)) == baseline
 
 
 def test_empty_and_malformed_minutes_never_publish(fake_httpx):
@@ -1051,6 +1276,11 @@ def _echo_refinement_request(payload):
     return data, json.dumps({"paragraphs": paragraphs}, ensure_ascii=False)
 
 
+def _without_clause_restarts(text):
+    """Remove a clause-initial false start while keeping the syllable it leads into."""
+    return _CLAUSE_RESTART.sub(lambda match: (match.group(1) or match.group(2)) + match.group(0)[-1], text)
+
+
 def test_real_transcript_recovers_from_repeated_truncation_without_losing_sources(fake_httpx):
     import re
     from pathlib import Path
@@ -1065,6 +1295,12 @@ def test_real_transcript_recovers_from_repeated_truncation_without_losing_source
         data, reply = _echo_refinement_request(payload)
         size = sum(len(unit["text"]) for unit in data["units"])
         sizes.append(size)
+        if size <= 250:
+            # A fitting slice of this recording still contains several false starts.
+            # Return them cleaned so the reply can be saved; truncation itself still splits.
+            cleaned = [{"source_ids": [unit["source_id"]], "text": _without_clause_restarts(unit["text"])}
+                       for unit in data["units"]]
+            reply = json.dumps({"paragraphs": cleaned}, ensure_ascii=False)
         return (200, reply, "length" if size > 250 else "stop")
     fake_httpx.responder = responder
     result, errors, progress = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
@@ -1073,7 +1309,9 @@ def test_real_transcript_recovers_from_repeated_truncation_without_losing_source
     units = [unit for chunk in original for unit in chunk]
     paragraphs = json.loads(result[0].json_payload)["paragraphs"]
     assert [source for paragraph in paragraphs for source in paragraph["source_ids"]] == [unit.source_id for unit in units]
-    assert "".join(paragraph["text"].replace("\n", "") for paragraph in paragraphs) == "".join(line.text for line in lines)
+    assert [paragraph["text"].replace("\n", "") for paragraph in paragraphs] == [
+        _without_clause_restarts(unit.text) for unit in units
+    ]
     assert sizes[0] > 250 and any(size <= 250 for size in sizes)
     assert any("自动拆小" in line for line in progress)
 

@@ -527,6 +527,29 @@ class TestConsecutiveFallbackAccumulation:
         paster.paste_async("第四段", out.append, target_hwnd=100, target_app="Code.exe", append_fallback=True)
         assert clipboard["text"] == "第四段"
 
+    def test_append_fallback_does_not_cross_target_windows(self, monkeypatch):
+        clipboard = {"text": "", "seq": 100}
+
+        def _copy(val: str) -> None:
+            clipboard["text"] = val
+            clipboard["seq"] += 1
+
+        monkeypatch.setattr(tp_mod.QTimer, "singleShot", lambda _ms, fn: fn())
+        monkeypatch.setattr(tp_mod.pyperclip, "copy", _copy)
+        monkeypatch.setattr(tp_mod.pyperclip, "paste", lambda: clipboard["text"])
+        monkeypatch.setattr(tp_mod.sys, "platform", "win32")
+        monkeypatch.setattr(tp_mod, "get_win32_clipboard_sequence_number", lambda: clipboard["seq"])
+        monkeypatch.setattr(tp_mod, "get_foreground_window_info", lambda: (999, "PDF Reader", 22222))
+        monkeypatch.setattr(tp_mod, "target_rejects_synthetic_input", lambda _info: False)
+        monkeypatch.setattr(tp_mod, "_is_ime_composing", lambda *_a: False)
+        monkeypatch.setattr(tp_mod, "is_native_readonly_edit", lambda *_a: False)
+
+        paster = TextPaster()
+        out: list[PasteResult] = []
+        paster.paste_async("发给自己的私密密码备注", out.append, target_hwnd=11, target_app="notepad.exe", append_fallback=True)
+        paster.paste_async("好的马上发你", out.append, target_hwnd=22, target_app="WeChat.exe", append_fallback=True)
+        assert clipboard["text"] == "好的马上发你"
+
 
 # ---------------------------------------------------------------------------
 # 5. Win32 Win+V / Cloud Exclusion & Custom HGLOBAL Snapshot Preservation

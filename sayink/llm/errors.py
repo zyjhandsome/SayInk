@@ -18,7 +18,21 @@ class LLMResponseError(RuntimeError):
 
 
 class LLMTruncatedError(LLMResponseError):
-    """The provider stopped at its output limit; the text is incomplete."""
+    """The provider stopped at its output limit; the text is incomplete.
+
+    ``visible_chars`` / ``reasoning_chars`` count what arrived before the cut
+    (``-1`` when unknown), so callers can tell an answer that ran out of room
+    from a reasoning model that spent the whole budget thinking.
+    """
+
+    def __init__(self, *args: Any, visible_chars: int = -1, reasoning_chars: int = -1) -> None:
+        super().__init__(*args)
+        self.visible_chars = visible_chars
+        self.reasoning_chars = reasoning_chars
+
+    @property
+    def reasoning_only(self) -> bool:
+        return self.visible_chars == 0 and self.reasoning_chars > 0
 
 
 class LLMBrokenStream(LLMResponseError):

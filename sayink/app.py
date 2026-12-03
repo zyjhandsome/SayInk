@@ -742,7 +742,10 @@ class App(QObject):
         self._paster = (
             m.paster
             if m is not None and m.paster is not None
-            else TextPaster(restore_clipboard=self._config.get("output.restore_clipboard", True))
+            else TextPaster(
+                restore_clipboard=self._config.get("output.restore_clipboard", True),
+                keep_on_unverified=True,
+            )
         )
         self._sound = (
             m.sound
@@ -814,7 +817,15 @@ class App(QObject):
     def _meeting_active(self) -> bool:
         """A meeting owns the audio pipeline (live, paused or draining)."""
         meeting = self._meeting_or_none()
-        return meeting is not None and meeting.is_active
+        if meeting is None:
+            return False
+        active = getattr(meeting, "is_active", None)
+        if callable(active):
+            try:
+                return bool(active())
+            except Exception:
+                return False
+        return bool(active)
 
     def _capture_open(self) -> bool:
         """A hold or continuous listen still owns the device."""
@@ -871,8 +882,13 @@ class App(QObject):
         return format_hotkey(self._config.get("hotkey", DEFAULT_HOTKEY))
 
     def _refresh_continuous_ui_after_output(self) -> None:
+        floating = self._floating
+        if getattr(floating, "_unsaved_recovery_active", False) or self._toast_guard_active():
+            return
+        if self._pipeline_busy():
+            return
         if self._continuous_session_active():
-            self._floating.show_listening()
+            floating.show_listening()
         elif self._continuous_user_stopped and self._pending_segment_count() > 0:
             pending = self._pending_segment_count()
             self._floating.show_continuous_stopped(f"正在处理剩余内容（{pending} 段）")
@@ -920,6 +936,9 @@ class App(QObject):
         self._connect_history_settlement()
         self._connect_stage1_signals()
         self._hotkey_mgr.listener_status.connect(self._on_hotkey_listener_status)
+        lock_sig = getattr(self._hotkey_mgr, "session_lock_changed", None)
+        if lock_sig is not None and hasattr(lock_sig, "connect"):
+            lock_sig.connect(self._on_session_lock_changed)
 
         self._recorder.volume_changed.connect(self._floating.update_volume)
         self._recorder.recording_finished.connect(self._on_recording_finished)
@@ -1033,6 +1052,29 @@ class App(QObject):
             log.info("快捷键长按：结束持续转写")
             self._stop_continuous_user_session()
 
+    def _on_session_lock_changed(self, locked: bool) -> None:
+        """Stop continuous listening and pause a live meeting when the desktop locks."""
+        if locked:
+            self._session_locked = True
+            if self._continuous_session_active():
+                log.info("锁屏：停止持续转写")
+                self._session_lock_notice = "continuous"
+                self._stop_continuous_user_session()
+            elif self._meeting_active() and self._meeting.state is MeetingState.LIVE:
+                log.info("锁屏：暂停会议采集")
+                self._session_lock_notice = "meeting"
+                self.pause_meeting_capture()
+                self._meeting.pause("锁屏期间已暂停采集")
+                self._floating.show_meeting_paused(self._meeting.paused_detail)
+            return
+        notice = str(self._safe_attr("_session_lock_notice", "") or "")
+        self._session_lock_notice = ""
+        self._session_locked = False
+        if notice == "continuous":
+            self._floating.show_info("锁屏期间已停止持续转写", "需要时再长按快捷键开始")
+        elif notice == "meeting":
+            self._floating.show_meeting_paused("锁屏期间已暂停采集，解锁后可在会议页继续")
+
     def _sync_continuous_listening_ui(self, active: bool) -> None:
         """Tray stop entry + hotkey toggle-stop follow the continuous session."""
         for owner, name in (
@@ -1042,6 +1084,14 @@ class App(QObject):
             setter = getattr(owner, name, None)
             if callable(setter):
                 setter(bool(active))
+        tray = self._safe_attr("_tray")
+        set_recording = getattr(tray, "set_recording", None)
+        if callable(set_recording) and not self._meeting_active():
+            set_recording(bool(active))
+        main = self._safe_attr("_main")
+        mark = getattr(main, "set_continuous_listening", None)
+        if callable(mark):
+            mark(bool(active))
 
     def _set_cancellable_processing(self, active: bool) -> None:
         setter = getattr(self._safe_attr("_hotkey_mgr"), "set_cancellable_processing", None)
@@ -1049,14 +1099,22 @@ class App(QObject):
             setter(bool(active))
 
     def _on_esc_cancel_processing(self) -> None:
-        """Esc after key-up while the single-shot sentence is still being recognized."""
+        """Esc after key-up while the single-shot sentence is still being recognized or polished."""
         if self._meeting_active() or self._continuous_session_active():
             return
         if self._recorder.is_recording:
             return
+        pipe = self._output_pipeline()
+        if pipe.busy and pipe.stage is OutputStage.POLISH and not (
+            self._is_transcribing or self._segment_queue
+        ):
+            log.info("Esc：取消正在进行的润色")
+            self._cancel_inflight_polish()
+            return
         if self._is_transcribing or self._segment_queue:
             log.info("Esc：取消正在识别的上一句")
             self._cancel_latest_hold_recognition()
+            return
         self._set_cancellable_processing(False)
 
     def _apply_audio_config(self):
@@ -1134,11 +1192,12 @@ class App(QObject):
         if self._meeting_active():
             return True
         recorder = self._safe_attr("_recorder")
-        return bool(
-            recorder is not None
-            and getattr(recorder, "is_recording", False)
-            and not getattr(recorder, "is_continuous", False)
-        )
+        if recorder is not None and (
+            getattr(recorder, "is_continuous", False)
+            or getattr(recorder, "is_recording", False)
+        ):
+            return True
+        return bool(self._pipeline_busy() or self._safe_attr("_segment_queue"))
 
     def _drop_unrecognized_meeting_audio(self, reason: str = "模型不可用") -> int:
         """Tell the user when draining drops audio because no model can take it."""
@@ -1315,13 +1374,19 @@ class App(QObject):
             self._later(RESULT_TOAST_WITH_HINT_MS, self._refresh_continuous_ui_after_output)
             return
         source = self._capture_source_name()
+        holding = bool(getattr(self._recorder, "is_recording", False)) and not self._is_continuous_mode()
         self._floating.show_warning(
             "似乎没采集到声音",
-            f"请检查{source}设备与系统隐私权限",
+            "当前单次录音长时间未检测到声音" if holding else f"请检查{source}设备与系统隐私权限",
+            keep_continuous=self._continuous_session_active(),
         )
         self._tray.showMessage(
             "SayInk",
-            f"持续监听中长时间未检测到语音，请检查{source}与设备设置。",
+            (
+                f"当前单次录音长时间未检测到声音，请检查{source}。"
+                if holding
+                else f"持续转写中长时间未检测到语音，请检查{source}与设备设置。"
+            ),
             QSystemTrayIcon.MessageIcon.Warning,
             6000,
         )
@@ -1754,7 +1819,10 @@ class App(QObject):
             self._show_model_not_ready()
             return False
         if self._pipeline_busy() or getattr(self._recorder, "is_recording", False) or self._segment_queue:
-            self._floating.show_busy_transcribing()
+            if self._continuous_session_active() or getattr(self._recorder, "is_continuous", False):
+                self._floating.show_info("持续转写进行中", "请先结束监听后再使用选中改写")
+            else:
+                self._floating.show_busy_transcribing()
             return False
 
         backend = self._window_input_backend()
@@ -2156,23 +2224,29 @@ class App(QObject):
             return
         pipe = self._output_pipeline()
         if pipe.busy and pipe.stage is OutputStage.POLISH:
-            self._hold_paste_sent = True
-            self._active_rewrite = None
-            self._inflight_rewrite_target = None
-            self._inflight_rewrite_token = 0
-            cancel_rw = getattr(self._polisher, "cancel_rewrite", None)
-            if callable(cancel_rw):
-                cancel_rw()
-            self._polisher.cancel()
-            pipe.busy = False
-            pipe.invalidated_token = pipe.token
-            pipe.token += 1
-            pipe.stage = OutputStage.IDLE
-            pipe.output_pending_record = None
-            self._clear_live_transcript()
-            self._reset_recording_ui_after_abort()
-            self._floating.show_cancelled()
-            self._later(0, self._apply_pending_recognition_settings)
+            self._cancel_inflight_polish()
+
+    def _cancel_inflight_polish(self) -> None:
+        """Drop the polish that has not been sent. Esc and the bar button share this."""
+        pipe = self._output_pipeline()
+        self._hold_paste_sent = True
+        self._active_rewrite = None
+        self._inflight_rewrite_target = None
+        self._inflight_rewrite_token = 0
+        cancel_rw = getattr(self._polisher, "cancel_rewrite", None)
+        if callable(cancel_rw):
+            cancel_rw()
+        self._polisher.cancel()
+        pipe.busy = False
+        pipe.invalidated_token = pipe.token
+        pipe.token += 1
+        pipe.stage = OutputStage.IDLE
+        pipe.output_pending_record = None
+        self._set_cancellable_processing(False)
+        self._clear_live_transcript()
+        self._reset_recording_ui_after_abort()
+        self._floating.show_cancelled()
+        self._later(0, self._apply_pending_recognition_settings)
 
     def _cancel_latest_hold_recognition(self) -> None:
         """Drop the released hold still being recognized (queue + in-flight slice + its row)."""
@@ -2214,17 +2288,30 @@ class App(QObject):
             self._sound.play_error()
             self._floating.show_meeting_paused(self._meeting.paused_detail)
             return
-        if self._recorder.is_continuous:
-            self._stop_continuous_listening()
-        self._sync_continuous_listening_ui(False)
-        if self._buffered_speech_pending():
-            # The device dropped mid-sentence but what was captured before it
-            # is still being recognized: its delivery must not read 「已发送」.
+        continuous_drop = bool(self._recorder.is_continuous)
+        pending_speech = self._buffered_speech_pending()
+        if pending_speech:
             self._output_pipeline().capture_lost_notice = CAPTURE_LOST_NOTICE
+        if continuous_drop:
+            self._continuous_user_stopped = True
+            if self._recorder.is_continuous or self._recorder.is_recording:
+                self._recorder.stop_continuous()
+            self._sync_continuous_listening_ui(False)
+            self._enqueue_history_cleanup()
+            if not self._pending_segment_count():
+                self._maybe_finish_dictation_speakers()
+        elif (self._live_committed or "").strip() and not self._is_transcribing and not self._segment_queue:
+            self._emit_hold_output_if_ready(continuous=False)
+        elif not self._is_transcribing and not self._segment_queue:
+            self._hold_in_progress = False
+            self._set_cancellable_processing(False)
+        self._sync_continuous_listening_ui(False)
         self._tray.set_recording(False)
         self._tray.set_activity_tooltip(None)
         self._sound.play_error()
-        self._floating.show_error(self._friendly_error(error_msg))
+        if not pending_speech:
+            self._floating.show_error(self._friendly_error(error_msg))
+            self._arm_toast_guard(5000)
 
     def _buffered_speech_pending(self) -> bool:
         if self._safe_attr("_hold_paste_sent", False) and not self._continuous_session_active():
@@ -2239,6 +2326,14 @@ class App(QObject):
         if self._safe_attr("_exit_started", False):
             return
         log.warning("%s", warning_msg)
+        if "输入溢出" in str(warning_msg or "") and self._meeting_active():
+            meeting = self._safe_attr("_meeting")
+            record_fn = getattr(meeting, "record_asr_failure", None)
+            if callable(record_fn):
+                try:
+                    record_fn(reason="audio_overflow", notify=False)
+                except TypeError:
+                    record_fn(reason="audio_overflow")
         self._floating.show_warning("音频采集受限", warning_msg)
         self._tray.showMessage(
             "SayInk",
@@ -3305,6 +3400,15 @@ class App(QObject):
             self._dispatch_rewrite_instruction(rewrite_ctx, text)
             return
         self._output_pipeline().deliver_recognized_text(text)
+        pipe = self._output_pipeline()
+        if (
+            pipe.busy
+            and pipe.stage is OutputStage.POLISH
+            and not self._recorder.is_recording
+            and not self._continuous_session_active()
+            and not self._meeting_active()
+        ):
+            self._set_cancellable_processing(True)
 
     def _on_recognizer_error(self, error_msg: str):
         self._pending_turn_context = None
@@ -4085,6 +4189,7 @@ class App(QObject):
             self._continuous_user_stopped = True
             if self._recorder.is_continuous or self._recorder.is_recording:
                 self._recorder.stop_continuous()
+            self._sync_continuous_listening_ui(False)
             self._enqueue_history_cleanup()
         old_sid = self._current_session_id
         old_speakers = self._speakers
@@ -4352,6 +4457,24 @@ class App(QObject):
         self._refresh_meeting_bar()
         self._meeting.request_end()
 
+    def _skip_meeting_drain(self) -> None:
+        """Drop unrecognized meeting audio after a long drain and finish the meeting."""
+        if not self._meeting_active() or self._meeting.state is not MeetingState.DRAINING:
+            return
+        self._drop_unrecognized_meeting_audio("已跳过剩余未识别语音")
+        cancel = getattr(self._recognizer, "cancel_current", None)
+        if callable(cancel):
+            cancel()
+        self._is_transcribing = False
+        self._transcribing_segment = None
+        pipe = self._output_pipeline()
+        if pipe.busy:
+            pipe.busy = False
+            pipe.stage = OutputStage.IDLE
+        poll = getattr(self._meeting, "_poll_drain", None)
+        if callable(poll):
+            poll()
+
     def _on_meeting_state_changed(self, state: MeetingState) -> None:
         set_paused = getattr(self._recorder, "set_paused", None)
         if callable(set_paused):
@@ -4606,10 +4729,16 @@ class App(QObject):
                 10000,
             )
             return None
+        register = getattr(self._hotkey_mgr, "register_session_notifications", None)
+        if callable(register):
+            register()
         meeting_page = getattr(self._main, "meeting_panel", None)
         if meeting_page is not None and hasattr(meeting_page, "start_requested"):
             meeting_page.start_requested.connect(self._on_meeting_page_start)
             meeting_page.end_requested.connect(self._end_meeting)
+            skip_drain = getattr(meeting_page, "skip_drain_requested", None)
+            if skip_drain is not None:
+                skip_drain.connect(self._skip_meeting_drain)
             meeting_page.pause_requested.connect(self.pause_meeting_capture)
             meeting_page.resume_requested.connect(self.resume_meeting_capture)
             meeting_page.aux_models_changed.connect(self._on_models_changed)
@@ -5040,6 +5169,11 @@ class App(QObject):
             return False
         return any(w.isRunning() for w in getattr(self._recognizer, "running_workers", ()))
 
+    def _on_meeting_audio_backfilled(self, meeting_id: str, _count: int = 0) -> None:
+        emit = getattr(self._meeting, "meeting_changed", None)
+        if emit is not None and meeting_id:
+            emit.emit(str(meeting_id))
+
     def _show_audio_recovery(self):
         silent_unready = (
             getattr(self._recognizer, "is_silent_loading", False) is True
@@ -5070,9 +5204,12 @@ class App(QObject):
                 recognizer_getter=lambda: (
                     self._recognizer._recognizer if self._recognizer.is_ready else None
                 ),
-                parent=self._settings_widget(),
+                parent=self._safe_attr("_main") or self._settings_widget(),
             )
             self._recovery_dialog = dialog
+            backfilled = getattr(dialog, "meeting_backfilled", None)
+            if backfilled is not None:
+                backfilled.connect(self._on_meeting_audio_backfilled)
             dialog.exec()
         finally:
             self._recovery_dialog = None
@@ -5271,11 +5408,15 @@ class App(QObject):
             or bool(getattr(self._meeting, "importing_media", False))
             or self._segment_queue
         )
+        unsaved_output = list(getattr(self._output_pipeline(), "unsaved_records", []) or [])
+        unsaved_media = bool(getattr(self._meeting, "has_unsaved_media", lambda: False)())
         pending = (
             meeting_live
             or recording_or_pipeline_busy
             or minutes_busy
             or download_busy
+            or bool(unsaved_output)
+            or unsaved_media
         )
         if not pending:
             return True
@@ -5303,6 +5444,18 @@ class App(QObject):
                 box.setInformativeText(
                     "立即退出会停在当前这段之后。已经识别的文字会保留为已中断的会议，剩下的不再识别。\n"
                     "可以返回应用，等导入完成或先取消导入再退出。"
+                )
+            elif unsaved_media:
+                box.setText("导入结果还没写入")
+                box.setInformativeText(
+                    "音视频已经识别完，但结果还没保存到会议。立即退出会丢掉这次识别。\n"
+                    "可以返回应用，先重试保存或明确放弃。"
+                )
+            elif unsaved_output:
+                box.setText("有转写还没保存到历史")
+                box.setInformativeText(
+                    "识别结果还在等待写入历史。立即退出会丢掉这些文字。\n"
+                    "可以返回应用，先复制原文或重试保存。"
                 )
             elif recording_or_pipeline_busy:
                 box.setText("仍在录音或有转写尚未完成")
@@ -5388,18 +5541,25 @@ class App(QObject):
             if callable(flush_del):
                 flush_del()
         panel = getattr(main, "meeting_panel", None)
-        flush_notes = getattr(panel, "flush_pending_user_notes", None)
-        if callable(flush_notes):
-            flush_notes()
-        flush_title = getattr(panel, "_flush_bound_title", None)
-        if callable(flush_title):
+        flush_all = getattr(panel, "flush_all_drafts", None)
+        if callable(flush_all):
             try:
-                flush_title(sync=True)
+                flush_all(sync=True)
             except TypeError:
-                flush_title()
-        save_rec_notes = getattr(panel, "_save_record_notes", None)
-        if callable(save_rec_notes):
-            save_rec_notes()
+                flush_all()
+        else:
+            flush_notes = getattr(panel, "flush_pending_user_notes", None)
+            if callable(flush_notes):
+                flush_notes()
+            flush_title = getattr(panel, "_flush_bound_title", None)
+            if callable(flush_title):
+                try:
+                    flush_title(sync=True)
+                except TypeError:
+                    flush_title()
+            save_rec_notes = getattr(panel, "_save_record_notes", None)
+            if callable(save_rec_notes):
+                save_rec_notes()
 
     def commit_session_data(self) -> None:
         """Synchronously flush open edits, HistoryStore, and dirty Config on OS shutdown."""

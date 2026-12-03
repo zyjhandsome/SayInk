@@ -735,6 +735,88 @@ def test_warm_win32_accessibility_defers_when_inside_input_sync_call(monkeypatch
     assert tray_mod._ACCESSIBILITY_WARMED_APP_REF is None
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 accessibility warmup")
+def test_warm_win32_accessibility_retries_failed_probe_a_bounded_number_of_times(monkeypatch):
+    from PyQt6.QtWidgets import QApplication
+
+    import sayink.ui.tray_icon as tray_mod
+
+    class _FakeWinApp:
+        @staticmethod
+        def platformName():
+            return "windows"
+
+    fake_app = _FakeWinApp()
+    outcomes = [False, True]
+    probes: list[bool] = []
+
+    def _probe():
+        ok = outcomes.pop(0) if outcomes else True
+        probes.append(ok)
+        return ok
+
+    monkeypatch.setattr(QApplication, "instance", staticmethod(lambda: fake_app))
+    monkeypatch.setattr(tray_mod, "_ACCESSIBILITY_WARMED_APP_REF", None)
+    monkeypatch.setattr(tray_mod, "_ACCESSIBILITY_WARM_IN_PROGRESS", False)
+    monkeypatch.setattr(tray_mod, "_ACCESSIBILITY_WARM_FAILED_APP_REF", None)
+    monkeypatch.setattr(tray_mod, "_ACCESSIBILITY_WARM_FAILURES", 0)
+    monkeypatch.setattr(tray_mod, "in_win32_input_sync_call", lambda: False)
+    monkeypatch.setattr(tray_mod, "_probe_win32_accessibility", _probe)
+
+    # A failed first probe must not mark the app as warmed ...
+    tray_mod.warm_win32_accessibility()
+    assert probes == [False]
+    assert tray_mod._ACCESSIBILITY_WARMED_APP_REF is None
+    # ... so the next trigger probes again, and success sticks.
+    tray_mod.warm_win32_accessibility()
+    assert probes == [False, True]
+    assert tray_mod._ACCESSIBILITY_WARMED_APP_REF() is fake_app
+    tray_mod.warm_win32_accessibility()
+    assert probes == [False, True]
+
+    # Persistent failure: first attempt + 2 retries, then later triggers stop probing.
+    probes.clear()
+    outcomes[:] = [False] * 10
+    monkeypatch.setattr(tray_mod, "_ACCESSIBILITY_WARMED_APP_REF", None)
+    for _ in range(6):
+        tray_mod.warm_win32_accessibility()
+    assert probes == [False] * tray_mod._ACCESSIBILITY_WARM_MAX_ATTEMPTS == [False] * 3
+    assert tray_mod._ACCESSIBILITY_WARMED_APP_REF is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 accessibility warmup")
+def test_warm_win32_accessibility_ignores_reentrant_trigger_while_probing(monkeypatch):
+    from PyQt6.QtWidgets import QApplication
+
+    import sayink.ui.tray_icon as tray_mod
+
+    class _FakeWinApp:
+        @staticmethod
+        def platformName():
+            return "windows"
+
+    fake_app = _FakeWinApp()
+    probes: list[int] = []
+
+    def _probe():
+        probes.append(1)
+        tray_mod.warm_win32_accessibility()  # e.g. a helper window created by the probe
+        return True
+
+    monkeypatch.setattr(QApplication, "instance", staticmethod(lambda: fake_app))
+    monkeypatch.setattr(tray_mod, "_ACCESSIBILITY_WARMED_APP_REF", None)
+    monkeypatch.setattr(tray_mod, "_ACCESSIBILITY_WARM_IN_PROGRESS", False)
+    monkeypatch.setattr(tray_mod, "_ACCESSIBILITY_WARM_FAILED_APP_REF", None)
+    monkeypatch.setattr(tray_mod, "_ACCESSIBILITY_WARM_FAILURES", 0)
+    monkeypatch.setattr(tray_mod, "in_win32_input_sync_call", lambda: False)
+    monkeypatch.setattr(tray_mod, "_probe_win32_accessibility", _probe)
+
+    tray_mod.warm_win32_accessibility()
+    assert probes == [1]
+    assert tray_mod._ACCESSIBILITY_WARM_IN_PROGRESS is False
+    assert tray_mod._ACCESSIBILITY_WARMED_APP_REF() is fake_app
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 WM_GETOBJECT / faulthandler")
 def test_autostart_floating_window_wm_getobject_does_not_log_0x8001010d(tmp_path):
     """Cross-process MSAA & UIA queries on FloatingWindow before MainWindow exists

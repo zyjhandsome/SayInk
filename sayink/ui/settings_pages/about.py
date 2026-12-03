@@ -94,6 +94,7 @@ class AboutSettingsPage(SettingsPage):
     update_install_requested = pyqtSignal()
     auto_update_toggled = pyqtSignal(bool)
     setting_navigation_requested = pyqtSignal(str, str)
+    diagnostics_export_requested = pyqtSignal()
 
     # Explicitly typed widget/control fields (eliminating 16 dynamic win._* injections)
     about_info_group: QFrame
@@ -106,6 +107,10 @@ class AboutSettingsPage(SettingsPage):
     about_runtime_wrap: QFrame
     about_runtime_lay: QVBoxLayout
     about_summary_rows: dict[str, AboutSummaryRow]
+    about_diagnostics_title: QLabel
+    about_diagnostics_desc: QLabel
+    about_diagnostics_status: QLabel
+    about_diagnostics_btn: QPushButton
     about_paths_toggle: QPushButton
     about_paths_wrap: QWidget
     about_paths_lay: QVBoxLayout
@@ -186,6 +191,41 @@ class AboutSettingsPage(SettingsPage):
             self.about_runtime_lay.addWidget(row)
         self.add(settings_section("当前配置", self.about_runtime_wrap))
 
+        diag_group = settings_group()
+        diag_row = QWidget(diag_group)
+        diag_lay = QHBoxLayout(diag_row)
+        diag_lay.setContentsMargins(16, 12, 16, 12)
+        diag_lay.setSpacing(12)
+        diag_text = QVBoxLayout()
+        diag_text.setSpacing(4)
+        self.about_diagnostics_title = QLabel("导出脱敏诊断包", diag_row)
+        self.about_diagnostics_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.about_diagnostics_desc = QLabel(
+            "打包版本、非敏感配置摘要与脱敏日志（不含密钥与会议正文），便于排查问题。",
+            diag_row,
+        )
+        self.about_diagnostics_desc.setWordWrap(True)
+        self.about_diagnostics_desc.setTextFormat(Qt.TextFormat.PlainText)
+        self.about_diagnostics_status = QLabel(diag_row)
+        self.about_diagnostics_status.setObjectName("aboutDiagnosticsStatus")
+        self.about_diagnostics_status.setWordWrap(True)
+        self.about_diagnostics_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.about_diagnostics_status.hide()
+        diag_text.addWidget(self.about_diagnostics_title)
+        diag_text.addWidget(self.about_diagnostics_desc)
+        diag_text.addWidget(self.about_diagnostics_status)
+        diag_lay.addLayout(diag_text, 1)
+        self.about_diagnostics_btn = QPushButton("导出诊断包", diag_row)
+        self.about_diagnostics_btn.setObjectName("aboutDiagnosticsButton")
+        self.about_diagnostics_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.about_diagnostics_btn.clicked.connect(self.diagnostics_export_requested.emit)
+        diag_lay.addWidget(self.about_diagnostics_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        diag_group_lay = QVBoxLayout(diag_group)
+        diag_group_lay.setContentsMargins(0, 0, 0, 0)
+        diag_group_lay.setSpacing(0)
+        diag_group_lay.addWidget(diag_row)
+        self.add(settings_section("问题排查", diag_group))
+
         paths_group = settings_group()
         paths_lay = QVBoxLayout(paths_group)
         paths_lay.setContentsMargins(0, 0, 0, 0)
@@ -224,6 +264,7 @@ class AboutSettingsPage(SettingsPage):
                 for row in self.about_summary_rows.values()
                 if row.action_button is not None
             ),
+            self.about_diagnostics_btn,
             self.about_paths_toggle,
         ])
 
@@ -289,7 +330,31 @@ class AboutSettingsPage(SettingsPage):
         btn.setStyleSheet(settings_styles.BTN_GHOST_SM)
         btn.ensurePolished()
         btn.setFixedWidth(max(btn.fontMetrics().horizontalAdvance(t) for t in ("检查更新", "下载并安装")) + 36)
+        self.about_diagnostics_title.setStyleSheet(
+            f"color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; font-weight: 700;"
+            " background: transparent; border: none; padding: 0;"
+        )
+        self.about_diagnostics_desc.setStyleSheet(
+            f"color: {tok.TEXT_SEC}; font-size: {tok.TYPE_CAPTION}px; background: transparent;"
+        )
+        diag_color = tok.RED if self.about_diagnostics_status.property("errorState") else tok.TEXT_DIM
+        self.about_diagnostics_status.setStyleSheet(
+            f"color: {diag_color}; font-size: {tok.TYPE_CAPTION}px; background: transparent;"
+        )
+        diag_btn = self.about_diagnostics_btn
+        diag_btn.setStyleSheet(settings_styles.BTN_GHOST_SM)
+        diag_btn.ensurePolished()
+        diag_btn.setFixedWidth(diag_btn.fontMetrics().horizontalAdvance("导出诊断包") + 36)
         self.paint_paths_toggle()
+
+    def set_diagnostics_status(self, text: str, *, error: bool = False) -> None:
+        self.about_diagnostics_status.setProperty("errorState", bool(error))
+        self.about_diagnostics_status.setText(text)
+        self.about_diagnostics_status.setVisible(bool(text))
+        diag_color = tok.RED if error else tok.TEXT_DIM
+        self.about_diagnostics_status.setStyleSheet(
+            f"color: {diag_color}; font-size: {tok.TYPE_CAPTION}px; background: transparent;"
+        )
 
     def apply_theme(self) -> None:
         self.paint_update_row()

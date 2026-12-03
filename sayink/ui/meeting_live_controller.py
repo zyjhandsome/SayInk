@@ -240,6 +240,12 @@ class MeetingLiveController:
         h._end_btn.setAccessibleName("结束会议")
         h._end_btn.clicked.connect(h._confirm_end)
         head.addWidget(h._end_btn, 0)
+        h._skip_drain_btn = QPushButton("跳过剩余语音")
+        h._skip_drain_btn.setAccessibleName("跳过剩余未识别语音并结束")
+        h._skip_drain_btn.setToolTip("收尾超过 30 秒后，可以放弃还没识别的语音并结束这场会议。")
+        h._skip_drain_btn.clicked.connect(self._confirm_skip_drain)
+        h._skip_drain_btn.hide()
+        head.addWidget(h._skip_drain_btn, 0)
         lay.addLayout(head)
 
         h._system_silent_banner = QFrame()
@@ -651,6 +657,9 @@ class MeetingLiveController:
         if hasattr(h, "_start_error_banner"):
             h._start_error_banner.clear()
             h._start_error_banner.hide()
+        prepare = getattr(h, "prepare_to_start_meeting", None)
+        if callable(prepare) and not prepare():
+            return
         h.start_requested.emit(self.options_from_card())
 
     def live_input_source(self) -> str:
@@ -834,6 +843,9 @@ class MeetingLiveController:
             h._live_caps.setText(summary)
         self.sync_aux_buttons()
         h._user_notes.blockSignals(True)
+        player = getattr(h, "_audio_player", None)
+        if player is not None and callable(getattr(player, "stop", None)):
+            player.stop()
         h._user_notes.setPlainText(record.notes_user if record is not None else "")
         h._user_notes.blockSignals(False)
         h._mark_note.clear()
@@ -870,6 +882,8 @@ class MeetingLiveController:
             h._end_btn.setEnabled(True)
             h._mark_btn.setEnabled(False)
             h._mark_btn.setStyleSheet(ss.BTN_ACCENT_SM + h._disabled_btn_sm_override())
+            h._mark_note.setEnabled(False)
+            h._skip_drain_btn.hide()
         elif state is MeetingState.DRAINING:
             h._live_silence_timer.stop()
             rem = self._draining_remaining_segments()
@@ -885,6 +899,10 @@ class MeetingLiveController:
             h._end_btn.setEnabled(False)
             h._mark_btn.setEnabled(False)
             h._mark_btn.setStyleSheet(ss.BTN_ACCENT_SM + h._disabled_btn_sm_override())
+            h._mark_note.setEnabled(False)
+            started = int(getattr(h._ctrl, "capture_stopped_wall_ms", 0) or 0)
+            age_ms = max(0, int(time.time() * 1000) - started) if started else 0
+            h._skip_drain_btn.setVisible(rem > 0 and age_ms >= 30_000)
         else:
             h._live_remote_active_ts = time.monotonic()
             if self.live_captures_system_audio():
@@ -897,6 +915,8 @@ class MeetingLiveController:
             h._end_btn.setEnabled(True)
             h._mark_btn.setEnabled(True)
             h._mark_btn.setStyleSheet(ss.BTN_ACCENT_SM)
+            h._mark_note.setEnabled(True)
+            h._skip_drain_btn.hide()
         self.paint_live_clock()
 
     def paint_live_clock(self) -> None:
@@ -1193,14 +1213,34 @@ class MeetingLiveController:
         box.setText("结束这场会议？")
         box.setInformativeText("会先把剩余语音识别完，然后可以生成纪要。")
         end = box.addButton("结束会议", QMessageBox.ButtonRole.AcceptRole)
-        back = box.addButton("继续记录", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(end)
+        back_label = "保持暂停" if h._ctrl.state is MeetingState.PAUSED else "继续记录"
+        back = box.addButton(back_label, QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(back)
         box.setEscapeButton(back)
         _style_dialog_box(box, danger_btn=end)
         with _quiet_tooltips(h):
             box.exec()
         if box.clickedButton() == end:
             h.end_requested.emit()
+
+    def _confirm_skip_drain(self) -> None:
+        from sayink.ui import meeting_page as mp
+
+        h = self._host
+        box = mp.QMessageBox(h)
+        box.setWindowTitle("跳过剩余语音")
+        box.setIcon(mp.QMessageBox.Icon.Warning)
+        box.setText("跳过还没识别的语音并结束？")
+        box.setInformativeText("已经识别的文字会保留。队列里还没识别的语音不再处理。")
+        skip = box.addButton("跳过并结束", mp.QMessageBox.ButtonRole.DestructiveRole)
+        back = box.addButton("继续等待", mp.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(back)
+        box.setEscapeButton(back)
+        _style_dialog_box(box, danger_btn=skip)
+        with _quiet_tooltips(h):
+            box.exec()
+        if box.clickedButton() == skip:
+            h.skip_drain_requested.emit()
 
 
 __all__ = [

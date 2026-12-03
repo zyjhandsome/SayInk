@@ -2121,12 +2121,8 @@ class SpeechRecognizer(QObject):
         running = worker is not None and worker.isRunning()
         if running:
             worker.cancel()
-        with self._blocking_lock:
-            blocking = list(self._blocking_workers)
-        for bw in blocking:
-            if bw.isRunning():
-                bw.cancel()
-                running = True
+        # Import and recovery use blocking workers. Cancelling dictation must
+        # not abort those jobs.
         self._active_seq = -1
         return running
 

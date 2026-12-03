@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import tempfile
 import types
 
@@ -232,6 +233,85 @@ class TestLogging:
             if main._crash_file is not None:
                 main._crash_file.close()
                 main._crash_file = None
+
+
+class TestCrashLogSessions:
+    @pytest.fixture
+    def crash_env(self, monkeypatch, tmp_path):
+        import faulthandler
+
+        monkeypatch.setattr(main, "_session_id", None)
+        monkeypatch.setattr(main, "_crash_path", None)
+        monkeypatch.setattr(main, "_win_mutex", None)
+        monkeypatch.setattr(main, "_lock_file_path", None)
+        root = logging.getLogger()
+        saved = root.handlers[:]
+        yield tmp_path
+        faulthandler.disable()
+        for handler in root.handlers:
+            if handler not in saved:
+                handler.close()
+        root.handlers[:] = saved
+        if main._crash_file is not None:
+            main._crash_file.close()
+            main._crash_file = None
+
+    def test_primary_session_header_and_clean_exit_trailer(self, crash_env):
+        import faulthandler
+
+        from sayink.version import __version__
+
+        main.setup_logging(str(crash_env))
+        sid = main.begin_crash_session(silent=True)
+        assert re.fullmatch(r"[0-9a-f]{8}", sid)
+        text = (crash_env / "crash.log").read_text(encoding="utf-8")
+        assert "[SESSION START]" in text
+        assert f"SayInk {__version__}" in text
+        assert f"pid={main.os.getpid()}" in text
+        assert "silent=True" in text and f"session={sid}" in text
+
+        main.cleanup_lock()
+        assert main._crash_file is None
+        assert not faulthandler.is_enabled()
+        lines = (crash_env / "crash.log").read_text(encoding="utf-8").splitlines()
+        assert lines[-1].startswith(f"[SESSION CLEAN EXIT] {sid}")
+        main.cleanup_lock()  # idempotent: no second trailer
+        assert (crash_env / "crash.log").read_text(encoding="utf-8").count("CLEAN EXIT") == 1
+
+    def test_oversized_crash_log_is_trimmed_at_line_boundary_and_rearmed(self, crash_env):
+        import faulthandler
+
+        line = b"Thread 0x0000 (most recent call first): filler filler filler\n"
+        old = line * ((main.CRASH_LOG_TRIM_THRESHOLD // len(line)) + 50)
+        (crash_env / "crash.log").write_bytes(b"OLDEST-MARKER\n" + old)
+
+        main.setup_logging(str(crash_env))
+        sid = main.begin_crash_session(silent=False)
+        data = (crash_env / "crash.log").read_bytes()
+        assert b"OLDEST-MARKER" not in data
+        assert len(data) <= main.CRASH_LOG_TRIM_KEEP + 512
+        assert data.startswith(line)  # cut at a line start, not mid-line
+        assert f"session={sid}".encode() in data
+        assert not (crash_env / "crash.log.tmp").exists()
+
+        assert faulthandler.is_enabled()
+        assert isinstance(main._crash_file, io.FileIO)
+        faulthandler.dump_traceback(file=main._crash_file, all_threads=False)
+        assert b"Stack (most recent call first)" in (crash_env / "crash.log").read_bytes()
+
+    def test_small_crash_log_is_left_alone(self, crash_env):
+        path = crash_env / "crash.log"
+        path.write_bytes(b"previous session dump\n")
+        assert main._trim_crash_log(str(path)) is False
+        assert path.read_bytes() == b"previous session dump\n"
+
+    def test_unavailable_crash_log_is_best_effort(self, crash_env, monkeypatch):
+        monkeypatch.setattr(main, "_crash_file", None)
+        monkeypatch.setattr(main, "_crash_path", str(crash_env / "missing" / "crash.log"))
+        sid = main.begin_crash_session(silent=False)
+        assert sid and main._session_id == sid
+        main.cleanup_lock()
+        assert not (crash_env / "missing").exists()
 
 
 class TestActivation:

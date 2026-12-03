@@ -1574,6 +1574,7 @@ class AudioRecorder(QObject):
         from sayink.asr_context import BoundaryContextBuffer
         self._boundary_buffer = BoundaryContextBuffer() if self._boundary_requested else None
         self._segment_live = not continuous
+        self._utterance_slices = 0
         if continuous or self._segment_live:
             self._segmenter.reset()
             self._reset_continuous_speech_watch()
@@ -1737,6 +1738,14 @@ class AudioRecorder(QObject):
             if segment is not None and segment.size > 0:
                 log.debug("持续监听收尾片段: %d 采样点", segment.size)
                 emitted += self._emit_segment(segment)
+        if (
+            not self._continuous_mode
+            and not self._meeting_profile
+            and int(getattr(self, "_utterance_slices", 0) or 0) == 0
+        ):
+            relax = getattr(self._segmenter, "relax_final_hold_flush", None)
+            if callable(relax):
+                relax()
         flushed = self._segmenter.flush()
         self._set_speech_active(False)
         if flushed is not None and flushed.size > 0:
@@ -1823,6 +1832,7 @@ class AudioRecorder(QObject):
         self.utterance_opened.emit(hwnd, name)
 
     def _emit_segment(self, segment: np.ndarray) -> int:
+        self._utterance_slices = int(getattr(self, "_utterance_slices", 0) or 0) + 1
         self._segment_route = self._segmenter.last_route
         self._segment_captured_at = self._block_started_at or int(time.time() * 1000)
         bounds = getattr(self._segmenter, "last_bounds", None)

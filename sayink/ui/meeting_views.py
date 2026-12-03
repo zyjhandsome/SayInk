@@ -67,7 +67,10 @@ def _position_label(ms: int) -> str:
 
 
 def _format_dt(ms: int) -> str:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
+    except (OSError, OverflowError, ValueError):
+        return "时间无效"
 
 
 def _meeting_row_meta(record: MeetingRecord, minutes: str = "") -> str:
@@ -78,8 +81,11 @@ def _meeting_row_meta(record: MeetingRecord, minutes: str = "") -> str:
     else:
         status = _STATUS_TEXT.get(record.status, "")
     duration = _duration_label(record.duration_ms) if record.ended_at else ""
-    stamp = time.localtime(record.started_at / 1000)
-    today = time.localtime()
+    try:
+        stamp = time.localtime(record.started_at / 1000)
+        today = time.localtime()
+    except (OSError, OverflowError, ValueError):
+        return " · ".join(part for part in (status, duration, "时间无效") if part)
     # strftime formats stay ASCII: Windows encodes them with the ANSI code page.
     if stamp[:3] == today[:3]:
         when = "今天 " + time.strftime("%H:%M", stamp)

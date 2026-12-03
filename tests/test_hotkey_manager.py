@@ -561,3 +561,45 @@ class TestHoldSurvivesUnrelatedKeys:
     def test_dead_unlocked_hotkey_still_held_helper_removed(self):
         assert not hasattr(HotKeyManager, "_hotkey_still_held")
         assert hasattr(HotKeyManager, "_hotkey_still_held_locked")
+
+
+class TestHealthRecoveryDiagnostics:
+    def test_distinguishes_power_resume_timer_delay_clock_jump_and_dead_listener(self, monkeypatch, caplog):
+        import logging
+        import sys
+        import time
+        import types
+        from PyQt6.QtWidgets import QApplication
+
+        qapp = QApplication.instance() or QApplication(sys.argv)
+        mgr = HotKeyManager("alt+x", parent=qapp)
+        restarts: list[bool] = []
+        monkeypatch.setattr(mgr, "_restart_listener", lambda: restarts.append(True))
+        mgr._listener = types.SimpleNamespace(is_alive=lambda: True)
+
+        with caplog.at_level(logging.INFO, logger="SayInk"):
+            # 1. Confirmed OS power resume notification
+            mgr._power_resume_pending = True
+            mgr._on_health_tick()
+            assert "cause=power_resume" in caplog.text and "elapsed_ms=" in caplog.text
+
+            # 2. Monotonic timer delay without WM_POWERBROADCAST
+            caplog.clear()
+            mgr._last_health_mono = time.monotonic() - 25.0
+            mgr._on_health_tick()
+            assert "cause=timer_delay" in caplog.text and "elapsed_ms=" in caplog.text
+
+            # 3. Wall-clock jump only (e.g., NTP / clock adjustment)
+            caplog.clear()
+            mgr._last_health_wall = time.time() - 30.0
+            mgr._on_health_tick()
+            assert "cause=wall_clock_jump" in caplog.text and "elapsed_ms=" in caplog.text
+
+            # 4. Dead listener thread
+            caplog.clear()
+            mgr._listener = types.SimpleNamespace(is_alive=lambda: False)
+            mgr._on_health_tick()
+            assert "cause=listener_dead" in caplog.text and "elapsed_ms=" in caplog.text
+
+        assert len(restarts) == 4
+

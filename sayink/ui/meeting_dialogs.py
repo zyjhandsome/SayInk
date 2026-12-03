@@ -154,7 +154,11 @@ class _MeetingTimeDialog(QDialog):
         self.datetime_edit = QDateTimeEdit(QDateTime.fromMSecsSinceEpoch(int(started_at_ms)))
         self.datetime_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
         self.datetime_edit.setCalendarPopup(True)
+        self.datetime_edit.setMinimumDateTime(QDateTime.fromString("1970-01-02 00:00:00", "yyyy-MM-dd HH:mm:ss"))
+        self.datetime_edit.setMaximumDateTime(QDateTime.fromString("2099-12-31 23:59:59", "yyyy-MM-dd HH:mm:ss"))
         self.datetime_edit.setAccessibleName("会议时间")
+        from sayink.ui.app_styles import install_spinbox_wheel_guard
+        install_spinbox_wheel_guard(self.datetime_edit)
         layout.addWidget(self.datetime_edit)
         buttons = QHBoxLayout()
         buttons.addStretch(1)

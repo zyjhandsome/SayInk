@@ -105,7 +105,8 @@ def test_generation_checkpoints_survive_restart_and_are_invalidated(tmp_path):
         assert store.generation_checkpoints(meeting.id, "config1") == {"step1": '{"summary":"done"}'}
         assert store.generation_checkpoints(meeting.id, "config2") == {}
         store.save_generation_checkpoint(meeting.id, "config2", "step2", '{"summary":"new"}')
-        assert store.generation_checkpoints(meeting.id, "config1") == {}
+        # Another configuration does not erase the earlier one: switching back can resume.
+        assert store.generation_checkpoints(meeting.id, "config1") == {"step1": '{"summary":"done"}'}
         store.delete_meeting(meeting.id)
         assert store.flush()
         store.save_generation_checkpoint(meeting.id, "config2", "late", "ignored")

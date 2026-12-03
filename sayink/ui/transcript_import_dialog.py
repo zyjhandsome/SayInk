@@ -157,6 +157,8 @@ class TranscriptImportDialog(QDialog):
         self._when = QDateTimeEdit(QDateTime.currentDateTime())
         self._when.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
         self._when.setCalendarPopup(True)
+        self._when.setMinimumDateTime(QDateTime.fromString("1970-01-02 00:00:00", "yyyy-MM-dd HH:mm:ss"))
+        self._when.setMaximumDateTime(QDateTime.fromString("2099-12-31 23:59:59", "yyyy-MM-dd HH:mm:ss"))
         self._when.setMinimumWidth(204)
         self._when.setAccessibleName("导入会议时间")
         install_spinbox_wheel_guard(self._when)

@@ -282,7 +282,9 @@ def chat_completions_url(api_url: str) -> str:
 
 
 def thinking_payload_extra(api_url: str, model_name: str, thinking_mode: str | None) -> dict[str, Any]:
-    """Extra request fields disabling reasoning on official DeepSeek dual-mode endpoints."""
+    """Extra request fields disabling reasoning on official DeepSeek or user-opted endpoints."""
+    if thinking_mode == "force_disabled":
+        return {"thinking": {"type": "disabled"}}
     _parsed, host, error = url_parts(api_url)
     if (
         not error

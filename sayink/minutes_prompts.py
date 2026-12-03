@@ -73,7 +73,7 @@ def describe_template(template: MinutesTemplate) -> str:
     sections = "、".join(section_title(template, s) for s in template.sections if s in SECTION_TITLES)
     lead = template.blurb or template.focus
     if template.is_refinement:
-        return lead + "\n输出自然分段的书面文章，保留原文语言和个人口吻；不生成摘要、标题或列表。"
+        return lead + "\n默认使用自然段，多议题长文可加小标题，步骤或并列事项可用列表。保留原文语言和个人口吻。"
     return f"{lead}\n生成章节：{sections}" if lead else f"生成章节：{sections}"
 
 
@@ -93,8 +93,8 @@ BUILTIN_TEMPLATES: tuple[MinutesTemplate, ...] = (
     MinutesTemplate(
         id=REFINE_TEMPLATE_ID,
         name="原文精整",
-        blurb="融合多人发言，保留细节与个人语气，整理成通顺的书面文章。",
-        focus="逐段逐句梳理与重写，自然融合多人讨论，按话题细致分段，保留个人口吻和不同观点，不概括总结。",
+        blurb="理顺口述长句，按话题分段，保留细节和每个人的立场。",
+        focus="保留清楚的原句、条件、发言归属和分歧。按语意分段，多议题长文按需加小标题，步骤和并列事项按需用列表。",
         sections=(),
         output_mode="refine",
     ),

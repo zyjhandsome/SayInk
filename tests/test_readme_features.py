@@ -427,12 +427,13 @@ class TestReadmeContinuousMode:
                 assert "Ctrl" in msg or "ctrl" in msg.lower()
                 h["tray"].showMessage.assert_not_called()
 
-    def test_settings_switch_stops_continuous_listening(self):
+    def test_settings_switch_defers_while_continuous_listening(self):
         with app_harness({"audio.trigger_mode": "hotkey"}) as h:
             h["recorder"].is_continuous = True
             with patch.object(h["app"], "_stop_continuous_listening") as stop_cont:
                 h["app"]._on_settings_changed()
-                stop_cont.assert_called_once()
+                stop_cont.assert_not_called()
+            assert h["app"]._reload_coordinator().deferred_audio_settings is True
 
     def test_segment_queue_processed_after_transcription(self):
         with app_harness({"audio.trigger_mode": "continuous"}) as h:

@@ -44,6 +44,8 @@ from sayink.transcript_import import (
 logger = logging.getLogger(__name__)
 
 MEETING_WRITE_FAILED_NOTICE = "会议记录保存失败，相关内容可能未写入本机数据库。"
+# Generation checkpoints kept per meeting, by most recently used configuration.
+_CHECKPOINT_FINGERPRINTS_KEPT = 3
 
 STATUS_LIVE = "live"
 STATUS_ENDED = "ended"
@@ -1622,10 +1624,18 @@ class MeetingStore:
             if row is None or row[0] == STATUS_DELETED:
                 saved.append(False)
                 return
-            conn.execute("DELETE FROM meeting_generation_cache WHERE meeting_id = ? AND fingerprint != ?",
-                         (meeting_id, fingerprint))
+            # Steps saved under an earlier fingerprint stay until the minutes are
+            # saved (``clear_generation_checkpoints``): a retry that switches back
+            # to the earlier model or settings can still reuse them. Only the most
+            # recently used configurations are kept.
             conn.execute("INSERT OR REPLACE INTO meeting_generation_cache VALUES (?, ?, ?, ?)",
                          (meeting_id, fingerprint, step_key, payload))
+            conn.execute(
+                "DELETE FROM meeting_generation_cache WHERE meeting_id = ? AND fingerprint NOT IN ("
+                "SELECT fingerprint FROM meeting_generation_cache WHERE meeting_id = ? "
+                "GROUP BY fingerprint ORDER BY MAX(rowid) DESC LIMIT ?)",
+                (meeting_id, meeting_id, _CHECKPOINT_FINGERPRINTS_KEPT),
+            )
             saved.append(True)
 
         ticket = self._write(_save)
@@ -1938,18 +1948,32 @@ class MeetingStore:
 
         def _update(conn: sqlite3.Connection) -> None:
             row = conn.execute(
-                "SELECT markdown, user_markdown FROM meeting_notes WHERE meeting_id = ?",
+                "SELECT markdown, user_markdown, json_payload FROM meeting_notes WHERE meeting_id = ?",
                 (meeting_id,),
             ).fetchone()
             if row is None:
                 return
             markdown = _swap(row[0] or "")
             user_markdown = _swap(row[1] or "") if row[1] else row[1]
-            if markdown == (row[0] or "") and user_markdown == row[1]:
+            payload = row[2] or ""
+            new_payload = payload
+            if payload:
+                try:
+                    data = json.loads(payload)
+                except (TypeError, ValueError):
+                    data = None
+                if isinstance(data, dict) and str(data.get("title") or "").strip() in olds:
+                    data["title"] = new
+                    new_payload = json.dumps(data, ensure_ascii=False)
+            if (
+                markdown == (row[0] or "")
+                and user_markdown == row[1]
+                and new_payload == payload
+            ):
                 return
             conn.execute(
-                "UPDATE meeting_notes SET markdown = ?, user_markdown = ? WHERE meeting_id = ?",
-                (markdown, user_markdown or "", meeting_id),
+                "UPDATE meeting_notes SET markdown = ?, user_markdown = ?, json_payload = ? WHERE meeting_id = ?",
+                (markdown, user_markdown or "", new_payload, meeting_id),
             )
 
         self._write(_update)

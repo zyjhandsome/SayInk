@@ -155,15 +155,18 @@ class TemplateEditorDialog(QDialog):
         self._mode = QComboBox()
         self._mode.setAccessibleName("模板输出形式")
         self._mode.addItem("会议纪要（按所选章节输出）", "minutes")
-        self._mode.addItem("原文精整（连续正文）", "refine")
+        self._mode.addItem("原文精整（Markdown 正文）", "refine")
         self._mode.setCurrentIndex(1 if template.is_refinement else 0)
         self._focus = QPlainTextEdit(template.focus)
         self._focus.setAccessibleName("模板整理要求")
         self._focus.setPlaceholderText("例如：按项目整理进展、风险和下一步；待办写明负责人和期限。")
         self._focus.setMinimumHeight(88)
+        self._focus_label = None
         for title, field in (("模板名称", self._name), ("输出形式", self._mode), ("整理要求", self._focus)):
             label = QLabel(title)
             label.setBuddy(field)
+            if field is self._focus:
+                self._focus_label = label
             layout.addWidget(label)
             layout.addWidget(field, 1 if field is self._focus else 0)
 
@@ -226,10 +229,14 @@ class TemplateEditorDialog(QDialog):
         self._error.show()
 
     def _sync_mode(self) -> None:
-        enabled = self._mode.currentData() == "minutes"
+        refine = self._mode.currentData() == "refine"
+        enabled = not refine
         self._sections_label.setEnabled(enabled)
         for check in self._sections.values():
             check.setEnabled(enabled)
+        if self._focus_label is not None:
+            self._focus_label.setVisible(not refine)
+        self._focus.setVisible(not refine)
         self._clear_error()
 
     def accept(self) -> None:
@@ -240,10 +247,12 @@ class TemplateEditorDialog(QDialog):
             self._show_error("请填写模板名称。")
             self._name.setFocus()
             return
-        if not focus:
+        if mode != "refine" and not focus:
             self._show_error("请填写整理要求，说明希望如何组织内容。")
             self._focus.setFocus()
             return
+        if mode == "refine" and not focus:
+            focus = "保留清楚的原句、条件、发言归属和分歧。"
         if mode == "minutes" and not sections:
             self._show_error("请至少选择一个输出章节。")
             return

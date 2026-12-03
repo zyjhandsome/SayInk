@@ -230,12 +230,32 @@ class _SeekSlider(QSlider):
         if event.button() == Qt.MouseButton.LeftButton:
             value = self._seek_ratio(event)
             if value is not None:
+                self._dragging = True
                 self.sliderPressed.emit()
                 self.setValue(value)
-                self.sliderReleased.emit()
                 event.accept()
                 return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if getattr(self, "_dragging", False):
+            value = self._seek_ratio(event)
+            if value is not None:
+                self.setValue(value)
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if getattr(self, "_dragging", False) and event.button() == Qt.MouseButton.LeftButton:
+            value = self._seek_ratio(event)
+            if value is not None:
+                self.setValue(value)
+            self._dragging = False
+            self.sliderReleased.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event) -> None:
         step = 5000

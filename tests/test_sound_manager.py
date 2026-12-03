@@ -1,5 +1,25 @@
+import io
+import sys
+import threading
+import types
+import wave
+
 import numpy as np
+import pytest
+
+import sayink.audio_devices as audio_devices  # imported before any test fakes sounddevice
 from sayink.sound_manager import SoundManager
+
+
+def _fake_winsound(play_sound):
+    return types.SimpleNamespace(
+        SND_MEMORY=0x0004, SND_NODEFAULT=0x0002, SND_ASYNC=0x0001, PlaySound=play_sound
+    )
+
+
+def _wait_idle():
+    """Block until every cue already queued on the shared "sound" worker has run."""
+    SoundManager._ensure_executor().submit(lambda: None).result(timeout=2.0)
 
 
 class TestSoundManagerConstants:
@@ -129,6 +149,7 @@ class TestSoundManagerPlayAsync:
             played_event.set()
 
         fake_sd = types.SimpleNamespace(play=_fake_play, wait=lambda: None)
+        monkeypatch.setitem(__import__("sys").modules, "winsound", None)
         monkeypatch.setitem(__import__("sys").modules, "sounddevice", fake_sd)
         monkeypatch.setattr("sayink.sound_manager.sd", fake_sd, raising=False)
 
@@ -140,6 +161,81 @@ class TestSoundManagerPlayAsync:
         assert np.array_equal(played[0][0], tone)
         assert played[0][1] == SoundManager.SAMPLE_RATE
         assert played[0][2].get("blocking") is True
+
+
+class TestSoundManagerWindowsBackend:
+    """Windows cues go through winsound (16-bit PCM WAV), outside PortAudio."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(audio_devices, "_active_portaudio_streams", 0)
+
+        def _unexpected_sd_play(*_a, **_k):
+            raise AssertionError("sounddevice must not be used when winsound works")
+
+        self.sd_play = _unexpected_sd_play
+        monkeypatch.setitem(
+            sys.modules, "sounddevice", types.SimpleNamespace(play=lambda *a, **k: self.sd_play(*a, **k))
+        )
+
+    def test_cues_play_as_cached_16bit_pcm_wav_synchronously(self, monkeypatch):
+        calls = []
+        monkeypatch.setitem(
+            sys.modules, "winsound", _fake_winsound(lambda data, flags: calls.append((data, flags)))
+        )
+        manager = SoundManager()
+        manager.play_start()
+        manager.play_start()
+        manager.play_error()
+        _wait_idle()
+
+        assert len(calls) == 3
+        for _data, flags in calls:
+            assert flags == 0x0004 | 0x0002  # SND_MEMORY | SND_NODEFAULT, never SND_ASYNC
+        assert calls[0][0] is calls[1][0]  # converted once per cue, then cached
+        with wave.open(io.BytesIO(calls[0][0]), "rb") as wav:
+            assert wav.getnchannels() == 1
+            assert wav.getsampwidth() == 2
+            assert wav.getframerate() == SoundManager.SAMPLE_RATE
+            assert wav.getnframes() == len(manager._get_cue("start"))
+        assert calls[2][0] != calls[0][0]
+
+    def test_winsound_failure_falls_back_to_sounddevice_and_pins_portaudio(self, monkeypatch):
+        def _no_device(_data, _flags):
+            raise RuntimeError("Failed to play sound")
+
+        monkeypatch.setitem(sys.modules, "winsound", _fake_winsound(_no_device))
+        seen = []
+
+        def _sd_play(audio, samplerate, blocking=False):
+            # A device refresh racing the cue must not tear PortAudio down.
+            refreshed = audio_devices.refresh_audio_devices()
+            seen.append((len(audio), samplerate, blocking, audio_devices._active_portaudio_streams, refreshed))
+
+        self.sd_play = _sd_play
+        manager = SoundManager()
+        manager.play_stop()
+        _wait_idle()
+
+        assert seen == [(len(manager._get_cue("stop")), SoundManager.SAMPLE_RATE, True, 1, False)]
+        assert audio_devices._active_portaudio_streams == 0
+
+    def test_missing_winsound_uses_sounddevice_and_releases_counter_on_error(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "winsound", None)
+        attempted = threading.Event()
+
+        def _sd_play(*_a, **_k):
+            attempted.set()
+            raise OSError("Invalid sample rate [PaErrorCode -9997]")
+
+        self.sd_play = _sd_play
+        manager = SoundManager()
+        manager.play_error()
+        _wait_idle()
+
+        assert attempted.is_set()
+        assert audio_devices._active_portaudio_streams == 0
 
 
 class TestSoundManagerThreadPool:

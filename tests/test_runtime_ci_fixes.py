@@ -329,6 +329,32 @@ class TestBuildEnvironmentAndStaticGates:
         ]
         assert str(rogue_dir) not in entries
 
+    def test_packaged_smoke_test_runs_without_build_python_dll_dirs(self, monkeypatch, tmp_path):
+        win_dir = tmp_path / "Windows"
+        conda_bin = tmp_path / "conda" / "Library" / "bin"
+        monkeypatch.setattr(sys, "platform", "win32")
+        base_env = {
+            "SystemRoot": str(win_dir),
+            "TEMP": str(tmp_path / "temp"),
+            "PATH": os.pathsep.join([str(win_dir / "System32"), str(conda_bin)]),
+        }
+
+        env = build._smoke_test_environment(base_env)
+        assert env["PATH"].split(os.pathsep) == [str(win_dir / "System32"), str(win_dir)]
+        assert env["SystemRoot"] == str(win_dir) and env["TEMP"] == str(tmp_path / "temp")
+        assert str(conda_bin) in base_env["PATH"]  # the build env itself is untouched
+
+        # os.environ.copy() on Windows yields upper-case keys; a stray "Path" must not survive.
+        upper_env = build._smoke_test_environment(
+            {"SYSTEMROOT": str(win_dir), "Path": str(conda_bin)}
+        )
+        assert [k for k in upper_env if k.upper() == "PATH"] == ["PATH"]
+        assert upper_env["PATH"].split(os.pathsep) == [str(win_dir / "System32"), str(win_dir)]
+
+        source = (REPO_ROOT / "build.py").read_text(encoding="utf-8")
+        smoke_call = source[source.index('"--startup-smoke-test"'):]
+        assert "env=_smoke_test_environment(build_env)" in smoke_call[:300]
+
     def test_ci_workflow_runs_ruff_check_and_ruff_toml_caps_complexity(self):
         workflow = (REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
         assert "python -m pytest" in workflow

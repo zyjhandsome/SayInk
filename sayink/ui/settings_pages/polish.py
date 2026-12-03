@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QSignalBlocker, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QFont, QFontMetrics
+from PyQt6.QtCore import QSignalBlocker, QSize, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QFont, QFontMetrics, QIcon, QPainter
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
     QSizePolicy,
+    QSpinBox,
+    QStyle,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -36,6 +38,7 @@ from sayink.ui.settings_components import (
     ElidedComboBox,
     SettingsPage,
     ToggleOptionRow,
+    _qcolor,
     chain_tab_order,
     device_selection_link,
     footnote,
@@ -144,6 +147,11 @@ class PolishSettingsPage(SettingsPage):
     minutes_language_combo: ElidedComboBox
     minutes_auto_row: ToggleOptionRow
     minutes_send_notes_row: ToggleOptionRow
+    minutes_advanced_toggle: QPushButton
+    minutes_advanced_wrap: QWidget
+    minutes_max_output_spin: QSpinBox
+    minutes_context_spin: QSpinBox
+    minutes_disable_thinking_row: ToggleOptionRow
     minutes_auto_reset_btn: QPushButton
     polish_tab_chain: list[QWidget]
 
@@ -481,6 +489,48 @@ class PolishSettingsPage(SettingsPage):
         )
         self.minutes_send_notes_row.toggled.connect(self.minutes_send_notes_toggled.emit)
         lay.addWidget(self.minutes_send_notes_row)
+        lay.addWidget(group_divider())
+        self.minutes_advanced_toggle = QPushButton("高级预算与思考设置")
+        self.minutes_advanced_toggle.setObjectName("minutesAdvancedToggle")
+        self.minutes_advanced_toggle.setCheckable(True)
+        self.minutes_advanced_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.minutes_advanced_toggle.setMinimumHeight(44)
+        self.minutes_advanced_wrap = QWidget()
+        self.minutes_advanced_wrap.setObjectName("minutesAdvanced")
+        adv_lay = QVBoxLayout(self.minutes_advanced_wrap)
+        adv_lay.setContentsMargins(0, 0, 0, 0)
+        adv_lay.setSpacing(0)
+        self.minutes_max_output_spin = QSpinBox()
+        self.minutes_max_output_spin.setAccessibleName("单次输出上限")
+        self.minutes_max_output_spin.setRange(1024, 32768)
+        self.minutes_max_output_spin.setSingleStep(1024)
+        self.minutes_max_output_spin.setSuffix(" tokens")
+        self.minutes_max_output_spin.setValue(4096)
+        self.minutes_max_output_spin.setToolTip("默认 4096；遇到长段截断或使用推理模型时可调大。")
+        self.minutes_max_output_spin.valueChanged.connect(lambda _v=0: self.minutes_fields_edited.emit())
+        adv_lay.addWidget(group_divider())
+        adv_lay.addWidget(labeled_row("单次输出上限", self.minutes_max_output_spin))
+        self.minutes_context_spin = QSpinBox()
+        self.minutes_context_spin.setAccessibleName("上下文窗口")
+        self.minutes_context_spin.setRange(8192, 262144)
+        self.minutes_context_spin.setSingleStep(4096)
+        self.minutes_context_spin.setSuffix(" tokens")
+        self.minutes_context_spin.setValue(32768)
+        self.minutes_context_spin.setToolTip("默认 32768；需大于「单次输出上限」，程序会按此控制每次发送的分段长度。")
+        self.minutes_context_spin.valueChanged.connect(lambda _v=0: self.minutes_fields_edited.emit())
+        adv_lay.addWidget(group_divider())
+        adv_lay.addWidget(labeled_row("上下文窗口", self.minutes_context_spin))
+        adv_lay.addWidget(group_divider())
+        self.minutes_disable_thinking_row = ToggleOptionRow(
+            "尝试关闭模型思考模式",
+            "适用于自定义或内网推理模型；开启后会随请求发送关闭思考参数，若服务端不支持则自动回退。",
+        )
+        self.minutes_disable_thinking_row.toggled.connect(lambda _checked=False: self.minutes_fields_edited.emit())
+        adv_lay.addWidget(self.minutes_disable_thinking_row)
+        self.minutes_advanced_toggle.toggled.connect(self.set_minutes_advanced_expanded)
+        self.set_minutes_advanced_expanded(False)
+        lay.addWidget(self.minutes_advanced_toggle)
+        lay.addWidget(self.minutes_advanced_wrap)
         self.minutes_auto_reset_btn = _ghost_button(
             "自动纪要恢复默认",
             self.minutes_auto_reset_requested.emit,
@@ -585,8 +635,38 @@ class PolishSettingsPage(SettingsPage):
         self.paint_status_label(self.minutes_test_status)
         self.paint_status_label(self.app_presets_status)
         self.paint_key_toggle()
+        self.paint_minutes_advanced_toggle()
         paint_device_selection_link(self.proxy_jump_btn)
         _lock_single_line_width(self.proxy_summary_label)
+
+    def set_minutes_advanced_expanded(self, expanded: bool) -> None:
+        def change() -> None:
+            set_section_visible(self.minutes_advanced_wrap, expanded)
+            self.minutes_advanced_toggle.setAccessibleName(
+                "收起高级预算与思考设置" if expanded else "展开高级预算与思考设置"
+            )
+            self.paint_minutes_advanced_toggle()
+
+        without_scroll_jump(self.minutes_advanced_toggle, change)
+
+    def paint_minutes_advanced_toggle(self) -> None:
+        btn = self.minutes_advanced_toggle
+        btn.setStyleSheet(
+            f"QPushButton#minutesAdvancedToggle {{ color: {tok.TEXT_SEC}; background: transparent;"
+            f" border: 2px solid transparent; border-radius: {tok.RADIUS_MD}px;"
+            f" font-size: {tok.TYPE_BODY_SM}px; text-align: left; padding: 10px 12px; }}"
+            f"QPushButton#minutesAdvancedToggle:hover {{ background: {tok.ROW_HOVER}; color: {tok.TEXT}; }}"
+            f"QPushButton#minutesAdvancedToggle:pressed {{ background: {tok.NAV_SELECTED_BG}; }}"
+            f"QPushButton#minutesAdvancedToggle:focus {{ border-color: {tok.ACCENT_FOCUS}; }}"
+        )
+        arrow = QStyle.StandardPixmap.SP_ArrowDown if btn.isChecked() else QStyle.StandardPixmap.SP_ArrowRight
+        pixmap = btn.style().standardIcon(arrow).pixmap(QSize(16, 16), btn.devicePixelRatioF())
+        painter = QPainter(pixmap)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+        painter.fillRect(pixmap.rect(), _qcolor(tok.TEXT_SEC))
+        painter.end()
+        btn.setIcon(QIcon(pixmap))
+        btn.setIconSize(QSize(16, 16))
 
     def hide_revealed_key(self) -> None:
         if self.llm_key_toggle.isChecked():
@@ -667,6 +747,24 @@ class PolishSettingsPage(SettingsPage):
         set_combo_by_data(self.minutes_language_combo, config.get("meeting.output_language", "auto"))
         self.minutes_auto_row.setChecked(bool(config.get("meeting.auto_generate", False)))
         self.minutes_send_notes_row.setChecked(bool(config.get("meeting.send_user_notes", True)))
+        try:
+            max_out = int(config.get("meeting.max_output_tokens", 4096) or 4096)
+        except (TypeError, ValueError):
+            max_out = 4096
+        try:
+            ctx_win = int(config.get("meeting.context_window_tokens", 32768) or 32768)
+        except (TypeError, ValueError):
+            ctx_win = 32768
+        for spin, value in (
+            (self.minutes_max_output_spin, max_out),
+            (self.minutes_context_spin, ctx_win),
+        ):
+            blocker = QSignalBlocker(spin)
+            spin.setValue(max(spin.minimum(), min(spin.maximum(), value)))
+            del blocker
+        toggle_blocker = QSignalBlocker(self.minutes_disable_thinking_row)
+        self.minutes_disable_thinking_row.setChecked(bool(config.get("meeting.disable_thinking", False)))
+        del toggle_blocker
 
     def focus_connection(self) -> None:
         self.ensureWidgetVisible(self.llm_connection_section)

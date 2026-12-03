@@ -650,6 +650,10 @@ class HistoryWindow(QWidget):
             self._polisher.polish_complete.connect(self._on_polish_complete)
             self._polisher.polish_error.connect(self._on_polish_error)
         self._polishing_session_id: str | None = None
+        self._polishing_chunks: list[object] = []
+        self._polishing_chunk_index: int = 0
+        self._polishing_replies: list[str] = []
+        self._polishing_request: dict[str, str] = {}
         self._editing_session = False
         self._editing_session_id: str | None = None
         self._editing_original_text = ""
@@ -2178,7 +2182,12 @@ class HistoryWindow(QWidget):
         self._polish_btn.setEnabled(count == 1 and not polishing)
         action = self._llm_action_label()
         if polishing_this:
-            self._polish_btn.setText(f"正在{action}")
+            total = len(getattr(self, "_polishing_chunks", ()))
+            if total > 1:
+                idx = min(total, getattr(self, "_polishing_chunk_index", 0) + 1)
+                self._polish_btn.setText(f"正在{action} ({idx}/{total})")
+            else:
+                self._polish_btn.setText(f"正在{action}")
         else:
             self._polish_btn.setText(f"重新{action}" if has_polished else action)
         self._cancel_polish_btn.setVisible(polishing and not self._selection_mode and not editing)
@@ -2630,21 +2639,51 @@ class HistoryWindow(QWidget):
                 return
             self.refresh()
             session_id = self._active_session_id() or session_id
+        from sayink.ui.history_polish import plan_history_polish_chunks
+
         segments = _segments_in_order(self._get_session_segments_effective(session_id))
-        raw_parts = [s.raw_text.strip() for s in segments if s.raw_text.strip()]
-        if not raw_parts:
+        chunks = plan_history_polish_chunks(segments)
+        if not chunks:
             return
         self._polishing_session_id = session_id
-        self._polishing_raw = "\n\n".join(raw_parts)
+        self._polishing_chunks = chunks
+        self._polishing_chunk_index = 0
+        self._polishing_replies = []
         self._polishing_mode = mode
         self._polishing_glossary = list(glossary) if isinstance(glossary, list) else []
+        self._polishing_request = {
+            "api_url": api_url,
+            "api_key": api_key,
+            "model_name": model_name,
+            "prompt": prompt,
+            "proxy_mode": config.get("llm.proxy_mode", "system") if config is not None else "system",
+            "proxy_bypass_suffixes": str(config.get("llm.proxy_bypass_suffixes", "") or "") if config is not None else "",
+        }
+        self._dispatch_polish_chunk()
+
+    def _clear_polish_state(self) -> None:
+        self._polishing_session_id = None
+        self._polishing_chunks = []
+        self._polishing_chunk_index = 0
+        self._polishing_replies = []
+        self._polishing_request = {}
+
+    def _dispatch_polish_chunk(self) -> None:
+        chunk = self._polishing_chunks[self._polishing_chunk_index]
+        self._polishing_raw = chunk.raw_text
         self._on_selection_changed()
+        req = self._polishing_request
         polisher = self._ensure_polisher()
         polisher.polish(
-            self._polishing_raw, api_url, api_key, model_name, prompt,
-            mode=self._polishing_mode, glossary=self._polishing_glossary,
-            proxy_mode=config.get("llm.proxy_mode", "system") if config is not None else "system",
-            proxy_bypass_suffixes=str(config.get("llm.proxy_bypass_suffixes", "") or "") if config is not None else "",
+            chunk.raw_text,
+            req["api_url"],
+            req["api_key"],
+            req["model_name"],
+            req["prompt"],
+            mode=self._polishing_mode,
+            glossary=self._polishing_glossary,
+            proxy_mode=req["proxy_mode"],
+            proxy_bypass_suffixes=req["proxy_bypass_suffixes"],
         )
 
     def _polish_rejection(self, polished_text: str) -> str:
@@ -2669,7 +2708,7 @@ class HistoryWindow(QWidget):
         if self._polishing_session_id is None:
             return
         action = self._llm_action_label()
-        self._polishing_session_id = None
+        self._clear_polish_state()
         if self._polisher is not None and callable(getattr(self._polisher, "cancel", None)):
             self._polisher.cancel()
         self._on_selection_changed()
@@ -2678,50 +2717,76 @@ class HistoryWindow(QWidget):
 
     def _on_polish_complete(self, polished_text: str) -> None:
         session_id = self._polishing_session_id
-        self._polishing_session_id = None
+        chunks = list(getattr(self, "_polishing_chunks", ()))
+        idx = int(getattr(self, "_polishing_chunk_index", 0))
         if not session_id:
+            self._clear_polish_state()
             self._on_selection_changed()
             return
         if any(s.session_id == session_id for s in self._pending_delete):
+            self._clear_polish_state()
             self._on_selection_changed()
             return
         cleaned = (polished_text or "").strip()
         label = "纠错" if getattr(self, "_polishing_mode", "") == "correct" else "润色"
-        reason = self._polish_rejection(cleaned) if cleaned else ""
-        if reason:
-            logger.warning("历史%s结果未通过保真检查（%s），未保存", label, reason)
-            self._show_feedback(f"{label}结果未通过保真检查（{reason}），已保留原文")
+        prefix = f"第 {idx + 1}/{len(chunks)} 段" if len(chunks) > 1 else ""
+        if not cleaned:
+            self._clear_polish_state()
+            if prefix:
+                self._show_feedback(f"{prefix}{label}结果为空，已保留原文")
             self.refresh()
             return
-        if cleaned:
+        reason = self._polish_rejection(cleaned)
+        if reason:
+            logger.warning("历史%s%s结果未通过保真检查（%s），未保存", prefix, label, reason)
+            self._clear_polish_state()
+            self._show_feedback(f"{prefix}{label}结果未通过保真检查（{reason}），已保留原文")
+            self.refresh()
+            return
+        if chunks:
+            self._polishing_replies.append(cleaned)
+            if idx + 1 < len(chunks):
+                self._polishing_chunk_index = idx + 1
+                self._dispatch_polish_chunk()
+                return
+            from sayink.ui.history_polish import assemble_polished_segments
+
+            replies = list(self._polishing_replies)
+            self._clear_polish_state()
+            mapping = assemble_polished_segments(chunks, replies, self._map_edited_text_to_segments)
+        else:
+            self._clear_polish_state()
             segments = _segments_in_order(self._get_session_segments_effective(session_id))
             mapping = self._map_edited_text_to_segments(segments, cleaned)
-            if mapping is None:
-                self._show_feedback(f"{label}结果分段与原文不一致，未保存")
-                self.refresh()
-                return
-            updater = getattr(self._store, "enqueue_update_polished", None)
-            ticket = updater(session_id, mapping) if callable(updater) else 0
-            if not self._verify_store_ticket(ticket, timeout=2.0):
-                self._show_feedback(f"未能保存{label}结果，已保留原文")
-                self.refresh()
-                return
-            self._view_polished = True
-            self._user_view_polished = True
-            self._search_auto_switched = False
-            self._view_polished_btn.blockSignals(True)
-            self._view_raw_btn.blockSignals(True)
-            self._view_polished_btn.setChecked(True)
-            self._view_raw_btn.setChecked(False)
-            self._view_polished_btn.blockSignals(False)
-            self._view_raw_btn.blockSignals(False)
-            self._show_feedback(f"已完成{label}")
+        if mapping is None:
+            self._show_feedback(f"{label}结果分段与原文不一致，未保存")
+            self.refresh()
+            return
+        updater = getattr(self._store, "enqueue_update_polished", None)
+        ticket = updater(session_id, mapping) if callable(updater) else 0
+        if not self._verify_store_ticket(ticket, timeout=2.0):
+            self._show_feedback(f"未能保存{label}结果，已保留原文")
+            self.refresh()
+            return
+        self._view_polished = True
+        self._user_view_polished = True
+        self._search_auto_switched = False
+        self._view_polished_btn.blockSignals(True)
+        self._view_raw_btn.blockSignals(True)
+        self._view_polished_btn.setChecked(True)
+        self._view_raw_btn.setChecked(False)
+        self._view_polished_btn.blockSignals(False)
+        self._view_raw_btn.blockSignals(False)
+        self._show_feedback(f"已完成{label}")
         self.refresh()
 
     def _on_polish_error(self, error_msg: str) -> None:
-        self._polishing_session_id = None
+        chunks = list(getattr(self, "_polishing_chunks", ()))
+        idx = int(getattr(self, "_polishing_chunk_index", 0))
+        self._clear_polish_state()
         self._on_selection_changed()
-        self._show_feedback(error_msg or f"{self._llm_action_label()}失败，请稍后重试")
+        prefix = f"第 {idx + 1}/{len(chunks)} 段：" if len(chunks) > 1 else ""
+        self._show_feedback(f"{prefix}{error_msg}" if error_msg else f"{prefix}{self._llm_action_label()}失败，请稍后重试")
 
     def _promote_selected_to_meeting(self) -> None:
         ids = self._selected_session_ids()

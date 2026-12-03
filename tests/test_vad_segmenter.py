@@ -514,3 +514,13 @@ class TestDynamicQuietAutoGain:
         seg.quiet_boost = False
         assert seg.quiet_boost is False and seg.dynamic_input_gain == pytest.approx(1.0)
         assert seg.quiet_floor_scale == pytest.approx(1.0) and seg.quiet_speech is False
+
+
+def test_hold_flush_keeps_a_short_clear_word():
+    seg = SpeechSegmenter(speech_threshold=0.002, adaptive=False, min_speech_sec=0.25, min_loud_sec=0.2)
+    assert seg.feed(_tone(0.12, 0.2)) is None
+    assert seg.flush() is None
+    seg.feed(_tone(0.12, 0.2))
+    seg.relax_final_hold_flush(0.08)
+    audio = seg.flush()
+    assert audio is not None and audio.size >= int(16000 * 0.08)

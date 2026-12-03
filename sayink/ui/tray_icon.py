@@ -33,7 +33,11 @@ _PENDING_SUBCLASS_HWNDS: set[int] = set()
 _CLOAKED_HWNDS: set[int] = set()
 _HELPER_CREATION_GUARD = None
 _TRANSIENT_CALL_GUARD = None
-_ACCESSIBILITY_WARMED_APP_REF = None
+_ACCESSIBILITY_WARMED_APP_REF = None  # set only after an accessible object was obtained
+_ACCESSIBILITY_WARM_IN_PROGRESS = False
+_ACCESSIBILITY_WARM_FAILED_APP_REF = None
+_ACCESSIBILITY_WARM_FAILURES = 0
+_ACCESSIBILITY_WARM_MAX_ATTEMPTS = 3  # first probe + 2 retries on later triggers
 _DWMWA_CLOAK = 13
 _ISMEX_PENDING_MASK = 0x00000007  # ISMEX_SEND | ISMEX_NOTIFY | ISMEX_CALLBACK
 _IN_NATIVE_TRAY_PROC = 0
@@ -425,13 +429,14 @@ def warm_win32_accessibility() -> None:
     fatal exception. Querying ``OBJID_CLIENT`` once on the UI thread upfront
     initializes the STA marshaler cleanly before any external ``SendMessage``.
     """
-    global _ACCESSIBILITY_WARMED_APP_REF
+    global _ACCESSIBILITY_WARMED_APP_REF, _ACCESSIBILITY_WARM_IN_PROGRESS
+    global _ACCESSIBILITY_WARM_FAILED_APP_REF, _ACCESSIBILITY_WARM_FAILURES
     if sys.platform != "win32":
         return
     import weakref
 
-    from PyQt6.QtCore import Qt, QTimer
-    from PyQt6.QtWidgets import QApplication, QWidget
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QApplication
 
     app = QApplication.instance()
     platform_fn = getattr(app, "platformName", None) if app is not None else None
@@ -439,10 +444,36 @@ def warm_win32_accessibility() -> None:
         return
     if _ACCESSIBILITY_WARMED_APP_REF is not None and _ACCESSIBILITY_WARMED_APP_REF() is app:
         return
+    if _ACCESSIBILITY_WARM_IN_PROGRESS:
+        return
+    if _ACCESSIBILITY_WARM_FAILED_APP_REF is None or _ACCESSIBILITY_WARM_FAILED_APP_REF() is not app:
+        _ACCESSIBILITY_WARM_FAILED_APP_REF = None
+        _ACCESSIBILITY_WARM_FAILURES = 0
+    elif _ACCESSIBILITY_WARM_FAILURES >= _ACCESSIBILITY_WARM_MAX_ATTEMPTS:
+        return
     if in_win32_input_sync_call():
         QTimer.singleShot(0, warm_win32_accessibility)
         return
-    _ACCESSIBILITY_WARMED_APP_REF = weakref.ref(app)
+
+    _ACCESSIBILITY_WARM_IN_PROGRESS = True
+    try:
+        warmed = _probe_win32_accessibility()
+    finally:
+        _ACCESSIBILITY_WARM_IN_PROGRESS = False
+    if warmed:
+        _ACCESSIBILITY_WARMED_APP_REF = weakref.ref(app)
+        _ACCESSIBILITY_WARM_FAILED_APP_REF = None
+        _ACCESSIBILITY_WARM_FAILURES = 0
+    else:
+        # Later triggers (helper guard bind, FloatingWindow) may retry, a bounded number of times.
+        _ACCESSIBILITY_WARM_FAILED_APP_REF = weakref.ref(app)
+        _ACCESSIBILITY_WARM_FAILURES += 1
+
+
+def _probe_win32_accessibility() -> bool:
+    """Query ``OBJID_CLIENT`` of a hidden probe widget; True once an object was obtained."""
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QWidget
 
     probe = None
     try:
@@ -462,7 +493,7 @@ def warm_win32_accessibility() -> None:
         probe.setAccessibleName("SayInk")
         hwnd = int(probe.winId() or 0)
         if not hwnd:
-            return
+            return False
         oleacc = ctypes.WinDLL("oleacc", use_last_error=True)
         oleacc.AccessibleObjectFromWindow.argtypes = [
             wintypes.HWND,
@@ -492,10 +523,13 @@ def warm_win32_accessibility() -> None:
             )
             release_fn = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vtbl[2])
             release_fn(acc_ptr)
+            return True
+        return False
     except Exception:
         import logging
 
         logging.getLogger("SayInk").debug("预热 Windows 无障碍通道失败", exc_info=True)
+        return False
     finally:
         if probe is not None:
             try:

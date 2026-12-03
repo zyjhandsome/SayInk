@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import re
+import secrets
 import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -56,12 +57,15 @@ from sayink.text_polisher import (
 )
 from sayink.llm_transport import (
     Cancellation, LLMBrokenStream, LLMContextError, LLMDeadlineError, completion, is_billing_error,
+    normalize_model_name,
 )
 from sayink.minutes_validation import validate_markdown, validate_minutes
 from sayink.transcript_refiner import (
     REFINE_SYSTEM_PROMPT,
+    RefinementReadabilityError,
     RefinementValidationError,
     refinement_chunks,
+    refinement_retry_reason,
     refinement_user_prompt,
     render_refinement,
     split_refinement_units,
@@ -103,6 +107,7 @@ class MinutesRequest:
     timestamps_available: bool = True
     label_unknown: bool = True
     include_user_notes: bool = True
+    disable_thinking: bool = False
 
 
 def _effective_context(request: MinutesRequest) -> MeetingContext:
@@ -112,17 +117,21 @@ def _effective_context(request: MinutesRequest) -> MeetingContext:
 
 
 def request_fingerprint(request: MinutesRequest) -> str:
-    """Invalidate checkpoints whenever any generation input or contract changes."""
+    """Invalidate checkpoints whenever any generation input or contract changes.
+
+    Token budgets are deliberately left out: every checkpoint is keyed by the
+    exact prompt it answers, so a validated step stays valid when the user
+    raises the output budget and retries.
+    """
     eff_context = _effective_context(request)
     data = {
-        "version": 4, "api_url": request.api_url.rstrip("/"),
+        "version": 5, "api_url": request.api_url.rstrip("/"),
         "credential": hashlib.sha256(request.api_key.encode()).hexdigest(),
         "model": request.model_name, "template": asdict(request.template),
         "context": asdict(eff_context), "lines": [asdict(line) for line in request.lines],
         "names": request.speaker_names,
         "language": "" if request.template.is_refinement else request.output_language,
-        "chunk_chars": request.chunk_chars, "context_tokens": request.context_window_tokens,
-        "output_tokens": request.max_output_tokens,
+        "chunk_chars": request.chunk_chars,
         "prompts": [
             build_system_prompt(
                 request.template, output_language=request.output_language,
@@ -221,6 +230,14 @@ class MinutesWorker(QThread):
         self._preview_markdown = False
         self._chunk_spans: list[tuple[int, int]] = []
         self._capabilities = {}
+        # Correlates this run's request, fallback and outcome log lines.
+        self.task_id = secrets.token_hex(3)
+        self._requests_sent = 0
+        self._steps_reused = 0
+        self._merge_fallbacks = 0
+        # Upper bound, in estimated tokens, for the partials of one merge request.
+        # Starts from the output budget and shrinks whenever a merge is cut off.
+        self._merge_cap = max(1024, int(getattr(request, "max_output_tokens", MAX_OUTPUT_TOKENS)) * 2)
         # Set before ``error`` is emitted: whether retrying later can help.
         self.transient_failure = False
 
@@ -315,10 +332,12 @@ class MinutesWorker(QThread):
             raise LLMContextError("提示词与笔记超过当前输入预算，请缩短笔记或调整模型上下文设置")
         key = self._step_key(system_prompt, user_prompt)
         if key in self._req.checkpoints:
+            self._steps_reused += 1
             self.progress.emit(self._stage + " · 复用已完成结果")
             self._reset_preview()
             self._on_delta(self._req.checkpoints[key])
             return self._req.checkpoints[key]
+        self._requests_sent += 1
         raw = await completion(
             client, httpx,
             api_url=self._req.api_url,
@@ -338,8 +357,13 @@ class MinutesWorker(QThread):
             on_retry=lambda text: self.progress.emit(self._stage + " · " + text),
             on_status=lambda text: self.progress.emit(self._stage + " · " + text),
             capabilities=self._capabilities,
-            thinking_mode="disabled" if self._req.template.is_refinement else None,
+            thinking_mode=(
+                "force_disabled"
+                if self._req.disable_thinking
+                else ("disabled" if self._req.template.is_refinement else None)
+            ),
             action_label="原文精整" if self._req.template.is_refinement else "纪要",
+            task_tag=self.task_id,
         )
         self._publish_preview()
         return raw
@@ -388,7 +412,9 @@ class MinutesWorker(QThread):
             try:
                 prompt = self._refine_prompt(chunks, index, retry_reason=reason)
                 raw = await self._chat(client, httpx, REFINE_SYSTEM_PROMPT, prompt)
-                paragraphs = validate_refinement(extract_json(raw), units)
+                parsed = extract_json(raw)
+                next_unit = chunks[index + 1][0] if index + 1 < len(chunks) else None
+                paragraphs = validate_refinement(parsed, units, next_unit=next_unit)
                 self._remember(REFINE_SYSTEM_PROMPT, base_prompt, raw)
                 return paragraphs
             except (LLMTruncatedError, LLMContextError) as exc:
@@ -398,21 +424,36 @@ class MinutesWorker(QThread):
                 return await self._refine_split(client, httpx, chunks, index, label, progress_label,
                                                 depth, split_prompt, cause=exc)
             except RefinementValidationError as exc:
-                reason = exc.retry_hint
-                if attempt:
-                    if depth < 8 and split_refinement_units(units) is not None:
-                        return await self._refine_split(client, httpx, chunks, index, label, progress_label,
-                                                       depth, split_prompt, cause=exc)
-                    raise RefinementValidationError(
-                        f"{label}未通过完整性检查（{reason}）。本次结果未保存，请重试或更换模型"
-                    ) from exc
+                if not attempt:
+                    reason = refinement_retry_reason(exc.retry_hint, parsed)
+                    continue
+                if isinstance(exc, RefinementReadabilityError):
+                    raise RefinementReadabilityError(f"{label}重新整理后仍未理顺。本次结果未保存") from exc
+                if depth < 8 and split_refinement_units(units) is not None:
+                    return await self._refine_split(client, httpx, chunks, index, label, progress_label,
+                                                   depth, split_prompt, cause=exc)
+                raise RefinementValidationError(
+                    f"{label}未通过完整性检查（{exc}）。本次结果未保存，请重试或更换模型"
+                ) from exc
 
     async def _refine_split(self, client, httpx, chunks, index, label, progress_label, depth, split_prompt, cause=None):
         units = chunks[index]
         parts = split_refinement_units(units) if depth < 8 else None
         if parts is None:
+            log.warning(
+                "原文精整达到拆分下限 depth=%d units=%d cause=%s requests=%d task=%s",
+                depth, len(units), type(cause).__name__ if cause is not None else "", self._requests_sent, self.task_id,
+            )
+            saved_steps = sum(1 for v in self._req.checkpoints.values() if v != '{"split":true}')
+            resume_note = "；已完成的分段进度已保留，同模型直接重试可复用" if saved_steps else ""
+            if isinstance(cause, LLMTruncatedError) and cause.reasoning_only:
+                raise RefinementValidationError(
+                    f"{label}已缩小至最小处理片段，模型仍只输出思考过程、没有正文。本次结果未保存"
+                    f"{resume_note}；请换用非推理模型，或在模型服务端关闭思考模式后再试"
+                ) from cause
             raise RefinementValidationError(
-                f"{label}已缩小至最小处理片段，模型仍未完整输出。本次结果未保存；请换用支持更长输出的模型，或缩短文字稿后再试"
+                f"{label}已缩小至最小处理片段，模型仍未完整输出。本次结果未保存"
+                f"{resume_note}；请换用支持更长输出的模型，或缩短文字稿后再试"
             ) from cause
         self._split_occurred = True
         detail = "未通过核对" if isinstance(cause, RefinementValidationError) else "输出空间不足"
@@ -583,7 +624,26 @@ class MinutesWorker(QThread):
                 raise LLMResponseError(f"{self._stage}返回的不是 JSON") from exc
         return validate_minutes(_markdown_to_partial(md_text, self._req.template))
 
-    async def _merge(self, client, httpx, partials, *, merge_context: MeetingContext | None = None):
+    @staticmethod
+    def _partial_tokens(parts: Sequence[Any]) -> float:
+        return sum(_estimate_text_tokens(json.dumps(part, ensure_ascii=False)) for part in parts)
+
+    def _note_merge_fallback(self, level: int, parts: int, reason: str) -> None:
+        self._merge_fallbacks += 1
+        log.warning(
+            "纪要合并改为按顺序保留分段 level=%d parts=%d reason=%s merge_cap=%d task=%s",
+            level, parts, reason, self._merge_cap, self.task_id,
+        )
+
+    async def _merge(
+        self,
+        client,
+        httpx,
+        partials,
+        *,
+        merge_context: MeetingContext | None = None,
+        _is_submerge: bool = False,
+    ):
         ctx = merge_context if merge_context is not None else _effective_context(self._req)
         inc_notes = self._req.include_user_notes
         system = build_merge_system_prompt(
@@ -597,8 +657,12 @@ class MinutesWorker(QThread):
             level += 1
             groups, current = [], []
             for part in partials:
-                if current and not self._fits(
-                    system, build_merge_prompt(ctx, current + [part], include_user_notes=inc_notes)
+                # A merge answers within the output budget: bound the group by
+                # its estimated size as well as by the input window, so a merge
+                # that was cut off is not rebuilt at the same size next round.
+                if current and (
+                    not self._fits(system, build_merge_prompt(ctx, current + [part], include_user_notes=inc_notes))
+                    or self._partial_tokens(current + [part]) > self._merge_cap
                 ):
                     groups.append(current)
                     current = []
@@ -607,12 +671,14 @@ class MinutesWorker(QThread):
                 groups.append(current)
             if len(groups) == len(partials):
                 # Never send an unbounded final merge or discard already valid sections.
+                self._note_merge_fallback(level, len(partials), "no_mergeable_group")
                 self.progress.emit("各段纪要已完成，正在按顺序保留内容…")
                 return _concat_partials(
                     partials,
-                    context=ctx,
+                    context=None if _is_submerge else ctx,
                     template=self._req.template,
                     timestamps_available=self._req.timestamps_available,
+                    mark_unverified=True,
                 )
             merged = []
             used_fallback_last = False
@@ -628,26 +694,35 @@ class MinutesWorker(QThread):
                     payload = validate_minutes(extract_json(raw))
                     self._remember(system, prompt, raw)
                     merged.append(_preserve_facts(payload, group))
-                except (LLMContextError, LLMTruncatedError):
+                except (LLMContextError, LLMTruncatedError) as exc:
+                    size = int(self._partial_tokens(group))
+                    self._merge_cap = max(256, min(self._merge_cap, size * 3 // 5))
                     if len(group) > 2:
                         mid = len(group) // 2
-                        merged.extend([await self._merge(client, httpx, group[:mid], merge_context=ctx),
-                                       await self._merge(client, httpx, group[mid:], merge_context=ctx)])
+                        merged.extend([
+                            await self._merge(client, httpx, group[:mid], merge_context=ctx, _is_submerge=True),
+                            await self._merge(client, httpx, group[mid:], merge_context=ctx, _is_submerge=True),
+                        ])
                     else:
                         used_fallback_last = True
+                        self._note_merge_fallback(level, len(group), type(exc).__name__)
                         merged.append(_concat_partials(group))
                 except LLMResponseError:
                     self.progress.emit("合并结果未通过校验，正在保留已完成的分段纪要…")
                     used_fallback_last = True
+                    self._note_merge_fallback(level, len(group), "invalid_merge")
                     merged.append(_concat_partials(group))
             partials = merged
         result = partials[0]
+        if _is_submerge:
+            return result
         if used_fallback_last:
             result = _preserve_unmerged_user_context(
                 result,
                 ctx,
                 template=self._req.template,
                 timestamps_available=self._req.timestamps_available,
+                mark_unverified=True,
             )
         elif merge_context is None and inc_notes and ctx.notes_user.strip():
             result = _preserve_unmerged_user_context(
@@ -682,13 +757,25 @@ class MinutesWorker(QThread):
 
             if req.max_output_tokens <= 0 or req.context_window_tokens <= req.max_output_tokens + 2048:
                 raise LLMContextError("模型上下文预算不足，请检查输入与输出上限设置")
+            log.info(
+                "%s任务开始 task=%s template=%s model=%s lines=%d max_output_tokens=%d"
+                " context_window_tokens=%d checkpoints=%d",
+                action, self.task_id, req.template.id, normalize_model_name(req.model_name), len(req.lines),
+                req.max_output_tokens, req.context_window_tokens, len(req.checkpoints),
+            )
             self._cancellation.run(self._run_pipeline(httpx, started))
         except LLMCancelled:
-            log.info("纪要生成已取消")
+            log.info("纪要生成已取消 task=%s requests=%d", self.task_id, self._requests_sent)
         except Exception as exc:
             if self._cancelled:
                 return
             self.transient_failure = is_transient_failure(exc)
+            log.warning(
+                "%s任务失败 task=%s stage=%s cause=%s transient=%s requests=%d reused=%d"
+                " merge_fallbacks=%d elapsed=%.1fs",
+                action, self.task_id, self._stage.split(" · ")[0], type(exc).__name__, self.transient_failure,
+                self._requests_sent, self._steps_reused, self._merge_fallbacks, time.monotonic() - started,
+            )
             try:
                 import httpx
                 if isinstance(exc, httpx.TimeoutException):
@@ -826,6 +913,11 @@ class MinutesWorker(QThread):
             ]
             if gap_lines:
                 markdown = markdown.rstrip() + "\n\n" + "\n\n".join(gap_lines) + "\n"
+        log.info(
+            "%s任务完成 task=%s chunked=%s requests=%d reused=%d merge_fallbacks=%d output_chars=%d elapsed=%.1fs",
+            "原文精整" if req.template.is_refinement else "纪要生成", self.task_id, chunked or self._split_occurred,
+            self._requests_sent, self._steps_reused, self._merge_fallbacks, len(markdown), time.monotonic() - started,
+        )
         self.finished_ok.emit(
             MinutesResult(
                 json_payload=json_payload,
@@ -1178,6 +1270,7 @@ def _concat_partials(
     context: MeetingContext | None = None,
     template: MinutesTemplate | None = None,
     timestamps_available: bool = True,
+    mark_unverified: bool = False,
 ) -> dict[str, Any]:
     list_keys = ("topics", "decisions", "action_items", "open_questions", "chapters", "speakers")
     merged: dict[str, Any] = {
@@ -1215,6 +1308,7 @@ def _concat_partials(
             context,
             template=template,
             timestamps_available=timestamps_available,
+            mark_unverified=mark_unverified,
         )
     return merged
 

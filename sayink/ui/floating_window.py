@@ -616,6 +616,13 @@ class FloatingWindow(QWidget):
             self._place_initial(self._is_long_session())
 
     def _on_hide_timer_timeout(self) -> None:
+        if self._unsaved_recovery_active:
+            return
+        if self._listening_active and not self._meeting_active:
+            self.refresh_continuous_ui()
+            return
+        if self._capture_active and self._capture_released:
+            return
         if self._is_long_session() or self._hold_capture():
             self._note_bar_activity()
             return
@@ -1083,8 +1090,12 @@ class FloatingWindow(QWidget):
         if self._capture_active and not self._listening_active:
             self._cancel_btn.setText("取消")
             if self._capture_released:
-                self._cancel_btn.setAccessibleName("取消上一句识别")
-                self._cancel_btn.setToolTip("取消上一句识别 · Esc")
+                if getattr(self, "_state_token", "") == "STATE_POLISH":
+                    self._cancel_btn.setAccessibleName("取消本次润色")
+                    self._cancel_btn.setToolTip("取消本次润色 · Esc")
+                else:
+                    self._cancel_btn.setAccessibleName("取消上一句识别")
+                    self._cancel_btn.setToolTip("取消上一句识别 · Esc")
             else:
                 self._cancel_btn.setAccessibleName("取消本次转写")
                 self._cancel_btn.setToolTip("取消本次转写 · Esc")
@@ -1892,9 +1903,14 @@ class FloatingWindow(QWidget):
             self._restore_compact_height()
         if self._listening_active or self._capture_active:
             self._set_state("正在听 · 识别中", "STATE_LISTEN", pulse=False)
-            self._waveform.set_compact(bool(self._live_text))
-            self._waveform.show()
-            self._waveform.start()
+            holding = self._listening_active or not self._capture_released
+            if holding:
+                self._waveform.set_compact(bool(self._live_text))
+                self._waveform.show()
+                self._waveform.start()
+            else:
+                self._waveform.stop()
+                self._waveform.hide()
             if self._capture_active and not self._listening_active:
                 self._set_state(
                     "正在识别" if self._capture_released else "录音中 · 识别中",
@@ -1933,9 +1949,13 @@ class FloatingWindow(QWidget):
             else:
                 label, color = f"录音中 · {busy}", "STATE_LISTEN"
             self._set_state(label, color, pulse=False)
-            self._waveform.set_compact(bool(self._live_text))
-            self._waveform.show()
-            self._waveform.start()
+            if self._listening_active or not self._capture_released:
+                self._waveform.set_compact(bool(self._live_text))
+                self._waveform.show()
+                self._waveform.start()
+            else:
+                self._waveform.stop()
+                self._waveform.hide()
             if self._live_text:
                 self._apply_excerpt(self._live_text, keep_tail=True)
                 self._present()
@@ -1983,12 +2003,15 @@ class FloatingWindow(QWidget):
         dur = 2200 if (clean_sub or self._live_text) else 1500
         self._hide_timer.start(dur)
 
-    def show_info(self, message: str, subtitle: str = ""):
+    def show_info(self, message: str, subtitle: str = "", *, keep_unsaved: bool = False):
         if self._meeting_bar_stays(subtitle, title=message, transient=True):
             return
-        self._reset_transient_overlays()
-        self._capture_active = False
-        self._capture_released = False
+        keep_unsaved = keep_unsaved or self._unsaved_recovery_active
+        holding = self._capture_active and not self._capture_released
+        self._reset_transient_overlays(keep_unsaved=keep_unsaved)
+        if not holding:
+            self._capture_active = False
+            self._capture_released = False
         clean_sub = " ".join((subtitle or "").split())
         if self._listening_active:
             self._set_state(f"正在听 · {message}", "STATE_LISTEN", pulse=False)
@@ -2002,9 +2025,14 @@ class FloatingWindow(QWidget):
             else:
                 self._restore_compact_height()
             self._present()
+            self._continuous_toast_timer.start(2200)
             return
-        self._waveform.stop()
-        self._waveform.hide()
+        if holding:
+            self._waveform.show()
+            self._waveform.start()
+        else:
+            self._waveform.stop()
+            self._waveform.hide()
         self._set_state(message, "STATE_RECOGNIZE", pulse=False)
         if clean_sub:
             self._apply_excerpt(clean_sub, keep_tail=False)
@@ -2013,6 +2041,8 @@ class FloatingWindow(QWidget):
         else:
             self._restore_compact_height()
         self._present()
+        if keep_unsaved:
+            return
         dur = 2200 if (clean_sub or self._live_text) else 1800
         self._hide_timer.start(dur)
 
@@ -2033,16 +2063,20 @@ class FloatingWindow(QWidget):
             duration_ms=max(0, int(auto_dismiss_ms or 0)),
         ):
             return
+        holding = self._capture_active and not self._capture_released
+        if self._listening_active:
+            keep_continuous = True
         self._reset_transient_overlays()
-        self._capture_active = False
-        self._capture_released = False
+        if not holding:
+            self._capture_active = False
+            self._capture_released = False
         if not keep_continuous:
             self._listening_active = False
             self._speech_capturing = False
             self._live_text = ""
         self._restore_compact_height()
         clean_sub = " ".join((subtitle or "").split())
-        if keep_continuous and self._listening_active:
+        if (keep_continuous and self._listening_active) or holding:
             self._waveform.set_compact(bool(clean_sub or self._live_text))
             self._waveform.show()
             self._waveform.start()
@@ -2056,7 +2090,7 @@ class FloatingWindow(QWidget):
             self._apply_excerpt(self._live_text, keep_tail=True)
         self._present()
         if auto_dismiss_ms and auto_dismiss_ms > 0:
-            if keep_continuous and self._listening_active:
+            if (keep_continuous and self._listening_active) or holding:
                 self._continuous_toast_timer.start(auto_dismiss_ms)
             else:
                 self._hide_timer.start(auto_dismiss_ms)
@@ -2265,7 +2299,11 @@ class FloatingWindow(QWidget):
         self._waveform.stop()
         self._waveform.hide()
         self._present()
-        self._hide_timer.start(2200)
+        self._hide_timer.stop()
+        if self._listening_active and not self._meeting_active:
+            self._continuous_toast_timer.start(2200)
+        elif not (self._capture_active and self._capture_released):
+            self._hide_timer.start(2200)
 
     def update_partial_text(self, text: str):
         cleaned = " ".join((text or "").split())

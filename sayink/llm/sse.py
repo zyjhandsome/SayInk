@@ -18,6 +18,7 @@ from sayink.llm.errors import (
     LLMTruncatedError,
     body_error_message,
     content_text,
+    strip_model_thinking,
     visible_text,
 )
 
@@ -59,15 +60,45 @@ def extract_choice_delta(choice: Any) -> tuple[str, str, str | None]:
             raise LLMResponseError("API 返回了不支持的正文格式") from exc
     else:
         raise LLMResponseError("API 返回了不支持的正文格式")
+    return content, _reasoning_text(delta), reason
 
-    raw_reasoning = delta.get("reasoning_content") or ""
+
+def _reasoning_text(delta: dict[str, Any]) -> str:
+    raw_reasoning = delta.get("reasoning_content")
+    if not raw_reasoning:
+        # Some gateways (OpenRouter, newer vLLM) name the field ``reasoning``.
+        raw_reasoning = delta.get("reasoning") or ""
+    if isinstance(raw_reasoning, str):
+        return raw_reasoning
     if isinstance(raw_reasoning, list):
-        reasoning = content_text(raw_reasoning)
-    elif isinstance(raw_reasoning, str):
-        reasoning = raw_reasoning
-    else:
-        reasoning = ""
-    return content, reasoning, reason
+        try:
+            return content_text(raw_reasoning)
+        except LLMResponseError:
+            return ""
+    return ""
+
+
+def usage_fields(usage: Any) -> str:
+    """Numeric token counts from an OpenAI-style ``usage`` object, for logs."""
+    if not isinstance(usage, dict):
+        return ""
+    fields: list[str] = []
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = usage.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            fields.append(f"{key}={value}")
+    details = usage.get("completion_tokens_details")
+    reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if reasoning is None:
+        reasoning = usage.get("reasoning_tokens")
+    if isinstance(reasoning, int) and not isinstance(reasoning, bool):
+        fields.append(f"reasoning_tokens={reasoning}")
+    return " ".join(fields)
+
+
+def usage_log_suffix(usage: Any) -> str:
+    fields = usage_fields(usage)
+    return f" {fields}" if fields else ""
 
 
 MAX_SSE_BUFFER_BYTES = 262_144
@@ -221,6 +252,32 @@ def iter_stream_pieces(
             yield piece
 
 
+def probe_stream_activity(
+    lines: Iterable[str | None],
+    *,
+    is_cancelled: Callable[[], bool] | None = None,
+    total_timeout: float | None = None,
+    deadline: float | None = None,
+) -> str:
+    """Return ``'content'``, ``'reasoning_only'``, or ``''`` on the first probe token."""
+    effective_deadline = (
+        deadline
+        if deadline is not None
+        else (time.monotonic() + total_timeout if total_timeout is not None else None)
+    )
+    for content, reasoning, _reason in iter_stream_pieces(
+        lines,
+        is_cancelled=is_cancelled,
+        deadline=effective_deadline,
+    ):
+        if content.strip():
+            return "reasoning_only" if "<think" in content.lower() and not strip_model_thinking(content) else "content"
+        if reasoning.strip():
+            # Do not wait for answer text: reasoning proves the endpoint is reachable.
+            return "reasoning_only"
+    return ""
+
+
 def stream_showed_activity(
     lines: Iterable[str | None],
     *,
@@ -244,6 +301,10 @@ def stream_showed_activity(
     return False
 
 
+_TRUNCATED_REASONS = ("length", "max_tokens")
+_DRAIN_TIMEOUT_SEC = 1.5
+
+
 @dataclass
 class SSEStreamAccumulator:
     """Shared stateful accumulator enforcing finish, truncation, and post-finish invariants."""
@@ -257,6 +318,11 @@ class SSEStreamAccumulator:
     visible_chars: int = 0
     reasoning_chars: int = 0
     phase: str | None = None
+    truncated: bool = False
+    truncated_tail: str = ""
+    usage: dict[str, Any] | None = None
+    # The async reader logs the cut itself, after it has read the trailing usage event.
+    defer_truncation_log: bool = False
 
     def on_done_marker(self, *, strict_empty: bool) -> bool:
         if strict_empty and not self.finished and not self.pieces and not self.reasoning_chars:
@@ -267,18 +333,33 @@ class SSEStreamAccumulator:
             self.finished = True
         return True
 
-    def _check_reason(self, reason: str | None) -> None:
-        if reason in ("length", "max_tokens"):
-            log.warning(
-                "模型输出被截断 visible_chars=%d reasoning_chars=%d finish_reason=%s",
-                self.visible_chars,
-                self.reasoning_chars,
-                reason,
-            )
-            if self.reject_truncated:
-                raise LLMTruncatedError("模型输出被截断")
-        elif reason is not None and reason not in DONE_REASONS:
-            raise LLMResponseError(f"模型未正常完成输出（{reason}）")
+    def note_usage(self, data: Any) -> None:
+        if isinstance(data, dict) and isinstance(data.get("usage"), dict):
+            self.usage = data["usage"]
+
+    def truncation_counts(self) -> tuple[int, int]:
+        """``(visible, reasoning)`` characters received, with inline ``<think>`` moved to reasoning."""
+        visible, reasoning = self.visible_chars, self.reasoning_chars
+        raw = "".join(self.pieces) + self.truncated_tail
+        if visible and "<think" in raw.lower():
+            shown = len(strip_model_thinking(raw))
+            reasoning += len(raw) - shown
+            visible = shown
+        return visible, reasoning
+
+    def log_truncation(self) -> None:
+        visible, reasoning = self.truncation_counts()
+        log.warning(
+            "模型输出被截断 visible_chars=%d reasoning_chars=%d finish_reason=%s%s",
+            visible,
+            reasoning,
+            self.last_reason,
+            usage_log_suffix(self.usage),
+        )
+
+    def truncation_error(self) -> LLMTruncatedError:
+        visible, reasoning = self.truncation_counts()
+        return LLMTruncatedError("模型输出被截断", visible_chars=visible, reasoning_chars=reasoning)
 
     def _emit_activity(self, content: str, reasoning: str) -> bool:
         if not (content or reasoning):
@@ -298,13 +379,27 @@ class SSEStreamAccumulator:
     def feed_piece(self, content: str, reasoning: str, reason: str | None) -> tuple[bool, bool]:
         """Process one piece; returns ``(had_activity, stream_complete)``."""
         self.reasoning_chars += len(reasoning)
-        self._check_reason(reason)
+        truncated = reason in _TRUNCATED_REASONS
+        if reason is not None and not truncated and reason not in DONE_REASONS:
+            raise LLMResponseError(f"模型未正常完成输出（{reason}）")
         if self.finished and content:
             raise LLMResponseError("流式响应在结束后仍返回正文")
+        if truncated and self.reject_truncated:
+            # Count what arrived, but never publish a cut answer.
+            self.visible_chars += len(content)
+            self.truncated_tail = content
+            self.last_reason = str(reason)
+            self.finished = self.truncated = True
+            if not self.defer_truncation_log:
+                self.log_truncation()
+            raise self.truncation_error()
         had_activity = self._emit_activity(content, reasoning)
         if reason is not None:
             self.last_reason = str(reason)
-        if reason in (*DONE_REASONS, "length", "max_tokens"):
+        if truncated:
+            self.truncated = True
+            self.log_truncation()
+        if reason in (*DONE_REASONS, *_TRUNCATED_REASONS):
             self.finished = True
             return had_activity, True
         return had_activity, False
@@ -367,24 +462,38 @@ async def collect_async_stream_text(
     on_status: Callable[[str], None] | None = None,
     finish_out: list[str | None] | None = None,
     max_buffer_bytes: int = MAX_SSE_BUFFER_BYTES,
+    usage_out: list[dict[str, Any] | None] | None = None,
+    drain_timeout: float = _DRAIN_TIMEOUT_SEC,
 ) -> str:
-    """Asynchronously collect verified text from an ``httpx.Response`` SSE stream."""
-    acc = SSEStreamAccumulator(reject_truncated=True, on_delta=on_delta, on_status=on_status)
+    """Asynchronously collect verified text from an ``httpx.Response`` SSE stream.
+
+    After the finish event the reader keeps listening for at most
+    ``drain_timeout`` seconds: providers send the ``usage`` event (requested
+    with ``stream_options.include_usage``) after ``finish_reason``.
+    """
+    acc = SSEStreamAccumulator(
+        reject_truncated=True, on_delta=on_delta, on_status=on_status, defer_truncation_log=True,
+    )
     event_lines: list[str] = []
     event_bytes = 0
     activity_deadline = time.monotonic() + first_timeout
     lines = response.aiter_lines().__aiter__()
+    saw_done = False
+    stream_ended = False
 
     def consume_event() -> bool:
-        nonlocal activity_deadline, event_bytes
+        nonlocal activity_deadline, event_bytes, saw_done
         if not event_lines:
             return False
         raw = "\n".join(event_lines)
         event_lines.clear()
         event_bytes = 0
         if raw == "[DONE]":
+            saw_done = True
             return acc.on_done_marker(strict_empty=True)
-        piece = parse_sse_payload_piece(parse_sse_json(raw))
+        data = parse_sse_json(raw)
+        acc.note_usage(data)
+        piece = parse_sse_payload_piece(data)
         if piece is None:
             return False
         had_activity, done_now = acc.feed_piece(*piece)
@@ -392,25 +501,66 @@ async def collect_async_stream_text(
             activity_deadline = time.monotonic() + idle_timeout
         return done_now
 
-    while True:
+    async def drain_usage() -> None:
+        # Best effort only: whatever happens here never changes the outcome.
+        nonlocal event_bytes
+        if saw_done or stream_ended or drain_timeout <= 0:
+            return
+        event_lines.clear()
+        event_bytes = 0
+        deadline = time.monotonic() + drain_timeout
         try:
-            line = await _next_async_line(lines, activity_deadline - time.monotonic())
-        except StopAsyncIteration:
-            consume_event()
-            break
-        if not line:
-            if consume_event():
+            while True:
+                line = await _next_async_line(lines, deadline - time.monotonic())
+                if line:
+                    if line.startswith("data:"):
+                        event_bytes = _append_bounded_line(
+                            event_lines, event_bytes, line[5:].lstrip(" "), max_buffer_bytes, "",
+                        )
+                    continue
+                if not event_lines:
+                    continue
+                raw = "\n".join(event_lines)
+                event_lines.clear()
+                event_bytes = 0
+                if raw == "[DONE]":
+                    return
+                acc.note_usage(parse_sse_json(raw))
+        except (StopAsyncIteration, asyncio.TimeoutError):
+            return
+        except Exception as exc:  # a broken tail must not fail a finished answer
+            log.debug("读取流式用量信息失败: %s", type(exc).__name__)
+
+    try:
+        while True:
+            try:
+                line = await _next_async_line(lines, activity_deadline - time.monotonic())
+            except StopAsyncIteration:
+                stream_ended = True
+                consume_event()
                 break
-        elif line.startswith("data:"):
-            event_bytes = _append_bounded_line(
-                event_lines,
-                event_bytes,
-                line[5:].lstrip(" "),
-                max_buffer_bytes,
-                "流式单条事件体积超出安全上限",
-            )
+            if not line:
+                if consume_event():
+                    break
+            elif line.startswith("data:"):
+                event_bytes = _append_bounded_line(
+                    event_lines,
+                    event_bytes,
+                    line[5:].lstrip(" "),
+                    max_buffer_bytes,
+                    "流式单条事件体积超出安全上限",
+                )
+    except LLMTruncatedError:
+        await drain_usage()
+        acc.log_truncation()
+        if usage_out is not None:
+            usage_out.append(acc.usage)
+        raise acc.truncation_error() from None
 
     text = acc.finalize_text()
+    await drain_usage()
     if finish_out is not None:
         finish_out.append(acc.last_reason)
+    if usage_out is not None:
+        usage_out.append(acc.usage)
     return text

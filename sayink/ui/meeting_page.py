@@ -60,6 +60,7 @@ from sayink.meeting_store import (
 from sayink.minutes_prompts import describe_template, format_timestamp, get_template, list_templates, transcript_lines
 from sayink.media_import import MEDIA_SOURCE
 from sayink.transcript_import import IMPORT_SOURCE
+from sayink.transcript_refiner import refinement_html
 from sayink.ui.history_export import _safe_dt, export_save_path as export_save_path
 from sayink.speech_recognizer import is_model_downloaded as is_model_downloaded
 from sayink.ui import design_tokens as tok
@@ -158,6 +159,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
 
     start_requested = pyqtSignal(object)   # MeetingOptions
     end_requested = pyqtSignal()
+    skip_drain_requested = pyqtSignal()
     pause_requested = pyqtSignal()
     resume_requested = pyqtSignal()
     configure_requested = pyqtSignal()     # minutes need the AI service connection
@@ -1161,12 +1163,18 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         fit_action_button(self._sort_btn)
 
     def flush_all_drafts(self, *, sync: bool = True) -> bool:
-        """Public contract flushing live user notes, bound title, notes draft, and record notes."""
+        """Flush notes, title, participants, and the minutes draft."""
         self.flush_pending_user_notes()
+        save_participants = getattr(self, "_save_participants", None)
+        if callable(save_participants):
+            save_participants()
+        stash = getattr(self, "_flush_stashed_live_notes", None)
+        stashed_ok = True if not callable(stash) else bool(stash())
         return bool(
             self._flush_bound_title(sync=sync)
             and self._save_notes_draft()
             and self._save_record_notes()
+            and stashed_ok
         )
 
     def _toggle_list_sort(self) -> None:
@@ -2121,10 +2129,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             if generating and self._ctrl.generation_preview_text:
                 self._notes_view.set_reading_plain(self._ctrl.generation_preview_text)
             elif markdown and notes is not None and self._is_refinement(notes.template_id):
-                self._notes_view.set_reading_html("".join(
-                    "<p>" + html.escape(p).replace("\n", "<br>") + "</p>"
-                    for p in markdown.strip().split("\n\n") if p.strip()
-                ))
+                self._notes_view.set_reading_html(refinement_html(markdown))
             elif markdown:
                 self._notes_view.set_reading_markdown(
                     link_citations(notes_for_display(markdown, record.display_title))
@@ -2139,7 +2144,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
                     )
                 else:
                     self._notes_view.setPlaceholderText(
-                        "融合多人发言，保留细节与个人语气，整理成通顺的书面文章。点击「整理原文」开始。"
+                        "保留细节与个人语气，按内容分段、添加小标题或列出事项。点击「整理原文」开始。"
                         if self._is_refinement() else "还没有纪要。选择模板后点击「生成纪要」。"
                     )
                 self._notes_empty.setText(self._notes_view.placeholderText())
@@ -2789,6 +2794,9 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._toggle_edit()
             if self._editing_notes:
                 return
+        if not self.flush_all_drafts(sync=True):
+            self._set_status("会议资料尚未保存，请先保存后再生成。")
+            return
         if not self._confirm_regenerate():
             return
         notes_before = self._store.get_notes(self._detail_id)
@@ -2869,10 +2877,8 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         notes = self._store.get_notes(self._detail_id) if self._detail_id else None
         if notes is None or not notes.previous_markdown:
             return
-        if self._editing_notes:
-            self._toggle_edit()
-            if self._editing_notes:
-                return
+        if self._editing_notes and not self._abandon_open_notes_edit():
+            return
         if notes.user_edited and notes.markdown:
             self._drafts.user_markdown_backups[self._detail_id] = notes.markdown
         self._drafts.pop_pending_template(self._detail_id)
@@ -2901,24 +2907,6 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         if self._detail_id:
             self._ctrl.remove_from_queue(self._detail_id)
 
-    def _keep_open_draft(self, meeting_id: str) -> None:
-        """A draft the user is still typing must not be replaced by the model."""
-        text = self._notes_edit.toPlainText()
-        notes = self._store.get_notes(meeting_id)
-        if notes is not None and text == notes.markdown:
-            self._editing_notes = False
-            return
-        saved = self._save_notes_draft()
-        self._ctrl.remove_from_queue(meeting_id)
-        if meeting_id != self._detail_id:
-            return
-        # Cancellation announces itself first. Say what actually happened to
-        # this draft, or the status bar keeps claiming generation is running.
-        if saved:
-            self._set_status(f"已保留正在编辑的{self._result_label()}，未用生成结果覆盖。")
-        else:
-            self._set_status("修改尚未保存，请重试；可先复制草稿保留内容。")
-
     def _shows_meeting(self, meeting_id: str) -> bool:
         """True when this meeting's detail is on screen, not hidden by batch mode."""
         return bool(meeting_id) and meeting_id == self._detail_id and not self._batch_mode
@@ -2932,6 +2920,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             return
         if self._shows_meeting(meeting_id):
             self._set_status(text)
+            self._keep_surrogate_titlebar_hidden()
         if meeting_id != self._listed_generating:
             # A queued job just started: its list row changes too.
             self.refresh()
@@ -2950,6 +2939,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         at_end = position >= bar.maximum() - 24
         self._notes_view.set_reading_plain(text)
         self._notes_view.restore_reading_position(bar.maximum() if at_end else position)
+        self._keep_surrogate_titlebar_hidden()
 
     def _on_generation_finished(self, meeting_id: str) -> None:
         self._drafts.pop_pending_template(meeting_id)
@@ -2992,7 +2982,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             return True
         text = self._notes_edit.toPlainText()
         notes = self._store.get_notes(self._detail_id)
-        if notes is None or text != notes.markdown:
+        if not self._draft_untouched(text, notes):
             if not self._ctrl.save_user_markdown(self._detail_id, text):
                 self._set_status("修改尚未保存，请重试；可先复制草稿保留内容。")
                 return False
@@ -3326,9 +3316,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         if not self._drafts.settle_record_notes_write(self._store, meeting_id, text, token, current):
             self._set_status("笔记尚未保存，输入已保留。")
             return
-        notes = self._store.get_notes(meeting_id)
-        if notes is not None and notes.markdown.strip():
-            self._set_status("会议资料已更新，重新生成后才会写进纪要。", transient=True)
+        self._announce_materials_updated(meeting_id)
 
     def _save_record_notes(self) -> bool:
         """Write the post-meeting notes at a navigation/export/exit boundary."""

@@ -1579,7 +1579,11 @@ class OutputPipeline:
             self.floating.show_error("复制失败：无法写入剪贴板")
             return False
         count = len(self.unsaved_records)
-        self.floating.show_info(f"已复制 {count} 段原文", "可按 Ctrl+V 粘贴；仍可点「重试保存」")
+        self.floating.show_info(
+            f"已复制 {count} 段原文",
+            "可按 Ctrl+V 粘贴；仍可点「重试保存」",
+            keep_unsaved=True,
+        )
         return True
 
     def retry_unsaved_records(self) -> int:

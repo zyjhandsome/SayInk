@@ -413,9 +413,12 @@ def test_refinement_choice_changes_next_action_but_keeps_current_result_labels(m
     assert page._generate_btn.text() == "整理原文"
 
 
-def test_refined_body_copy_export_edit_and_render_preserve_prose(meeting, monkeypatch, tmp_path):
+@pytest.mark.parametrize("structured", [False, True])
+def test_refined_body_copy_export_edit_and_render_preserve_prose(meeting, monkeypatch, tmp_path, structured):
     page, controller, _history, record = meeting
     body = "时间：下周再讨论。\n\n保留 <div>、API 和 * 原文符号。"
+    if structured:
+        body += "\n\n### 验收条件\n\n- 登录\n- 导出\n\n1. 安装\n2. 验证"
     controller.store.save_notes(record.id, template_id="refine", model="m", json_payload="", markdown=body)
     controller.store.flush()
     page._on_generation_finished(record.id)
@@ -426,6 +429,11 @@ def test_refined_body_copy_export_edit_and_render_preserve_prose(meeting, monkey
     assert "时间：下周再讨论。" in page._notes_view.toPlainText()
     assert "<div>" in page._notes_view.toPlainText()
     assert "* 原文符号" in page._notes_view.toPlainText()
+    if structured:
+        doc = page._notes_view.document()
+        assert doc.find("验收条件").block().blockFormat().headingLevel() == 3
+        assert doc.find("登录").currentList().itemText(doc.find("登录").block()) != "1."
+        assert doc.find("验证").currentList().itemText(doc.find("验证").block()) == "2."
     assert "原文已精整" in page._status_label.text()
     copied = []
     monkeypatch.setattr("sayink.ui.meeting_page.copy_text", lambda text: copied.append(text) or True)
@@ -623,6 +631,56 @@ def test_an_unchanged_editor_still_lets_generation_start(meeting):
     assert len(started) == 1
     assert controller.generating_for == record.id
     assert page._notes_state.toolTip().startswith("生成进行中")
+
+
+@pytest.mark.parametrize("typed", ["", "手写要点"])
+def test_empty_manual_draft_does_not_drop_the_queued_minutes(meeting, monkeypatch, typed):
+    page, controller, history, record = meeting
+    waiting = _ended_without_notes(controller, history, "排队等纪要")
+    seen = []
+    monkeypatch.setattr(controller._generator, "generate", seen.append)
+    monkeypatch.setattr(page, "_confirm_regenerate", lambda: True)
+    page._generate()
+    assert controller.generating_for == record.id
+    assert controller.generate(waiting.id)
+    page.show_meeting(waiting.id)
+    assert page._edit_btn.text() == "手写纪要"
+    page._toggle_edit()
+    page._notes_edit.setPlainText(typed)
+    controller._on_generation_error("HTTP 401")
+    if typed:
+        # dfaacca protection: a real draft still wins over the model.
+        assert controller.generating_for == ""
+        assert len(seen) == 1
+        assert controller.store.queued_generation(waiting.id) is None
+        assert controller.store.get_notes(waiting.id).markdown == typed
+        return
+    assert controller.generating_for == waiting.id
+    assert len(seen) == 2
+    assert controller.store.get_notes(waiting.id) is None
+    assert not page._editing_notes
+    # Leaving an untouched editor must not dequeue the job either.
+    from sayink.meeting_store import QUEUE_PRIORITY_USER
+
+    controller._generating_for = ""
+    controller.store.enqueue_generation(waiting.id, "general", priority=QUEUE_PRIORITY_USER)
+    controller.store.flush()
+    page._editing_notes = True
+    page._notes_edit.setPlainText("")
+    assert page._save_notes_draft()
+    assert controller.store.get_notes(waiting.id) is None
+    assert controller.store.queued_generation(waiting.id) is not None
+
+
+def test_updating_materials_while_generating_notifies_user(meeting, monkeypatch):
+    page, controller, _history, record = meeting
+    monkeypatch.setattr(controller._generator, "generate", lambda _request: None)
+    monkeypatch.setattr(page, "_confirm_regenerate", lambda: True)
+    page._generate()
+    assert controller.generating_for == record.id
+    page._participants_edit.setText("张三、李四")
+    page._save_participants()
+    assert "本次生成仍使用开始时的资料" in page._status_label.text()
 
 
 def test_finishing_generation_keeps_text_still_in_the_editor(meeting):

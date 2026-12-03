@@ -1582,3 +1582,21 @@ def test_live_resize_clears_timers_on_hide_or_ungrab_and_dedupes_exit_follow(qap
         win.close()
         store.close()
 
+
+def test_preview_buries_titlebar_once_until_the_pending_hide_runs(tmp_path, monkeypatch):
+    win, _store = _make_main_window(tmp_path, monkeypatch)
+    win._schedule_bury_surrogates()
+    starts = []
+    original = win._bury_timer.start
+
+    def record(msec=0):
+        starts.append(msec)
+        original(msec)
+
+    win._bury_timer.start = record
+    win._schedule_bury_surrogates(restart=False)
+    assert starts == []
+    win._bury_timer.stop()
+    win._schedule_bury_surrogates(restart=False)
+    assert starts == [0]
+

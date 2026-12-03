@@ -342,22 +342,16 @@ class TestSettingsChangedQueue:
             assert app._segment_queue == []
 
     def test_sentence_cut_off_by_the_settings_change_is_kept(self):
-        """Regression: the confirmation counted the queue, then stopping the
-        session flushed one more sentence that was cleared without notice."""
+        """A live continuous session keeps its queue; the new settings wait."""
         with app_harness({"audio.trigger_mode": "continuous"}) as h:
             app = h["app"]
             app._is_transcribing = True
-            app._segment_queue = _queued(*[np.zeros(1600, dtype=np.float32)] * 2)
-            tail = np.ones(1600, dtype=np.float32)
+            queued = _queued(*[np.zeros(1600, dtype=np.float32)] * 2)
+            app._segment_queue = queued
             h["recorder"].is_continuous = True
-
-            def flush_tail():
-                h["recorder"].is_continuous = False
-                app._on_segment_ready(tail)
-
-            h["recorder"].stop_continuous.side_effect = flush_tail
             app._on_settings_changed()
-            assert [s.audio for s in app._segment_queue] == [tail]
+            assert app._segment_queue == queued
+            h["recorder"].stop_continuous.assert_not_called()
 
     def test_settings_discard_count_ignores_polish_and_a_live_meeting(self):
         with app_harness() as h:

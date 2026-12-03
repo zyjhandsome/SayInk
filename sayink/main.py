@@ -241,6 +241,12 @@ def cleanup_lock():
         _lock_file_path = None
 
     if _crash_file is not None:
+        if _session_id:
+            try:
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+                _crash_file.write(f"[SESSION CLEAN EXIT] {_session_id} {stamp}\n".encode("utf-8"))
+            except (OSError, ValueError):
+                pass
         try:
             import faulthandler
 
@@ -510,7 +516,11 @@ def start_activation_server(on_activate, *, on_quit=None):
 
 LOG_FILE_MAX_BYTES = 1_000_000
 LOG_FILE_BACKUPS = 3
+CRASH_LOG_TRIM_THRESHOLD = 1 << 20  # 1 MiB
+CRASH_LOG_TRIM_KEEP = 256 * 1024
 _crash_file = None
+_crash_path: str | None = None
+_session_id: str | None = None
 
 _LOG_QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:api[_-]?key|access[_-]?token|x[_-]?api[_-]?key|auth[_-]?token|secret|key|token|sig|signature)=)"
@@ -604,7 +614,7 @@ def setup_logging(directory: str | None = None) -> str | None:
     import faulthandler
     from logging.handlers import RotatingFileHandler
 
-    global _crash_file
+    global _crash_file, _crash_path
     directory = directory or log_dir()
     fmt = logging.Formatter(
         "[%(asctime)s] %(levelname)s %(threadName)s: %(message)s",
@@ -632,7 +642,8 @@ def setup_logging(directory: str | None = None) -> str | None:
             except Exception:
                 pass
             _crash_file = None
-        _crash_file = open(os.path.join(directory, "crash.log"), "ab", buffering=0)  # noqa: SIM115
+        _crash_path = os.path.join(directory, "crash.log")
+        _crash_file = open(_crash_path, "ab", buffering=0)  # noqa: SIM115
         faulthandler.enable(file=_crash_file, all_threads=True)
     except OSError as exc:
         log_path = None
@@ -659,6 +670,75 @@ def setup_logging(directory: str | None = None) -> str | None:
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("httpcore").setLevel(logging.WARNING)
     return log_path
+
+
+def _trim_crash_log(
+    path: str,
+    *,
+    max_bytes: int = CRASH_LOG_TRIM_THRESHOLD,
+    keep_bytes: int = CRASH_LOG_TRIM_KEEP,
+) -> bool:
+    """Keep only the newest ~*keep_bytes* of *path*, cut at a line start. Raises OSError."""
+    size = os.path.getsize(path)
+    if size <= max_bytes:
+        return False
+    with open(path, "rb") as f:
+        f.seek(max(0, size - keep_bytes))
+        tail = f.read()
+    newline = tail.find(b"\n")
+    if newline >= 0:
+        tail = tail[newline + 1:]
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "wb") as f:
+        f.write(tail)
+    os.replace(tmp_path, path)
+    return True
+
+
+def begin_crash_session(*, silent: bool) -> str:
+    """Mark a new primary-instance session in crash.log; returns the short session id.
+
+    Best effort: if crash.log is unavailable this only returns the id.
+    """
+    global _crash_file, _session_id
+    import faulthandler
+    import secrets
+
+    session_id = secrets.token_hex(4)
+    _session_id = session_id
+    if _crash_file is None or not _crash_path:
+        return session_id
+    try:
+        if os.path.getsize(_crash_path) > CRASH_LOG_TRIM_THRESHOLD:
+            # faulthandler holds the fd: detach it before the file is replaced.
+            faulthandler.disable()
+            try:
+                _crash_file.close()
+            except OSError:
+                pass
+            _crash_file = None
+            try:
+                _trim_crash_log(_crash_path)
+            except OSError:
+                pass
+            _crash_file = open(_crash_path, "ab", buffering=0)  # noqa: SIM115
+            faulthandler.enable(file=_crash_file, all_threads=True)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    if _crash_file is None:
+        return session_id
+    try:
+        from sayink.version import __version__
+
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        header = (
+            f"\n===== [SESSION START] {stamp} SayInk {__version__} "
+            f"pid={os.getpid()} silent={silent} session={session_id} =====\n"
+        )
+        _crash_file.write(header.encode("utf-8"))
+    except (OSError, ValueError):
+        pass
+    return session_id
 
 
 def _configured_log_level() -> int:
@@ -698,10 +778,11 @@ def main():
         sys.exit(0)
 
     atexit.register(cleanup_lock)
+    session_id = begin_crash_session(silent=silent_launch)
     swept_wavs = sweep_playback_temp_dir()
     if swept_wavs:
         log.info("启动清理遗留回放临时音频 %d 个", swept_wavs)
-    log.info("SayInk 启动中 (silent=%s)...", silent_launch)
+    log.info("SayInk 启动中 (silent=%s, session=%s)...", silent_launch, session_id)
 
     if sys.platform == "win32":
         from sayink.platform.windows_identity import set_windows_app_user_model_id

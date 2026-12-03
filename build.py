@@ -218,6 +218,25 @@ def _build_environment() -> dict[str, str]:
     return env
 
 
+def _smoke_test_environment(base_env: dict[str, str]) -> dict[str, str]:
+    """Environment for running the packaged EXE as an end user's machine would.
+
+    The build PATH still lists Python/Conda DLL directories; a DLL missing from
+    the bundle would be found there and the startup check would falsely pass.
+    """
+    env = dict(base_env)
+    if sys.platform == "win32":
+        # os.environ.copy() upper-cases keys on Windows; match names case-insensitively.
+        windows = next(
+            (v for k, v in env.items() if k.upper() == "SYSTEMROOT" and v),
+            os.environ.get("SystemRoot") or r"C:\Windows",
+        )
+        for key in [k for k in env if k.upper() == "PATH"]:
+            del env[key]
+        env["PATH"] = os.pathsep.join((str(Path(windows) / "System32"), str(windows)))
+    return env
+
+
 def build():
     """Package SayInk with PyInstaller."""
     from sayink_build.dependency_check import require_release_dependencies
@@ -341,7 +360,11 @@ def build():
         print("    Checking the packaged executable starts Qt ...")
         try:
             smoke = subprocess.run(
-                [str(exe_path), "--startup-smoke-test"], cwd=dist_dir, env=build_env, timeout=30, check=False,
+                [str(exe_path), "--startup-smoke-test"],
+                cwd=dist_dir,
+                env=_smoke_test_environment(build_env),
+                timeout=30,
+                check=False,
             )
         except subprocess.TimeoutExpired:
             print("[ERROR] Packaged Qt startup check timed out.")
