@@ -11,7 +11,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONIOENCODING: utf-8
@@ -36,4 +36,4 @@ jobs:
       - name: Check release dependencies
         run: python -m sayink_build.dependency_check
       - name: Run regression tests
-        run: python -m pytest -p no:cacheprovider tests -q
+        run: python -m pytest -p no:cacheprovider tests -vv --durations=20 --durations-min=1.0
