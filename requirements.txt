@@ -6,6 +6,6 @@ httpx>=0.27.0
 pyperclip>=1.8.2
 pywin32>=306; sys_platform == "win32"
 numpy>=1.24.0
-sherpa-onnx>=1.13.8
+sherpa-onnx>=2.0.3
 onnxruntime>=1.23.2,<2
 packaging>=23.0

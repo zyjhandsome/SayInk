@@ -1,4 +1,4 @@
-# Validated on Windows x64 / CPython 3.10.11 (2026-10-08).
+# Validated on Windows x64 / CPython 3.10.11 (2026-12-06).
 # Install with: python -m pip install -r requirements-dev.txt -c constraints-windows-py310.txt
 # These constraints include direct and transitive dependencies; other platforms
 # keep using requirements.txt / requirements-dev.txt without this file.
@@ -39,8 +39,8 @@ pywin32==312
 pywin32-ctypes==0.2.3
 ruff==0.16.10
 setuptools==65.5.0
-sherpa-onnx==1.13.8
-sherpa-onnx-core==1.13.8
+sherpa-onnx==2.0.3
+sherpa-onnx-core==2.0.3
 six==1.17.0
 sounddevice==0.5.6
 sympy==1.14.0

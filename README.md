@@ -62,7 +62,7 @@
 |------|------|
 | 仅麦克风 / 电脑声音 / 混合音源 | 16 kHz 单声道；设置中 **测试声音** 验证设备 |
 
-- 引擎 **sherpa-onnx**（≥ 1.13.8），本地离线识别；内置 **7 款模型**，默认 **Fun-ASR-Nano**（约 950 MB）
+- 引擎 **sherpa-onnx**（≥ 2.0.3），本地离线识别；内置 **7 款模型**，默认 **Fun-ASR-Nano**（约 950 MB）
 - **已下载 ≠ 已载入**：每次冷启动须载入内存（Fun-ASR-Nano 约数十秒），等托盘「就绪」后再用。只有当前启用的模型会载入；再下载一个模型时，完成提示会说明它尚未启用，需在模型卡片点「使用此模型」切换
 - 三种模式共用按停顿 **VAD 切分**；一口气说满 **15 秒**仍没有停顿时，优先在最近约 3 秒较安静处切开，找不到明显间隙时按时长切分，仍可能切到词中。强制分段后的短续音不再按独立短噪声过滤；切分后立即结束时，即使神经 VAD 尚未重新打开，也会在短暂起音缓存中检查并保留紧接切点的有声尾部。切点保持原规则，默认路径的原始采样范围不重叠。结束监听会 **flush 收尾句**。持续转写和会议在上一段润色或粘贴时，最多预先识别下一段；仍按原顺序润色、输出和写历史，预识别失败保留音频再走正常识别。单次转写仍在松键且所有片段处理完后统一输出。每段在切出时固定所属场次、序号和音频来源，结束后立刻开新场，上一场排队的片段仍写入上一场
 - 持续转写与会议中，识别或润色跟不上说话时，默认在内存中排队；超过约 **3 分钟**会自动暂停监听并提示（会议仅暂停采集）。保存会议录音时，约 2 分钟之后的排队音频转存磁盘，继续采集；写入失败或容量用尽时保留原有暂停保护。暂停期间的讲话不会补录；已录内容继续处理，会议积压清完会自动继续。单次转写不设 3 分钟暂停阈值，也不把排队音频写到磁盘
@@ -311,7 +311,7 @@ py -3.10 -m pytest tests/test_readme_features.py tests/test_theme_resolve.py tes
 
 GitHub Actions 的 `.github/workflows/tests.yml` 会在 push / PR 时执行 `ruff check`（配置见 `ruff.toml`，只查语法错误、未定义 / 未使用名称等硬错误）、Windows 回归、`pip check` 与发布依赖检查。本地可用 `python -m ruff check sayink sayink_build tools tests build.py build_release.py installer/build_installer.py run.py`。`python -m sayink_build.dependency_check` 核对当前环境与 `requirements.txt`；`build.py` 也会先检查依赖，再清理旧构建目录，低于要求的引擎不能继续打包。固定约束覆盖 Python 包版本，不包含 Windows 系统组件或安装包签名；模型权重另由模型表里的固定提交和 SHA-256 锁定，`build.py` 打包前会逐个校验这次要带上的模型文件。
 
-记录结论时写明 Python、PyQt6、sherpa-onnx 版本：sherpa-onnx 低于下限（1.13.8）的环境只能证明测试里的应用逻辑，不能代表发布依赖。发版前仍应在干净环境中跑全量测试，并冒烟安装包。当前可靠性优化与验证记录见 [`docs/reliability-first-pass.md`](docs/reliability-first-pass.md)。
+记录结论时写明 Python、PyQt6、sherpa-onnx 版本：sherpa-onnx 低于下限（2.0.3）的环境只能证明测试里的应用逻辑，不能代表发布依赖。发版前仍应在干净环境中跑全量测试，并冒烟安装包。当前可靠性优化与验证记录见 [`docs/reliability-first-pass.md`](docs/reliability-first-pass.md)。
 
 **必守行为（摘要）：**
 
