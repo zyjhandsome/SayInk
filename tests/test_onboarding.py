@@ -381,3 +381,82 @@ def test_completing_setup_applies_inline_history_choice_without_chaining_extra_m
     assert cfg.get("first_run_welcome_seen") is True
     assert cfg.get("history.onboarded") is True
     assert cfg.get("history.enabled") is False
+
+
+def test_setup_offers_two_tier_model_choice_and_downloads_selected_tier(monkeypatch):
+    from PyQt6.QtCore import QObject, pyqtSignal
+    from PyQt6.QtWidgets import QDialog
+
+    cfg = _Config(first_run_welcome_seen=False)
+    cfg.set("history.onboarded", True)
+    ctl = _controller(cfg, model_installed=False)
+    started = []
+
+    class _Worker(QObject):
+        progress = pyqtSignal(int)
+        finished_ok = pyqtSignal(str)
+        error = pyqtSignal(str)
+
+        def __init__(self, model_id, source="auto"):
+            super().__init__()
+            self.model_id = model_id
+            started.append((model_id, source))
+
+        def start(self):
+            started.append("start")
+
+        def cancel(self):
+            started.append("cancel")
+
+    monkeypatch.setattr("sayink.speech_recognizer.ModelDownloadWorker", _Worker)
+
+    def exec_(dialog):
+        # Default selection is Fun-ASR-Nano, with SenseVoice available as the lightweight tier.
+        assert dialog.selected_model_id == "funasr-nano"
+        assert set(dialog.model_choice_cards.keys()) == {"funasr-nano", "sensevoice"}
+        assert "950" in dialog.download_step.text()
+
+        # Switching to SenseVoice updates step size text and starts downloading SenseVoice.
+        dialog.select_model("sensevoice")
+        assert dialog.selected_model_id == "sensevoice"
+        assert "230" in dialog.download_step.text()
+
+        dialog.download_btn.click()
+        assert dialog.model_choice_cards["funasr-nano"].isEnabled() is False
+        assert dialog.model_choice_cards["sensevoice"].isEnabled() is False
+
+        # Cancelling re-enables tier selection so a user can switch models and retry.
+        dialog.cancel_download_btn.click()
+        assert dialog.model_choice_cards["funasr-nano"].isEnabled() is True
+        assert dialog.model_choice_cards["sensevoice"].isEnabled() is True
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(QDialog, "exec", exec_)
+    ctl.show_setup()
+    assert started[0][0] == "sensevoice"
+    assert "start" in started
+    assert "cancel" in started
+    # Cancelling before completion leaves stt.model_id untouched.
+    assert cfg.get("stt.model_id") is None
+
+
+def test_setup_preserves_custom_configured_model_alongside_two_tiers(monkeypatch):
+    from PyQt6.QtWidgets import QDialog
+
+    cfg = _Config(first_run_welcome_seen=False)
+    cfg.set("stt.model_id", "qwen3-asr-0.6b")
+    cfg.set("history.onboarded", True)
+    ctl = _controller(cfg, model_installed=False)
+    seen = {}
+
+    def exec_(dialog):
+        seen["selected"] = dialog.selected_model_id
+        seen["choices"] = list(dialog.model_choice_cards.keys())
+        seen["step"] = dialog.download_step.text()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(QDialog, "exec", exec_)
+    ctl.show_setup()
+    assert seen["selected"] == "qwen3-asr-0.6b"
+    assert seen["choices"] == ["funasr-nano", "sensevoice", "qwen3-asr-0.6b"]
+    assert "983" in seen["step"]

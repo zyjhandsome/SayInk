@@ -201,7 +201,7 @@ pip install -r requirements.txt   # PyQt6、sherpa-onnx、sounddevice、pynput �
 
 | 安装包 | 大小 | 适合 |
 |--------|------|------|
-| **`SayInk-Setup-3.0.14.exe`**（轻量包，默认） | 约 89 MB | 首次安装、日常更新。已带说话人嵌入 CAM++、Silero VAD、多人发言检测（实验性）及其所需的 onnxruntime。不含 Fun-ASR-Nano，首次启动的准备页会在本页下载默认模型（约 950 MB，只需一次），并可先测麦克风；引擎载入完成前不能试说。其他模型仍可到 **设置 → 引擎** 下载 |
+| **`SayInk-Setup-3.0.14.exe`**（轻量包，默认） | 约 89 MB | 首次安装、日常更新。已带说话人嵌入 CAM++、Silero VAD、多人发言检测（实验性）及其所需的 onnxruntime。不含 Fun-ASR-Nano，首次启动的准备页可直接在默认 **Fun-ASR-Nano**（约 950 MB）与轻量极速 **SenseVoice**（约 230 MB）之间选择并本页下载（只需一次），同时可先测麦克风；引擎载入完成前不能试说。其他模型仍可到 **设置 → 引擎** 下载 |
 | `SayInk-Setup-3.0.14-full.exe`（完整包） | 约 755 MB | 安装后要立刻离线使用：Fun-ASR-Nano、说话人嵌入 CAM++、Silero VAD、多人发言检测（实验性）随安装包装好 |
 
 两种包装出来的程序完全相同；**应用内自动更新一律下载轻量包**。已安装的模型（无论是完整包带的 `安装目录\models`，还是自己下载到 `~/.sayink/models/` 的）在升级时都会保留，不必重新下载。无安装包见 [从源码打包](#从源码打包)。

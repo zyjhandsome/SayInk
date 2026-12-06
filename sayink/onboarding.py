@@ -12,19 +12,21 @@ from typing import Callable
 
 from PyQt6.QtCore import QEvent, QObject, Qt, QThread, QTimer
 from PyQt6.QtWidgets import (
+    QButtonGroup,
     QDialog,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QVBoxLayout,
     QWidget,
 )
 
 from sayink.config import DEFAULT_HOTKEY, format_hotkey
-from sayink.speech_recognizer import DEFAULT_MODEL_ID, get_model_info
+from sayink.speech_recognizer import DEFAULT_MODEL_ID, get_model_info, is_asr_model
 from sayink.ui.prompts import style_message_box
-from sayink.ui.settings_components import ThemedCheckBox
+from sayink.ui.settings_components import CompactPickCard, ThemedCheckBox
 from sayink.ui.theme import sync_window_dark_titlebar
 
 log = logging.getLogger("SayInk")
@@ -36,6 +38,57 @@ HISTORY_AFTER_READY_MS = 500
 _MIC_HEARD_THRESHOLD = 0.0015
 _SETUP_PROBE_MS = 2000
 _SETUP_TRIAL_MS = 6000
+
+# Two-tier first-run model choices: keep Fun-ASR-Nano as the default while
+# surfacing SenseVoice before download for low-spec / low-latency machines.
+ONBOARDING_MODEL_PRESETS: tuple[tuple[str, str, str], ...] = (
+    (
+        DEFAULT_MODEL_ID,
+        "Fun-ASR-Nano（默认推荐）",
+        "中/英/日与方言，自带标点，支持热词与识别语言",
+    ),
+    (
+        "sensevoice",
+        "SenseVoice（轻量极速）",
+        "下载更快、出字更快，适合轻薄本或老机（不含热词）",
+    ),
+)
+
+
+def _onboarding_model_options(configured_id: str) -> tuple[list[tuple[str, str, str]], str]:
+    """Return ``[(model_id, title, subtitle), ...]`` and the initially selected id."""
+    options: list[tuple[str, str, str]] = []
+    option_ids: list[str] = []
+    for mid, title, summary in ONBOARDING_MODEL_PRESETS:
+        info = get_model_info(mid)
+        if not info or info.get("aux"):
+            continue
+        size_mb = info.get("size_mb", 0)
+        subtitle = f"约 {size_mb} MB · {summary}" if size_mb else summary
+        options.append((mid, title, subtitle))
+        option_ids.append(mid)
+
+    configured = (configured_id or "").strip()
+    if configured in option_ids:
+        return options, configured
+    if configured and is_asr_model(configured):
+        info = get_model_info(configured) or {}
+        size_mb = info.get("size_mb", 0)
+        desc = str(info.get("description", "") or "").strip()
+        if size_mb and desc:
+            subtitle = f"约 {size_mb} MB · {desc}"
+        elif size_mb:
+            subtitle = f"约 {size_mb} MB"
+        else:
+            subtitle = desc
+        options.append((configured, f"{info.get('name', configured)}（当前配置）", subtitle))
+        return options, configured
+    selected = (
+        DEFAULT_MODEL_ID
+        if DEFAULT_MODEL_ID in option_ids
+        else (option_ids[0] if option_ids else DEFAULT_MODEL_ID)
+    )
+    return options, selected
 
 
 def message_box(parent: QWidget | None, title: str, text: str, icon) -> QMessageBox:
@@ -407,6 +460,8 @@ class OnboardingController(QObject):
         installed = self._model_installed()
         ready = self._recognizer_ready()
         dialog.finish_btn.setEnabled(bool(installed))
+        if hasattr(dialog, "set_model_choices_enabled"):
+            dialog.set_model_choices_enabled(self._download_worker is None and not installed)
         if self._download_worker is not None:
             dialog.cancel_download_btn.setVisible(True)
             dialog.cancel_download_btn.setEnabled(True)
@@ -695,7 +750,10 @@ class OnboardingController(QObject):
             return
         from sayink.speech_recognizer import DEFAULT_MODEL_ID, ModelDownloadWorker
 
-        model_id = self._config.get("stt.model_id", "") or DEFAULT_MODEL_ID
+        selected = (getattr(dialog, "selected_model_id", "") or "").strip()
+        model_id = selected or self._config.get("stt.model_id", "") or DEFAULT_MODEL_ID
+        info = get_model_info(model_id) or {}
+        model_name = info.get("name", model_id)
         worker = ModelDownloadWorker(
             model_id,
             source=self._config.get("stt.download_source", "auto"),
@@ -703,11 +761,13 @@ class OnboardingController(QObject):
         self._download_worker = worker
         if worker not in self._download_threads:
             self._download_threads.append(worker)
+        if hasattr(dialog, "set_model_choices_enabled"):
+            dialog.set_model_choices_enabled(False)
         dialog.download_btn.setEnabled(False)
         dialog.download_btn.setText("正在下载… 0%")
         dialog.cancel_download_btn.setVisible(True)
         dialog.cancel_download_btn.setEnabled(True)
-        dialog.download_status.setText("正在后台下载模型，您可以先测试下方麦克风。")
+        dialog.download_status.setText(f"正在后台下载 {model_name}，您可以先测试下方麦克风。")
         dialog.download_status.setVisible(True)
         worker.progress.connect(
             lambda pct, w=worker: self._on_setup_download_progress(pct, worker=w)
@@ -733,9 +793,11 @@ class OnboardingController(QObject):
             return
         dialog.cancel_download_btn.setVisible(False)
         dialog.cancel_download_btn.setEnabled(False)
+        if hasattr(dialog, "set_model_choices_enabled"):
+            dialog.set_model_choices_enabled(not self._model_installed())
         dialog.download_btn.setEnabled(True)
         dialog.download_btn.setText("下载模型")
-        dialog.download_status.setText("已取消模型下载。需要时可随时重新下载。")
+        dialog.download_status.setText("已取消模型下载。可以切换其他档位或稍后重新下载。")
         dialog.download_status.setVisible(True)
 
     def _is_stale_download_worker(self, worker: object | None) -> bool:
@@ -785,6 +847,8 @@ class OnboardingController(QObject):
             return
         dialog.cancel_download_btn.setVisible(False)
         dialog.cancel_download_btn.setEnabled(False)
+        if hasattr(dialog, "set_model_choices_enabled"):
+            dialog.set_model_choices_enabled(not self._model_installed())
         dialog.download_btn.setEnabled(True)
         dialog.download_btn.setText("下载模型")
         dialog.download_status.setText(f"模型下载没有完成。{message} 可以重试，或稍后继续。".strip())
@@ -832,23 +896,47 @@ class _SetupDialog(QDialog):
         self.setModal(True)
         if parent is None:
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(460)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
         intro = QLabel(
             "本机还没有语音模型。完成模型下载后即可开始语音输入；"
-            "也可以在这里测试麦克风并试说一句（试说文字只留在本页）。"
+            "也可以在这里测试麦克风并试说一句（试说文字只留在本页）。",
+            self,
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
-        model_id = controller._config.get("stt.model_id", "") or DEFAULT_MODEL_ID
-        info = get_model_info(model_id) or get_model_info(DEFAULT_MODEL_ID) or {}
-        size_mb = info.get("size_mb", 950)
-        self.download_step = QLabel(f"1. 下载语音模型（约 {size_mb} MB，仅需一次）")
+        configured_id = controller._config.get("stt.model_id", "") or DEFAULT_MODEL_ID
+        options, selected_id = _onboarding_model_options(configured_id)
+        self._selected_model_id = selected_id
+        self.download_step = QLabel("", self)
+        self.download_step.setWordWrap(True)
         layout.addWidget(self.download_step)
+
+        self.model_choice_group = QButtonGroup(self)
+        self.model_choice_group.setExclusive(True)
+        self.model_choice_cards: dict[str, CompactPickCard] = {}
+        self.model_choice_radios: dict[str, QRadioButton] = {}
+        choice_lay = QVBoxLayout()
+        choice_lay.setContentsMargins(0, 0, 0, 0)
+        choice_lay.setSpacing(8)
+        for mid, title, subtitle in options:
+            radio = QRadioButton(self)
+            radio.setChecked(mid == selected_id)
+            card = CompactPickCard(title, subtitle, radio, parent=self)
+            card.setObjectName(f"setupModelChoice_{mid}")
+            self.model_choice_group.addButton(radio)
+            radio.toggled.connect(
+                lambda checked, model_id=mid: self._on_model_choice_toggled(model_id, checked)
+            )
+            self.model_choice_radios[mid] = radio
+            self.model_choice_cards[mid] = card
+            choice_lay.addWidget(card)
+        layout.addLayout(choice_lay)
+        self._refresh_download_step_label()
 
         dl_row = QHBoxLayout()
         dl_row.setSpacing(8)
@@ -952,6 +1040,34 @@ class _SetupDialog(QDialog):
         self.apply_theme_styles()
         self.download_btn.setFocus()
 
+    @property
+    def selected_model_id(self) -> str:
+        return self._selected_model_id
+
+    def select_model(self, model_id: str) -> None:
+        radio = self.model_choice_radios.get(model_id)
+        if radio is not None:
+            radio.setChecked(True)
+
+    def set_model_choices_enabled(self, enabled: bool) -> None:
+        for mid, card in self.model_choice_cards.items():
+            card.setEnabled(enabled)
+            radio = self.model_choice_radios.get(mid)
+            if radio is not None:
+                radio.setEnabled(enabled)
+
+    def _on_model_choice_toggled(self, model_id: str, checked: bool) -> None:
+        if not checked:
+            return
+        self._selected_model_id = model_id
+        self._refresh_download_step_label()
+
+    def _refresh_download_step_label(self) -> None:
+        info = get_model_info(self._selected_model_id) or get_model_info(DEFAULT_MODEL_ID) or {}
+        name = info.get("name", self._selected_model_id or DEFAULT_MODEL_ID)
+        size_mb = info.get("size_mb", 950)
+        self.download_step.setText(f"1. 下载语音模型（{name} · 约 {size_mb} MB，仅需一次）")
+
     def reapply_theme(self) -> None:
         self.apply_theme_styles()
 
@@ -982,6 +1098,8 @@ class _SetupDialog(QDialog):
             self.trial_btn.setStyleSheet(ss.BTN_GHOST)
             self.close_btn.setStyleSheet(ss.BTN_GHOST)
             self.finish_btn.setStyleSheet(ss.BTN_PRIMARY)
+            for card in self.model_choice_cards.values():
+                card.reapply_styles()
             font = self.history_checkbox.font()
             font.setFamily(tok.UI_FONT_FAMILY)
             font.setPixelSize(tok.TYPE_BODY_SM)
