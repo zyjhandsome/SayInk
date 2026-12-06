@@ -469,14 +469,14 @@ def test_chunked_merge_concat_fallback_preserves_uncaptured_user_notes_without_d
 # ── 4. Ruff Complexity Ceiling & Benchmark Matrix Documentation ──────────────
 
 
-def test_ruff_toml_has_zero_per_file_ignores_and_benchmark_doc_covers_all_9_models():
+def test_ruff_toml_has_zero_per_file_ignores_and_benchmark_doc_covers_registered_models():
     repo_root = Path(__file__).resolve().parents[1]
     ruff_toml = (repo_root / "ruff.toml").read_text(encoding="utf-8")
     assert "per-file-ignores" not in ruff_toml
     assert "max-complexity = 30" in ruff_toml
 
     bench_doc = (repo_root / "docs" / "asr-benchmark.md").read_text(encoding="utf-8")
-    assert len(MODEL_REGISTRY) == 9
+    assert len(MODEL_REGISTRY) == 7
     for entry in MODEL_REGISTRY:
         assert entry["id"] in bench_doc, f"Missing model id {entry['id']} in docs/asr-benchmark.md"
     assert "lane_asr_eval.py" in bench_doc

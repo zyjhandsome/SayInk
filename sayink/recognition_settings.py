@@ -31,6 +31,9 @@ from sayink.vad_segmenter import VAD_SILERO
 ADVANCED_RECOGNITION_PATH = "通用 → 识别 → 高级识别设置"
 HOTWORDS_UNSUPPORTED_NOTE = "当前模型不支持识别期热词。已配置的误写替换仍用于转写，术语也可用于会议纪要。"
 
+# CTC loaders whose token timestamps can drive experimental boundary context.
+BOUNDARY_CONTEXT_LOADERS = frozenset({"fire_red_asr_ctc"})
+
 # Audio sources containing system loopback where multi-speaker separation is
 # automatically enabled in continuous dictation.
 LOOPBACK_SPEAKER_SOURCES = frozenset({"system", "mixed"})
@@ -242,7 +245,7 @@ class RecognitionSettings:
     @property
     def effective_boundary_context(self) -> bool:
         loader = (get_model_info(self.model_id) or {}).get("loader", "")
-        return self.boundary_context_enabled and loader in {"fire_red_asr_ctc", "zipformer_ctc"}
+        return self.boundary_context_enabled and loader in BOUNDARY_CONTEXT_LOADERS
 
     @property
     def speaker_key(self) -> tuple[bool, bool]:
@@ -273,7 +276,7 @@ class RecognitionSettings:
     def notes(self) -> list[str]:
         notes = []
         if (self.boundary_context_enabled
-                and (get_model_info(self.model_id) or {}).get("loader") not in {"fire_red_asr_ctc", "zipformer_ctc"}):
+                and (get_model_info(self.model_id) or {}).get("loader") not in BOUNDARY_CONTEXT_LOADERS):
             notes.append("当前模型不支持跨段上下文；语音仍会正常识别。")
         if self.hotwords and not self.hotwords_supported:
             notes.append(HOTWORDS_UNSUPPORTED_NOTE)

@@ -284,12 +284,12 @@ class TestModelRegistryContent:
         assert model["id"] == "qwen3-asr-0.6b"
         assert model["loader"] == "qwen3_asr"
 
-    def test_qwen3_asr_1_7b_model(self):
-        model = get_model_info("qwen3-asr-1.7b")
-        assert model is not None
-        assert model["id"] == "qwen3-asr-1.7b"
-        assert model["loader"] == "qwen3_asr"
-        assert model["size_mb"] == 2400
+    def test_retired_heavy_and_chinese_only_models_are_not_offered(self):
+        assert get_model_info("qwen3-asr-1.7b") is None
+        assert get_model_info("zipformer-ctc-zh") is None
+        loaders = {model["loader"] for model in MODEL_REGISTRY}
+        assert "zipformer_ctc" not in loaders
+        assert "qwen3_asr" in loaders
 
     def test_funasr_nano_model(self):
         model = get_model_info("funasr-nano")
@@ -311,8 +311,6 @@ class TestModelRegistryContent:
             "fireredasr2-aed",
             "paraformer-zh",
             "paraformer-trilingual",
-            "zipformer-ctc-zh",
-            "qwen3-asr-1.7b",
         ]
         assert [model["id"] for model in MODEL_REGISTRY] == order
         by_id = {model["id"]: model for model in MODEL_REGISTRY}
@@ -325,8 +323,6 @@ class TestModelRegistryContent:
         assert "较慢" in by_id["fireredasr2-aed"]["description"]
         assert "中英" in by_id["paraformer-zh"]["description"]
         assert "粤语" in by_id["paraformer-trilingual"]["description"]
-        assert "纯中文" in by_id["zipformer-ctc-zh"]["description"]
-        assert "第三方" in by_id["qwen3-asr-1.7b"]["description"]
         assert [model["id"] for model in MODEL_REGISTRY if model["accuracy"] >= 5] == ["funasr-nano"]
         for model in MODEL_REGISTRY:
             assert "最高" not in model["description"]
@@ -461,6 +457,35 @@ class TestGetModelsDir:
         assert is_dir_writable(tmp_path) is True
 
 
+class TestRetiredModelDownloads:
+    def test_only_retired_directories_are_removed(self, tmp_path, monkeypatch):
+        import sayink.speech_recognizer as sr
+
+        user = tmp_path / "user"
+        custom = tmp_path / "custom"
+        portable = tmp_path / "portable"
+        keep_name = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        for root in (user, custom, portable):
+            (root / keep_name).mkdir(parents=True)
+            for name in sr.RETIRED_MODEL_DIR_NAMES:
+                folder = root / name
+                folder.mkdir()
+                (folder / "model.int8.onnx").write_bytes(b"weight")
+        (user / "sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03-extra").mkdir()
+
+        monkeypatch.setattr(sr, "user_models_dir", lambda: user)
+        monkeypatch.setattr(sr, "_get_models_dir", lambda: custom)
+        monkeypatch.setattr(sr, "_portable_model_roots", lambda: [portable])
+
+        assert sr.delete_retired_model_downloads() == 6
+        for root in (user, custom, portable):
+            for name in sr.RETIRED_MODEL_DIR_NAMES:
+                assert not (root / name).exists()
+            assert (root / keep_name).is_dir()
+        assert (user / "sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03-extra").is_dir()
+        assert sr.delete_retired_model_downloads() == 0
+
+
 class TestDeleteModelResult:
     def test_reports_failure_when_directory_survives(self, tmp_path, monkeypatch):
         import sayink.speech_recognizer as sr
@@ -504,11 +529,6 @@ class TestModelAccuracySpeed:
         assert others
         assert all(model["accuracy"] < default["accuracy"] for model in others)
 
-    def test_qwen3_1_7b_slowest_speed(self):
-        model = get_model_info("qwen3-asr-1.7b")
-        assert model["accuracy"] == 4
-        assert model["speed"] == 1
-
     def test_sensevoice_fast_speed(self):
         model = get_model_info("sensevoice")
         assert model["speed"] == 5
@@ -526,10 +546,6 @@ class TestModelLanguages:
         model = get_model_info("sensevoice")
         assert "中" in model["languages"]
         assert "英" in model["languages"]
-
-    def test_zipformer_chinese_only(self):
-        model = get_model_info("zipformer-ctc-zh")
-        assert model["languages"] == "中"
 
     def test_funasr_nano_languages(self):
         model = get_model_info("funasr-nano")

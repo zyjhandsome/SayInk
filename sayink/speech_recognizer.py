@@ -27,6 +27,20 @@ DEFAULT_MODEL_ID = "funasr-nano"
 # Former app-wide defaults; upgraded to DEFAULT_MODEL_ID once (see config.py migration).
 LEGACY_DEFAULT_MODEL_IDS = frozenset({"qwen3-asr-0.6b", "fireredasr2-ctc"})
 
+# Removed from the engine catalog. Saved ids fall back on load (see
+# config.py:_migrate_stt_model); matching downloaded folders listed in
+# RETIRED_MODEL_DIR_NAMES are removed during normal startup cleanup.
+RETIRED_MODEL_FALLBACKS = {
+    "zipformer-ctc-zh": "sensevoice",
+    "qwen3-asr-1.7b": "qwen3-asr-0.6b",
+}
+# Directory names of those retired downloads. Cleanup deletes only these
+# exact folder names under a models root, never a still-registered model.
+RETIRED_MODEL_DIR_NAMES = frozenset({
+    "sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03",
+    "sherpa-onnx-qwen3-asr-1.7B-int8-2026-03-25",
+})
+
 # Qwen3-ASR may emit XML-style delimiters; FireRedASR2 emits <sil>, <zh>, etc.
 _ASR_TAG_PATTERNS = (
     re.compile(r"</?\s*asr_text\s*/?\s*>", re.IGNORECASE),
@@ -476,54 +490,6 @@ MODEL_REGISTRY = [
         },
         "files": ["model.int8.onnx", "tokens.txt"],
     },
-    {
-        "id": "zipformer-ctc-zh",
-        "name": "Zipformer CTC",
-        "description": "纯中文，无英文和热词",
-        "accuracy": 3,
-        "speed": 5,
-        "languages": "中",
-        "size_mb": 367,
-        "loader": "zipformer_ctc",
-        "hf_repo": "csukuangfj/sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03",
-        "dir_name": "sherpa-onnx-zipformer-ctc-zh-int8-2025-07-03",
-        "revision": "d5f3d5789fb467496dbef554e3fb6f177a65bc5a",
-        "sha256": {
-            "model.int8.onnx": "e291b9c468b651e2697caa09bc684326c3addc6a019e78eb537cfd1a8248ca07",
-            "tokens.txt": "6fed8c6c248516f38e7faa19404b57413e8ce259f1cbc1fa4aebc86eac32fdfd",
-        },
-        "files": ["model.int8.onnx", "tokens.txt"],
-    },
-    {
-        "id": "qwen3-asr-1.7b",
-        "name": "Qwen3-ASR 1.7B",
-        "description": "多语种大参数版，较慢；权重来自第三方仓库",
-        "accuracy": 4,
-        "speed": 1,
-        "languages": "中/英/多语种",
-        "size_mb": 2400,
-        "loader": "qwen3_asr",
-        "hf_repo": "ilmina/qwen3-asr-1.7b-sherpa-onnx",
-        "dir_name": "sherpa-onnx-qwen3-asr-1.7B-int8-2026-03-25",
-        "revision": "66fb5ea2d4d1682ff8a663bf7e788913604996a0",
-        "sha256": {
-            "conv_frontend.onnx": "fa894a4ba53da6a4238f2a6ca0b09362e505d39cecbd646051b033e2e8d7e2fb",
-            "encoder.int8.onnx": "436fbd910a0c8914851e5ac1354e807be9f283d08a5da728adaa609731c41469",
-            "decoder.int8.onnx": "c43c853fa6e97d08365cb8a5502b360b595cd43c00dc60e4d8ca7cc18cad460b",
-            "tokenizer/vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
-            "tokenizer/merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
-            "tokenizer/tokenizer_config.json": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
-        },
-        "files": [
-            "conv_frontend.onnx",
-            "encoder.int8.onnx",
-            "decoder.int8.onnx",
-            "tokenizer/vocab.json",
-            "tokenizer/merges.txt",
-            "tokenizer/tokenizer_config.json",
-        ],
-        "supports": (SUPPORTS_HOTWORDS,),
-    },
 ]
 
 # Auxiliary models used by the meeting mode (not speech recognizers; never
@@ -946,6 +912,43 @@ def delete_model(model_id: str) -> bool:
     return True
 
 
+def delete_retired_model_downloads(extra_roots: list[Path] | None = None) -> int:
+    """Remove downloaded folders for models that left the catalog.
+
+    Only a direct child whose name is in ``RETIRED_MODEL_DIR_NAMES`` is
+    removed. Other downloads, including ones still in ``MODEL_REGISTRY``,
+    stay. A missing folder is a no-op.
+    """
+    roots: list[Path] = [user_models_dir(), _get_models_dir(), *_portable_model_roots()]
+    if extra_roots:
+        roots.extend(extra_roots)
+    removed = 0
+    seen: set[Path] = set()
+    for root in roots:
+        try:
+            resolved_root = root.resolve()
+        except OSError:
+            continue
+        if resolved_root in seen or not resolved_root.is_dir():
+            continue
+        seen.add(resolved_root)
+        for name in RETIRED_MODEL_DIR_NAMES:
+            folder = resolved_root / name
+            try:
+                resolved = folder.resolve()
+            except OSError:
+                continue
+            if resolved.parent != resolved_root or not resolved.is_dir():
+                continue
+            shutil.rmtree(resolved, ignore_errors=True)
+            if resolved.exists():
+                log.warning("下线模型目录未能完全删除（可能被占用或无权限）: %s", resolved)
+                continue
+            log.info("已删除下线模型目录: %s", resolved)
+            removed += 1
+    return removed
+
+
 # ── Workers ───────────────────────────────────────────────────────
 
 class _DownloadCancelled(Exception):
@@ -1264,13 +1267,6 @@ def _create_recognizer(model_id: str, num_threads: int, *, hotwords: str = "", l
         return sherpa_onnx.OfflineRecognizer.from_fire_red_asr(
             encoder=str(model_dir / "encoder.int8.onnx"),
             decoder=str(model_dir / "decoder.int8.onnx"),
-            tokens=str(model_dir / "tokens.txt"),
-            num_threads=num_threads,
-            debug=False,
-        )
-    elif loader == "zipformer_ctc":
-        return sherpa_onnx.OfflineRecognizer.from_zipformer_ctc(
-            model=str(model_dir / "model.int8.onnx"),
             tokens=str(model_dir / "tokens.txt"),
             num_threads=num_threads,
             debug=False,

@@ -624,15 +624,24 @@ def test_has_ram_for_warm_swap_checks_windows_available_physical_ram(monkeypatch
         raising=False,
     )
 
+    real_info = sr_mod.get_model_info
+
+    def _info(model_id):
+        if model_id == "synthetic-large":
+            return {"size_mb": 2400}
+        return real_info(model_id)
+
+    monkeypatch.setattr(sr_mod, "get_model_info", _info)
+
     assert sr_mod.available_physical_ram_bytes() == 8 * 1024 * 1024 * 1024
     assert sr_mod.has_ram_for_warm_swap("funasr-nano") is True
-    assert sr_mod.has_ram_for_warm_swap("qwen3-asr-1.7b") is True
+    assert sr_mod.has_ram_for_warm_swap("synthetic-large") is True
 
     # 3.0 GiB free: enough for Fun-ASR-Nano (950 MB * 2.2 ≈ 2.04 GiB),
-    # NOT enough for Qwen3-ASR 1.7B (2400 MB * 2.2 ≈ 5.16 GiB).
+    # not enough for a 2400 MB decoder (2400 MB * 2.2 ≈ 5.16 GiB).
     avail_holder["bytes"] = 3 * 1024 * 1024 * 1024
     assert sr_mod.has_ram_for_warm_swap("funasr-nano") is True
-    assert sr_mod.has_ram_for_warm_swap("qwen3-asr-1.7b") is False
+    assert sr_mod.has_ram_for_warm_swap("synthetic-large") is False
 
     # 1.2 GiB free: not enough even for Fun-ASR-Nano warm-swap.
     avail_holder["bytes"] = int(1.2 * 1024 * 1024 * 1024)
@@ -641,7 +650,7 @@ def test_has_ram_for_warm_swap_checks_windows_available_physical_ram(monkeypatch
     # API failure or non-Windows platform degrades permissively rather than blocking.
     avail_holder["ok"] = False
     assert sr_mod.available_physical_ram_bytes() is None
-    assert sr_mod.has_ram_for_warm_swap("qwen3-asr-1.7b") is True
+    assert sr_mod.has_ram_for_warm_swap("synthetic-large") is True
 
 
 def test_low_ram_hotword_edit_releases_resident_recognizer_and_falls_back_to_visible_reload():

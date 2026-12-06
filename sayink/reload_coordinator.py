@@ -19,7 +19,11 @@ from PyQt6.QtWidgets import QSystemTrayIcon
 
 from sayink.audio_devices import INPUT_SOURCES, sanitize_system_device_index
 from sayink.contracts import ReloadHostProtocol, ReloadStateSnapshot
-from sayink.recognition_settings import RecognitionSettings, aux_model_path
+from sayink.recognition_settings import (
+    BOUNDARY_CONTEXT_LOADERS,
+    RecognitionSettings,
+    aux_model_path,
+)
 from sayink.runtime_status import RuntimeStatus, SegmentationStatus, runtime_status_from_flags
 from sayink.speech_recognizer import (
     AUX_MODEL_SILERO_VAD,
@@ -332,7 +336,7 @@ class ReloadCoordinator:
         loader = (get_model_info(model_id) or {}).get("loader", "")
         self.recorder.set_boundary_context(
             self.applied_recognition_settings.boundary_context_enabled
-            and loader in {"fire_red_asr_ctc", "zipformer_ctc"}
+            and loader in BOUNDARY_CONTEXT_LOADERS
         )
 
     def _configure_downloaded_stt(

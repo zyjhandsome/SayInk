@@ -96,7 +96,7 @@
 
 ## 模型矩阵覆盖状态与复现配方
 
-当前仓库共在 `sayink/speech_recognizer.py`（`MODEL_REGISTRY`）中注册 **9 款离线识别模型**。上表仅录入已在真实远场会议语料上跑完核对的实测数据；尚未在同一真实语料跑完的模型保持「待实测」，**严禁填入估算值、公开榜单转抄值或 TTS 合成语音结果**。
+当前仓库共在 `sayink/speech_recognizer.py`（`MODEL_REGISTRY`）中注册 **7 款离线识别模型**。上表仅录入已在真实远场会议语料上跑完核对的实测数据；尚未在同一真实语料跑完的模型保持「待实测」，**严禁填入估算值、公开榜单转抄值或 TTS 合成语音结果**。Zipformer CTC 与 Qwen3-ASR 1.7B 已退出目录：前者只有纯中文且体积大于 SenseVoice，后者约 2.4 GB 并依赖第三方仓库。启动时会删掉这两个模型的已下载目录；旧配置里的这两个 id 会分别改到 SenseVoice 和 Qwen3-ASR 0.6B。
 
 | 模型 ID | 界面名称 | 语种范围 | 热词注入 (`hotwords`) | 语言锁定 (`language`) | 长音频滑窗 | 当前基线状态 |
 |---|---|---|---|---|---|---|
@@ -107,26 +107,24 @@
 | `fireredasr2-aed` | FireRedASR2 AED | 中/英/方言 | 不支持（仅术语表后置替换） | 不支持 | 整段解码 | 待实测 |
 | `paraformer-zh` | Paraformer 中文 | 中/英 | 不支持（仅术语表后置替换） | 不支持 | 整段解码 | 待实测 |
 | `paraformer-trilingual` | Paraformer 三语 | 中/英/粤 | 不支持（仅术语表后置替换） | 不支持 | 整段解码 | 待实测 |
-| `zipformer-ctc-zh` | Zipformer CTC | 纯中文 | 不支持（仅术语表后置替换） | 不支持 | 整段解码 | 待实测 |
-| `qwen3-asr-1.7b` | Qwen3-ASR 1.7B | 中/英/多语种 | 支持 | 不支持 | 15 s 滑窗 | 待实测 |
 
-### 复现全部 9 款已注册模型的评测命令
+### 复现全部 7 款已注册模型的评测命令
 
-在应用「引擎」页下载所需模型（及辅助模型 Silero VAD、CAM++）后，可在同一真实会议目录上一次性对比全部 9 款模型，并分别跑 `--vad silero` 与 `--vad energy` 对照：
+在应用「引擎」页下载所需模型（及辅助模型 Silero VAD、CAM++）后，可在同一真实会议目录上一次性对比全部 7 款模型，并分别跑 `--vad silero` 与 `--vad energy` 对照：
 
 ```powershell
-# 1) 默认会议链路（Silero VAD + CAM++ 换人切分 + 短句空结果重试）跑全部 9 款模型
+# 1) 默认会议链路（Silero VAD + CAM++ 换人切分 + 短句空结果重试）跑全部 7 款模型
 py -3.10 tools/asr_bench.py --data D:\bench `
-  --models funasr-nano sensevoice qwen3-asr-0.6b fireredasr2-ctc fireredasr2-aed paraformer-zh paraformer-trilingual zipformer-ctc-zh qwen3-asr-1.7b `
+  --models funasr-nano sensevoice qwen3-asr-0.6b fireredasr2-ctc fireredasr2-aed paraformer-zh paraformer-trilingual `
   --language zh --vad silero --speaker-turns auto --out D:\bench\matrix-silero.json
 
 # 2) 同一批音频用能量门限对照，确认 Silero 在各模型上的真实收益
 py -3.10 tools/asr_bench.py --data D:\bench `
-  --models funasr-nano sensevoice qwen3-asr-0.6b fireredasr2-ctc fireredasr2-aed paraformer-zh paraformer-trilingual zipformer-ctc-zh qwen3-asr-1.7b `
+  --models funasr-nano sensevoice qwen3-asr-0.6b fireredasr2-ctc fireredasr2-aed paraformer-zh paraformer-trilingual `
   --language zh --vad energy --speaker-turns off --out D:\bench\matrix-energy.json
 ```
 
-> 说明：不传 `--models` 时，`tools/asr_bench.py` 会自动遍历本机已下载的全部已注册模型；仅 `funasr-nano`、`qwen3-asr-0.6b`、`qwen3-asr-1.7b` 会向解码器注入热词提示，其余模型的「热词命中率 / 术语写法正确率」反映的是无解码器热词下配合术语表大小写恢复与误写替换（`词=误写1、误写2`）的真实表现。
+> 说明：不传 `--models` 时，`tools/asr_bench.py` 会自动遍历本机已下载的全部已注册模型；仅 `funasr-nano`、`qwen3-asr-0.6b` 会向解码器注入热词提示，其余模型的「热词命中率 / 术语写法正确率」反映的是无解码器热词下配合术语表大小写恢复与误写替换（`词=误写1、误写2`）的真实表现。
 
 ### 双通道（麦克风 + 电脑系统环回）录音评测配方
 

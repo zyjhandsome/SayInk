@@ -102,6 +102,81 @@ class TestConfigInit:
         assert config.get("sound_enabled") is False
         assert config.get("stt.model_id") == "sensevoice"
 
+    def test_retired_asr_models_fall_back_and_stay_put(self, config_home):
+        """Removed catalog ids must not keep blocking meetings or dictation."""
+        payload = {
+            "stt": {"model_id": "zipformer-ctc-zh", "migration_version": 2},
+            "meeting": {"model_id": "qwen3-asr-1.7b"},
+        }
+        with open(config_home / "config.json", "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        config = Config(config_dir=config_home)
+        assert config.get("stt.model_id") == "sensevoice"
+        assert config.get("meeting.model_id") == ""
+        assert config.get("stt.migration_version") == 3
+
+        config.set("stt.model_id", "qwen3-asr-1.7b")
+        config.set("meeting.model_id", "zipformer-ctc-zh")
+        config.save_immediate()
+        reloaded = Config(config_dir=config_home)
+        assert reloaded.get("stt.model_id") == "qwen3-asr-0.6b"
+        assert reloaded.get("meeting.model_id") == ""
+        assert Config(config_dir=config_home).get("stt.model_id") == "qwen3-asr-0.6b"
+
+    def test_version_bump_does_not_repeat_the_old_default_migration(self, config_home):
+        """Users who already left the old defaults keep that choice."""
+        payload = {
+            "stt": {"model_id": "qwen3-asr-0.6b", "migration_version": 2},
+            "meeting": {"model_id": "fireredasr2-ctc"},
+        }
+        with open(config_home / "config.json", "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        config = Config(config_dir=config_home)
+        assert config.get("stt.model_id") == "qwen3-asr-0.6b"
+        assert config.get("meeting.model_id") == "fireredasr2-ctc"
+        assert config.get("stt.migration_version") == 3
+
+    def test_unmigrated_old_default_still_moves_to_funasr_nano(self, config_home):
+        payload = {"stt": {"model_id": "fireredasr2-ctc", "migration_version": 0}}
+        with open(config_home / "config.json", "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        config = Config(config_dir=config_home)
+        assert config.get("stt.model_id") == "funasr-nano"
+        assert config.get("stt.migration_version") == 3
+
+    def test_invalid_or_aux_meeting_model_resets_to_follow_dictation(self, config_home):
+        for bad_id in ("silero-vad", "unknown-deleted-model"):
+            payload = {"stt": {"migration_version": 3}, "meeting": {"model_id": bad_id}}
+            with open(config_home / "config.json", "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            config = Config(config_dir=config_home)
+            assert config.get("meeting.model_id") == ""
+
+    def test_startup_removes_retired_model_directories(self, config_home, tmp_path, monkeypatch):
+        import sayink.speech_recognizer as sr
+
+        models = tmp_path / "models"
+        retired = models / "sherpa-onnx-qwen3-asr-1.7B-int8-2026-03-25"
+        retired.mkdir(parents=True)
+        (retired / "decoder.int8.onnx").write_bytes(b"weight")
+        keep = models / "sherpa-onnx-funasr-nano-int8-2025-12-30"
+        keep.mkdir()
+
+        def _no_portable_roots():
+            return []
+
+        monkeypatch.setattr(sr, "user_models_dir", lambda: models)
+        monkeypatch.setattr(sr, "_get_models_dir", lambda: models)
+        monkeypatch.setattr(sr, "_portable_model_roots", _no_portable_roots)
+        monkeypatch.setattr("sayink.config.default_models_dir", lambda: models)
+        # An isolated explicit config_dir does not touch global model folders by default.
+        Config(config_dir=config_home)
+        assert retired.is_dir()
+        # Normal startup (or explicit opt-in) deletes only retired folders.
+        Config(config_dir=config_home, cleanup_retired_models=True)
+        assert not retired.exists()
+        assert keep.is_dir()
+
     def test_model_chosen_after_migration_survives_restart(self, config_home):
         """Regression: migration_version was dropped on load, so the one-time
         migration reran every start and reset Qwen3 / FireRed to Fun-ASR-Nano."""

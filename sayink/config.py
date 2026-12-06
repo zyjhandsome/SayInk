@@ -13,7 +13,10 @@ from sayink.secret_store import default_secret_store
 from sayink.speech_recognizer import (
     DEFAULT_MODEL_ID,
     LEGACY_DEFAULT_MODEL_IDS,
+    RETIRED_MODEL_FALLBACKS,
     default_models_dir,
+    delete_retired_model_downloads,
+    is_asr_model,
 )
 from sayink.user_data import user_data_dir
 from sayink.version import __version__ as VERSION  # noqa: F401  (re-exported for the About page)
@@ -21,7 +24,7 @@ from sayink.version import __version__ as VERSION  # noqa: F401  (re-exported fo
 log = logging.getLogger("SayInk")
 
 # Bump when adding one-time STT default migrations for existing installs.
-STT_MODEL_MIGRATION_VERSION = 2
+STT_MODEL_MIGRATION_VERSION = 3
 
 # Keys left in user configs by older test runs (stripped on load).
 _TEST_POLLUTION_KEYS = frozenset({"test_key", "atomic_test"})
@@ -317,6 +320,7 @@ class Config:
         *,
         file_secrets: bool | None = None,
         sync_auto_start: bool | None = None,
+        cleanup_retired_models: bool | None = None,
     ):
         explicit_dir = config_dir is not None
         if config_dir is not None:
@@ -335,6 +339,9 @@ class Config:
         self._file_secrets = bool(file_secrets) and self._secrets is None
         self._sync_auto_start = (
             (not explicit_dir) if sync_auto_start is None else bool(sync_auto_start)
+        )
+        self._cleanup_retired_models = (
+            (not explicit_dir) if cleanup_retired_models is None else bool(cleanup_retired_models)
         )
         self._secret_value: str | None = None
         self._secret_persist_failed = False
@@ -551,15 +558,53 @@ class Config:
         return True
 
     def _migrate_stt_model(self, *, defer_save: bool = False) -> bool:
-        """One-time upgrade: former app defaults → Fun-ASR-Nano."""
+        """Upgrade former defaults, then map catalog ids that were removed.
+
+        Retired ids are rewritten on every load so a hand-edited config cannot
+        keep a model the engine no longer offers. Their downloaded folders are
+        deleted from the user, custom, and install model directories.
+        """
         stt = self._config.setdefault("stt", {})
-        if stt.get("migration_version", 0) >= STT_MODEL_MIGRATION_VERSION:
-            return False
+        changed = False
+        version = stt.get("migration_version", 0)
+        if not isinstance(version, int):
+            version = 0
+        # Version 2 already moved the old app defaults once. Repeating that
+        # step on the version-3 bump would wipe a later explicit choice.
+        if version < 2:
+            cur = stt.get("model_id", DEFAULT_MODEL_ID)
+            if cur in LEGACY_DEFAULT_MODEL_IDS and cur != DEFAULT_MODEL_ID:
+                log.info("升级迁移：语音模型 %s → %s", cur, DEFAULT_MODEL_ID)
+                stt["model_id"] = DEFAULT_MODEL_ID
+            changed = True
+        if version < STT_MODEL_MIGRATION_VERSION:
+            stt["migration_version"] = STT_MODEL_MIGRATION_VERSION
+            changed = True
         cur = stt.get("model_id", DEFAULT_MODEL_ID)
-        if cur in LEGACY_DEFAULT_MODEL_IDS and cur != DEFAULT_MODEL_ID:
-            log.info("升级迁移：语音模型 %s → %s", cur, DEFAULT_MODEL_ID)
-            stt["model_id"] = DEFAULT_MODEL_ID
-        stt["migration_version"] = STT_MODEL_MIGRATION_VERSION
+        fallback = RETIRED_MODEL_FALLBACKS.get(cur)
+        if fallback:
+            log.info("升级迁移：已下线语音模型 %s → %s", cur, fallback)
+            stt["model_id"] = fallback
+            changed = True
+        meeting = self._config.get("meeting")
+        if isinstance(meeting, dict):
+            meeting_id = str(meeting.get("model_id", "") or "").strip()
+            if meeting_id in RETIRED_MODEL_FALLBACKS:
+                log.info("升级迁移：会议模型 %s 已下线，改回与转写相同", meeting_id)
+                meeting["model_id"] = ""
+                changed = True
+            elif meeting_id and not is_asr_model(meeting_id):
+                log.info("升级迁移：会议模型 %s 不可用作语音识别，改回与转写相同", meeting_id)
+                meeting["model_id"] = ""
+                changed = True
+        if self._cleanup_retired_models:
+            extra_roots = []
+            custom_dir = str(stt.get("models_dir", "") or "").strip()
+            if custom_dir:
+                extra_roots.append(Path(custom_dir))
+            delete_retired_model_downloads(extra_roots)
+        if not changed:
+            return False
         if not defer_save:
             self.save_immediate()
         return True

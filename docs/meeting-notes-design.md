@@ -134,7 +134,7 @@
 4. 按说话人的发言总结（通义、飞书）→ D4 已含。
 5. Chat / 问答、CRM / 任务系统集成 → 非目标。
 
-**SayInk 的差异化位置**：Windows 原生、无 bot、ASR 完全本地（9 款模型可选）、不存音频、跨会议软件、BYO LLM（含纯本地 Ollama）。国内同定位（本地 + 跨平台 + 自带模型）的桌面产品几乎空白；国际上 Meetily / Hyprnote 以 Whisper 为主，中文效果不如 SayInk 的 Fun-ASR / FireRed / Paraformer 路线。
+**SayInk 的差异化位置**：Windows 原生、无 bot、ASR 完全本地（7 款模型可选）、不存音频、跨会议软件、BYO LLM（含纯本地 Ollama）。国内同定位（本地 + 跨平台 + 自带模型）的桌面产品几乎空白；国际上 Meetily / Hyprnote 以 Whisper 为主，中文效果不如 SayInk 的 Fun-ASR / FireRed / Paraformer 路线。
 
 ---
 
@@ -530,24 +530,24 @@ stateDiagram-v2
 | 混合采集按轨响度配平 | 已接入 |
 | `meeting.model_id`、片段 `captured_at` | 已接入 |
 | `tools/asr_bench.py` | 能跑。默认 `--vad silero`，用会议停顿（1.5 s / 最长 15 s）切段后再解码；`--vad energy` 对比能量门限；`--vad off` 是整段一次解码，**不能**写入基线表。Silero 文件缺失时退回能量门限并在输出里写明 |
-| CER / RTF / 热词命中 | **结果表仍空。** 只填脱敏真人会议；合成语音不入表。填表前不换默认模型 |
+| CER / RTF / 热词命中 | 已录入 Fun-ASR-Nano 与 FireRedASR2 CTC 的 AISHELL-4 远场基线（见 `docs/asr-benchmark.md`），其余 5 款仍待实测。只填脱敏真人会议，合成语音不入表；新候选跑齐前不换默认模型 |
 | 说话人拆人率 / 并人率 | **未标定。** 测量方法见 `docs/meeting-speaker-eval.md`，表是空的 |
-| Paraformer / FireRed / Zipformer 的 `hr_*` 与 `rule_fsts` | 未接。等基线证明这些模型要当默认或弱机推荐再接 |
+| Paraformer / FireRed 的 `hr_*` 与 `rule_fsts` | 未接。等基线证明这些模型要当默认或弱机推荐再接 |
 | `provider`（GPU / DirectML） | 未接，各加载器走库默认 CPU |
 | `meeting.separate_lanes` | 只有默认值 `false`，没有读取方 |
 | 自定义纪要模板 | 会议页与 AI 服务页的「管理模板」支持新建、复制、编辑、删除；内置模板可复制后修改，配置保存在 `meeting.custom_templates` |
-| Qwen3-ASR 1.7B | 仍来自 `ilmina/…`，SHA-256 已钉死；不是默认模型 |
+| Qwen3-ASR 1.7B、Zipformer CTC | 已退出引擎目录。旧配置分别回落到 Qwen3-ASR 0.6B 与 SenseVoice；已下载目录在启动时删除 |
 
 #### 5.8.1 代码事实
 
 | 事实 | 位置 | 影响 |
 |---|---|---|
-| sherpa-onnx 1.13.8 的 `from_funasr_nano` 签名含 `language`、`itn`、`hotwords`；`from_qwen3_asr` 含 `hotwords`；`from_paraformer / from_sense_voice / from_fire_red_asr` 含 `rule_fsts` 与 `hr_*` | Fun-ASR-Nano 已传 `language` + `hotwords`，Qwen3 已传 `hotwords`，SenseVoice 已传 `language` 且 `use_itn=True`。Paraformer / FireRed / Zipformer **仍不传** `hr_*` / `rule_fsts`。加载器都不传 `provider` | 非大模型路线的同音替换和 ITN 仍未启用；GPU 未接 |
-| 语种漂移靠事后正则：Qwen3 的 `language Chinese<asr_text>` 前缀、中文里混入的日 / 韩短句被过滤 | `speech_recognizer.py` 第 44–64、205 行附近 | 治标；`language="zh"` 可从解码端消除 |
+| sherpa-onnx 1.13.8 的 `from_funasr_nano` 签名含 `language`、`itn`、`hotwords`；`from_qwen3_asr` 含 `hotwords`；`from_paraformer / from_sense_voice / from_fire_red_asr` 含 `rule_fsts` 与 `hr_*` | Fun-ASR-Nano 已传 `language` + `hotwords`，Qwen3 已传 `hotwords`，SenseVoice 已传 `language` 且 `use_itn=True`。Paraformer / FireRed **仍不传** `hr_*` / `rule_fsts`。加载器都不传 `provider` | 非大模型路线的同音替换和 ITN 仍未启用；GPU 未接 |
+| 语种漂移靠事后正则：Qwen3 的 `language Chinese<asr_text>` 前缀、中文里混入的日 / 韩短句被过滤 | `speech_recognizer.py` 标签清洗 | 治标；`language="zh"` 可从解码端消除 |
 | 断句默认 Silero；能量门限仍是回退。会议停顿 1.5 s，最长 15 s | `stt.vad`、`vad_segmenter.py`、`audio_recorder.set_segmenter_profile` | 收益尚未用真人会议对照能量门限 |
 | 混合采集按轨响度配平后再混 | `audio_utils.LaneBalancer` | 旧「两轨各减半」的描述已过时 |
-| Qwen3-ASR 1.7B 的权重来自第三方账号 `ilmina/…`，其余均为 k2-fsa 官方 | `MODEL_REGISTRY` | 可复现性与更新风险 |
-| 注册表导出件日期：SenseVoice 2024-07-17、Paraformer 2024-03-09、Zipformer CTC 2025-07-03、Fun-ASR-Nano 2025-12-30、FireRedASR2 2026-02-25/26、Qwen3-ASR 2026-03-25 | `MODEL_REGISTRY` | 需要「上游版本核对」流程 |
+| 在册识别模型均来自 k2-fsa 官方导出（`csukuangfj` / `csukuangfj2`） | `MODEL_REGISTRY` | 第三方 `ilmina` 的 Qwen3-ASR 1.7B 已不在目录中 |
+| 注册表导出件日期：SenseVoice 2024-07-17、Paraformer 2024-03-09、Fun-ASR-Nano 2025-12-30、FireRedASR2 2026-02-25/26、Qwen3-ASR 0.6B 2026-03-25 | `MODEL_REGISTRY` | 需要「上游版本核对」流程 |
 
 #### 5.8.2 评测基线 `tools/asr_bench.py`
 
@@ -573,7 +573,7 @@ stateDiagram-v2
 | 8 | ITN 规则 `rule_fsts`（非 LLM 模型的数字 / 日期规范化） | 1 天 | `itn_zh_number.fst` 等发布件 | M2 |
 | 9 | 不输出标点的模型后挂 CT-Transformer 中英标点模型（会议模式） | 2 天 | 标点模型下载项；先验证 Paraformer / FireRedASR2 CTC 是否输出标点 | M2 |
 | 10 | 两轨分别 VAD + ASR，互相关去回声双影 | 4–5 天 | CPU 预算评估 | M2 评估 |
-| 11 | 注册表「上游版本核对」流程；Qwen3-ASR 1.7B 换官方源或标注来源 | 0.5 天 | — | M1 文档 |
+| 11 | 注册表「上游版本核对」流程。Qwen3-ASR 1.7B 未换官方源，已从目录移除 | 0.5 天 | — | 已做移除 |
 | 12 | CTC 类模型暴露低置信片段，文字稿标灰供核对 | 2 天 | sherpa-onnx 结果对象是否带 token 概率 | M3 |
 | 13 | 候选新模型进「更多模型」：Whisper large-v3-turbo / Moonshine（英文为主）、TeleSpeech-ASR（方言）、Dolphin（多语种） | 每款 0.5 天 | 基线 | 按需 |
 
@@ -582,7 +582,7 @@ stateDiagram-v2
 - **默认模型（口述与会议）暂维持 Fun-ASR-Nano**：LLM 解码自带标点、支持 `hotwords` 与 `language`、方言覆盖；这是「词表注入」与「语种锁定」两项零成本改动的直接受益者。
 - **FireRedASR2 CTC 是会议模式的首选对比对象，不是已定结论**：理由是中文准确率同档、RTF 明显更低（会议场景 CPU 持续满载，RTF 比峰值精度更重要）；代价是没有 `hotwords`，要靠同音替换器 `hr_*` 做词表纠错，且需验证标点输出。
 - 决策规则：基线跑完后，若 FireRedASR2 CTC + `hr_*` 词表在私有集上的 CER 与词表命中率不劣于 Fun-ASR-Nano + `hotwords`，且 RTF 低 25% 以上，则会议模式默认推荐 FireRedASR2 CTC，口述仍用 Fun-ASR-Nano；否则两者都保持 Fun-ASR-Nano，仅在弱机提示换小模型。
-- 任何情况下不把 Qwen3-ASR 1.7B、FireRedASR2 AED 设为默认（RTF 不满足一小时会议的实时性）。
+- Qwen3-ASR 1.7B 已不在目录中。FireRedASR2 AED 仍不是默认模型（体积和速度都不适合作为一小时会议的默认识别）。
 
 ---
 
