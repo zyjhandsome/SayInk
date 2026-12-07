@@ -1078,7 +1078,8 @@ class GeneralSettingsPage(SettingsPage):
             lambda _idx=0: self.meeting_setting_changed.emit()
         )
         lay.addWidget(labeled_row(
-            "默认音频来源", self.meeting_source_combo, "线上会议需要包含电脑声音才能录到对方；不随转写音源变化",
+            "默认音频来源", self.meeting_source_combo,
+            "会议会区分说话人。姓名来自自报或手动命名，不会做身份核验。线上会议需要包含电脑声音才能录到对方。",
         ))
         lay.addWidget(group_divider())
         self.meeting_model_combo = ElidedComboBox()

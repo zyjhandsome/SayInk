@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS history (
   speaker_route TEXT    NOT NULL DEFAULT '',
   captured_at   INTEGER NOT NULL DEFAULT 0,
   corrected_text TEXT NOT NULL DEFAULT '',
+  speaker_review TEXT NOT NULL DEFAULT '',
   speaker_locked INTEGER NOT NULL DEFAULT 0
 );
 DROP INDEX IF EXISTS idx_history_session;
@@ -138,6 +139,8 @@ def _ensure_speaker_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE history ADD COLUMN corrected_text TEXT NOT NULL DEFAULT ''")
     if "speaker_locked" not in present:
         conn.execute("ALTER TABLE history ADD COLUMN speaker_locked INTEGER NOT NULL DEFAULT 0")
+    if "speaker_review" not in present:
+        conn.execute("ALTER TABLE history ADD COLUMN speaker_review TEXT NOT NULL DEFAULT ''")
 
 
 def _ensure_meeting_note_columns(conn: sqlite3.Connection) -> None:
@@ -248,6 +251,8 @@ class SegmentRecord:
     # A manual meeting correction; empty means use the untouched ASR text.
     corrected_text: str = ""
     speaker_locked: bool = False
+    # Comma-separated review tokens: adjusted, overlap, unlearnable.
+    speaker_review: str = ""
 
 
 @dataclass(frozen=True)
@@ -277,6 +282,7 @@ def row_to_segment(r: tuple) -> SegmentRecord:
         captured_at=int(r[12] or 0) if len(r) > 12 else 0,
         corrected_text=(r[13] or "") if len(r) > 13 else "",
         speaker_locked=bool(r[14]) if len(r) > 14 else False,
+        speaker_review=(r[15] or "") if len(r) > 15 else "",
     )
 
 
@@ -683,6 +689,7 @@ class HistoryStore:
         *,
         trigger_mode: str | None = None,
         failure_notice: str = WRITE_FAILED_NOTICE,
+        mark_review: str = "",
     ) -> int:
         """Apply a per-segment speaker re-assignment ``{seq: speaker_id}`` to
         one session after the end-of-session clustering pass. Rows the user
@@ -690,6 +697,26 @@ class HistoryStore:
         if not assignments or not session_id:
             return 0
         extra_sql, extra = self._row_filter(trigger_mode, respect_locks=False)
+        token = str(mark_review or "").strip()
+        if token:
+            rows = [
+                (int(speaker_id), token, token, token, session_id, int(seq), int(speaker_id), *extra)
+                for seq, speaker_id in assignments.items()
+            ]
+
+            def _relabel_marked(conn: sqlite3.Connection) -> None:
+                conn.executemany(
+                    "UPDATE history SET speaker_id = ?, "
+                    "speaker_review = CASE "
+                    "WHEN speaker_review = '' THEN ? "
+                    "WHEN instr(',' || speaker_review || ',', ',' || ? || ',') > 0 THEN speaker_review "
+                    "ELSE speaker_review || ',' || ? END "
+                    "WHERE session_id = ? AND seq = ? AND speaker_locked = 0 AND speaker_id != ?"
+                    + extra_sql,
+                    rows,
+                )
+
+            return self.enqueue_write(_relabel_marked, failure_notice=failure_notice)
         rows = [(int(speaker_id), session_id, int(seq), int(speaker_id), *extra)
                 for seq, speaker_id in assignments.items()]
 
@@ -1097,7 +1124,8 @@ class HistoryStore:
                     """
                     SELECT session_id, seq, created_at, raw_text, polished_text,
                            source, duration_ms, target_app, trigger_mode, model,
-                           speaker_id, speaker_route, captured_at, corrected_text, speaker_locked
+                           speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
+                           speaker_review
                     FROM history
                     WHERE session_id = ?
                     ORDER BY seq ASC
@@ -1408,6 +1436,7 @@ class HistoryStore:
             int(record.captured_at or 0),
             record.corrected_text,
             int(record.speaker_locked),
+            record.speaker_review or "",
         )
         if deduplicate_session_seq and record.session_id and record.seq is not None:
             conn.execute(
@@ -1415,9 +1444,10 @@ class HistoryStore:
                 INSERT INTO history (
                   session_id, seq, created_at, raw_text, polished_text,
                   source, duration_ms, target_app, trigger_mode, model,
-                  speaker_id, speaker_route, captured_at, corrected_text, speaker_locked
+                  speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
+                  speaker_review
                 )
-                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 WHERE NOT EXISTS (
                   SELECT 1 FROM history WHERE session_id = ? AND seq = ?
                 )
@@ -1430,8 +1460,9 @@ class HistoryStore:
                 INSERT INTO history (
                   session_id, seq, created_at, raw_text, polished_text,
                   source, duration_ms, target_app, trigger_mode, model,
-                  speaker_id, speaker_route, captured_at, corrected_text, speaker_locked
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
+                  speaker_review
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 values,
             )

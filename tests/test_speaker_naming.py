@@ -31,6 +31,8 @@ def _lines(*pairs):
     ("会议刚开始。我的名字是张三。", "张三"),
     ("刚刚是小明在讲话，我是赵一淳。", "赵一淳"),
     ("我是刚刚是那个小明在讲话，我是赵一淳。", "赵一淳"),
+    ("我是张三。大家能听到吗？", "张三"),
+    ("大家好，我是张三。大家能听到吗？", "张三"),
 ])
 def test_explicit_self_introduction(text, name):
     assert infer_speaker_names(_lines((2, text), (1, "请开始"))) == {2: name}
@@ -45,6 +47,11 @@ def test_explicit_self_introduction(text, name):
     "我的名字是测试。", "我是明天。",
     "张三说，我叫李四。", "Alice said, My name is Bob.",
     "可能，我叫张三。", "先假定一下，我是李明。",
+    "她的邮件写着：大家好，我是张三。",
+    "他说：我是李四。",
+    "我是张三，对吧？",
+    "据李四说，我是王五。",
+    "Her email wrote: My name is Alice.",
     "I'm ready.", "My name is Assistant.", "我叫DeepSeek。",
 ])
 def test_mentions_quotes_roles_and_uncertainty_do_not_name_a_speaker(text):

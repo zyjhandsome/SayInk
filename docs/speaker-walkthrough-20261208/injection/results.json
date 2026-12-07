@@ -1,0 +1,87 @@
+{
+  "system": {
+    "capture_roles": [
+      "system"
+    ],
+    "max_meter": [
+      0.0,
+      0.23
+    ],
+    "names": {
+      "1": "张三"
+    },
+    "rows": [
+      {
+        "id": 1,
+        "route": "",
+        "source": "system",
+        "text": "大家好，我叫张三，我负责准备下周的产品演示，我会先汇报进度。"
+      },
+      {
+        "id": 2,
+        "route": "",
+        "source": "system",
+        "text": "my name is alice i will prepare the meeting notes and send everyone a copy on friday"
+      },
+      {
+        "id": 1,
+        "route": "",
+        "source": "system",
+        "text": "今天我们先确认时间，再核对演示材料。我们现在开始讨论。"
+      },
+      {
+        "id": 2,
+        "route": "",
+        "source": "system",
+        "text": "Thank you for the update. I will send the final document tomorrow afternoon."
+      }
+    ],
+    "screen_text": "张三\n[00:08]  大家好，我叫张三，我负责准备下周的产品演示，我会先汇报进度。 编辑\n说话人2\n[00:18]  my name is alice i will prepare the meeting notes and send everyone a copy on friday 编辑\n张三\n[00:25]  今天我们先确认时间，再核对演示材料。我们现在开始讨论。 编辑\n说话人2\n[00:34]  Thank you for the update. I will send the final document tomorrow afternoon. 编辑"
+  },
+  "mixed": {
+    "capture_roles": [
+      "microphone",
+      "system"
+    ],
+    "max_meter": [
+      0.193,
+      0.23
+    ],
+    "names": {
+      "3": "王明"
+    },
+    "rows": [
+      {
+        "id": 1,
+        "route": "system",
+        "source": "mixed",
+        "text": "我负责准备下周的产品演示我会先汇报进度"
+      },
+      {
+        "id": 2,
+        "route": "system",
+        "source": "mixed",
+        "text": "my name is alice i will prepare the meeting notes and send everyone a copy on friday"
+      },
+      {
+        "id": 1,
+        "route": "system",
+        "source": "mixed",
+        "text": "今天我们先确认时间，再核对演示材料。我们现在开始讨论。"
+      },
+      {
+        "id": 2,
+        "route": "system",
+        "source": "mixed",
+        "text": "Thank you for the update. I will send the final document tomorrow afternoon."
+      },
+      {
+        "id": 3,
+        "route": "mic",
+        "source": "mixed",
+        "text": "大家好，我叫王明，我在本地麦克风发言。今天需要核对会议的预算和费用。"
+      }
+    ],
+    "screen_text": "说话人1\n[00:01]  我负责准备下周的产品演示我会先汇报进度 编辑\n说话人2\n[00:09]  my name is alice i will prepare the meeting notes and send everyone a copy on friday 编辑\n说话人1\n[00:16]  今天我们先确认时间，再核对演示材料。我们现在开始讨论。 编辑\n说话人2\n[00:25]  Thank you for the update. I will send the final document tomorrow afternoon. 编辑\n王明\n[00:33]  大家好，我叫王明，我在本地麦克风发言。今天需要核对会议的预算和费用。 编辑"
+  }
+}

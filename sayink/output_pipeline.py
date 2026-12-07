@@ -106,6 +106,7 @@ class _PendingHistoryRecord:
     target_hwnd: int = 0
     target_app: str = ""
     utterance: UtteranceContext | None = None
+    speaker_review: str = ""
 
 
 @dataclass
@@ -995,6 +996,7 @@ class OutputPipeline:
             speaker_id=int(pending.speaker_id),
             speaker_route=pending.speaker_route or "",
             captured_at=int(pending.captured_at or 0),
+            speaker_review=str(getattr(pending, "speaker_review", "") or ""),
         )
 
     def show_post_output_floating(
@@ -1475,6 +1477,7 @@ class OutputPipeline:
             speaker_id=int(record.speaker_id),
             speaker_route=record.speaker_route or "",
             captured_at=int(record.captured_at or 0),
+            speaker_review=str(getattr(record, "speaker_review", "") or ""),
         )
 
     def enqueue_history_record(

@@ -223,6 +223,29 @@ def _segment_body_html(text: str, correction: str) -> str:
     return (correction + "<br>").join(parts) + correction
 
 
+def _review_badge_html(review: str, *, seek_ms: int | None) -> str:
+    """One-time cue after a live recluster, and a replay link for unsafe audio."""
+    from sayink.ui import design_tokens as tok
+
+    tokens = {part.strip() for part in str(review or "").split(",") if part.strip()}
+    if not tokens:
+        return ""
+    style = f"color:{tok.TEXT_DIM}; font-size:{tok.TYPE_CAPTION}px; text-decoration:none"
+    bits: list[str] = []
+    if "adjusted" in tokens:
+        bits.append(f"<span style='{style}'>归属已调整</span>")
+    if "overlap" in tokens or "unlearnable" in tokens:
+        if seek_ms is None:
+            bits.append(f"<span style='{style}'>请回听核对</span>")
+        else:
+            bits.append(
+                f"<a href='seek-ms:{int(seek_ms)}' title='跳到这一段回听' style='{style}'>请回听核对</a>"
+            )
+    if not bits:
+        return ""
+    return " " + " ".join(bits)
+
+
 def build_transcript_html(
     lines,
     names: dict[int, str],
@@ -241,6 +264,7 @@ def build_transcript_html(
     show_times: bool = True,
     label_unknown: bool = True,
     playable: bool = False,
+    review_by_seq: dict[int, str] | None = None,
 ) -> str:
     """Build transcript HTML paragraphs for post-meeting or live views."""
     from sayink.ui import design_tokens as tok
@@ -310,6 +334,10 @@ def build_transcript_html(
                     f" <a href='{detail_link}:{seq}' title='查看姓名来源与归属更正' "
                     f"style='color:{tok.TEXT_DIM}; text-decoration:none'>修改详情</a>"
                 )
+            head += _review_badge_html(
+                (review_by_seq or {}).get(seq, ""),
+                seek_ms=max(0, int(line.offset_ms)) if playable and not live else None,
+            )
         text = _segment_body_html(line.text, correction)
         parts.append(f"<p style='margin:0 0 6px 0;{background}'>{head}&nbsp; {text}</p>")
         previous_speaker = line.speaker_id

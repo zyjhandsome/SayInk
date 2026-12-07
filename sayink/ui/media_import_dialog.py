@@ -68,11 +68,13 @@ class MediaImportDialog(QDialog):
         config: Config | None = None,
         existing_audio_paths: set[str] | None = None,
         queueing: bool = False,
+        preset: dict | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._config = config
         self._queueing = bool(queueing)
+        self._preset = dict(preset or {})
         self._existing_norm_paths: set[str] = {
             _normalize_media_path(p) for p in (existing_audio_paths or ()) if str(p or "").strip()
         }
@@ -91,6 +93,10 @@ class MediaImportDialog(QDialog):
         self._hint.setWordWrap(True)
         self._hint.setObjectName("mediaImportHint")
         layout.addWidget(self._hint)
+        self._speaker_hint = QLabel(self._speaker_note())
+        self._speaker_hint.setWordWrap(True)
+        self._speaker_hint.setObjectName("mediaImportSpeakerHint")
+        layout.addWidget(self._speaker_hint)
 
         list_tools = QHBoxLayout()
         list_tools.setSpacing(6)
@@ -215,7 +221,42 @@ class MediaImportDialog(QDialog):
 
         self._fit_to_screen(580, 460)
         self.add_paths(paths, sort_added=True)
+        self._apply_preset()
         self.reapply_theme()
+
+    def _speaker_note(self) -> str:
+        from sayink.recognition_settings import aux_model_path, resolve_mode_recognition_policy
+        from sayink.speech_recognizer import AUX_MODEL_SPEAKER
+
+        policy = resolve_mode_recognition_policy("meeting", config=self._config)
+        ready = aux_model_path(AUX_MODEL_SPEAKER) is not None
+        if policy.diarization_enabled and ready:
+            return "本次导入会区分说话人。姓名只来自自报或手动命名，不会做身份核验。"
+        if policy.diarization_enabled:
+            return "会议会区分说话人，但本机还没有说话人模型，本次无法区分。"
+        return "本次导入不区分说话人。"
+
+    def _apply_preset(self) -> None:
+        title = str(self._preset.get("title") or "").strip()
+        if title and len(self._paths) == 1:
+            self._title_edit.setText(title)
+        language = str(self._preset.get("language") or "")
+        if language:
+            index = self._lang_combo.findData(language)
+            if index >= 0:
+                self._lang_combo.setCurrentIndex(index)
+        model_id = str(self._preset.get("model_id") or "")
+        if model_id:
+            index = self._model_combo.findData(model_id)
+            if index < 0:
+                self._model_combo.addItem(model_id, model_id)
+                index = self._model_combo.findData(model_id)
+            if index >= 0:
+                self._model_combo.setCurrentIndex(index)
+        started = self._preset.get("started_at")
+        if started not in (None, ""):
+            self._time_combo.insertItem(0, "沿用上次的会议时间", f"keep:{int(started)}")
+            self._time_combo.setCurrentIndex(0)
 
     def _fit_to_screen(self, target_w: int, target_h: int) -> None:
         parent = self.parentWidget()
@@ -261,6 +302,7 @@ class MediaImportDialog(QDialog):
         model_id = self.selected_model_id()
         mode = self.time_mode()
         base_now = now_ms()
+        kept_started = int(str(mode).split(":", 1)[1]) if str(mode).startswith("keep:") else None
         custom_single_title = (
             self._title_edit.text().strip() if len(self._paths) == 1 else ""
         )
@@ -272,7 +314,9 @@ class MediaImportDialog(QDialog):
                 opts["language"] = lang
             if model_id:
                 opts["model_id"] = model_id
-            if mode == "mtime":
+            if kept_started is not None:
+                opts["started_at"] = kept_started + idx
+            elif mode == "mtime":
                 mtime = _file_mtime_ms(path)
                 opts["started_at"] = mtime if mtime is not None else (base_now + idx)
             else:

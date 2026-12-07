@@ -36,8 +36,20 @@ _INTRO = re.compile(
 )
 _EN_INTRO = re.compile(r"(?:^|[,.!;\n])\s*(?:Hello[,! ]+|Hi[,! ]+)?My name is (?P<name>[A-Z][a-z]+(?:[ -][A-Z][a-z]+){0,2})(?=$|[,.!\s])")
 _DENIAL = re.compile(rf"(?:我不叫|我不是)\s*(?P<name>{_NAME})(?=$|[，,。.!！；;、\s])")
-_UNSAFE = re.compile(r"[\"“”‘’「」『』《》？?]|假设|假如|假定|如果|可能|也许|好像|比如|举例|扮演|台词|原话|转述|自称|他说|她说|他说过|她说过|不对|更正|纠正")
-_REPORTED = re.compile(r"(?:说|说过|讲过|表示|提到)[，,:：]|\b(?:said|says|quoted|example|pretend|imagine)\b", re.IGNORECASE)
+_WORD_UNSAFE = re.compile(
+    r"假设|假如|假定|如果|可能|也许|好像|比如|举例|扮演|台词|原话|转述|自称|"
+    r"他说|她说|他说过|她说过|不对|更正|纠正|对吧|是吧|对不对|是吗"
+)
+_PUNCT_UNSAFE = re.compile(r"[\"“”‘’「」『』《》？?]")
+_REPORTED = re.compile(
+    r"(?:说|说过|讲过|表示|提到|写着|写道|转告)[，,:：]"
+    r"|(?:邮件|消息|信)里"
+    r"|据.{0,12}说"
+    r"|(?:他|她)介绍说?"
+    r"|\b(?:said|says|wrote|quoted|example|pretend|imagine|according to|her email)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_DELIM = re.compile(r"([，,。.!！；;、\n？?]+)")
 _CLAUSES = re.compile(r"[，,。.!！；;、\n]+")
 _BARE_NAME = re.compile(rf"(?:{_NAME})")
 _SPELLING = re.compile(r"^(?P<char>[\u4e00-\u9fff])(?:是|就是)(?P<word>[\u4e00-\u9fff]{2,6})的(?P=char)$")
@@ -109,6 +121,52 @@ def _spelled_names(text: str, introduced: set[str], context: set[str]) -> tuple[
     return related, corrections, ambiguous
 
 
+def _split_clauses(text: str) -> list[str]:
+    parts = _CLAUSE_DELIM.split(text)
+    clauses: list[str] = []
+    index = 0
+    while index < len(parts):
+        body = parts[index]
+        delim = parts[index + 1] if index + 1 < len(parts) else ""
+        piece = f"{body}{delim}".strip()
+        if piece:
+            clauses.append(piece)
+        index += 2
+    return clauses
+
+
+def _clause_is_reported(clause: str) -> bool:
+    return bool(_REPORTED.search(clause) or _WORD_UNSAFE.search(clause))
+
+
+def _safe_introductions(text: str) -> set[str]:
+    """Names from self-introduction clauses that are not quoted, reported, or hedged.
+
+    A question or quotation in another clause does not discard the introduction.
+    The introduction clause itself, the clause before it, and a following hedge
+    or report still do.
+    """
+    clauses = _split_clauses(text)
+    found: set[str] = set()
+    for index, clause in enumerate(clauses):
+        if _PUNCT_UNSAFE.search(clause) or _clause_is_reported(clause):
+            continue
+        names = {
+            match.group("name")
+            for pattern in (_INTRO, _EN_INTRO)
+            for match in pattern.finditer(clause)
+            if _plausible_name(match.group("name"))
+        }
+        if not names:
+            continue
+        previous = clauses[index - 1] if index else ""
+        following = clauses[index + 1] if index + 1 < len(clauses) else ""
+        if _clause_is_reported(previous) or _REPORTED.search(previous) or _clause_is_reported(following):
+            continue
+        found.update(names)
+    return found
+
+
 def infer_speaker_names(
     lines: Sequence[TranscriptLine], *, manual_names: Mapping[int, str] | None = None,
 ) -> dict[int, str]:
@@ -129,13 +187,7 @@ def infer_speaker_names(
             continue
         text = line.text.strip()
         denied[line.speaker_id].update(m.group("name") for m in _DENIAL.finditer(text))
-        if _UNSAFE.search(text) or _REPORTED.search(text):
-            previous_line, previous_names = None, set()
-            continue
-        introduced = {
-            match.group("name") for pattern in (_INTRO, _EN_INTRO) for match in pattern.finditer(text)
-            if _plausible_name(match.group("name"))
-        }
+        introduced = _safe_introductions(text)
         context = set(introduced)
         if (previous_line is not None and previous_line.speaker_id == line.speaker_id
                 and 0 <= line.offset_ms - previous_line.offset_ms <= _SPELLING_GAP_MS):

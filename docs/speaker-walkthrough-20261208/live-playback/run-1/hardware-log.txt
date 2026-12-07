@@ -1,0 +1,45 @@
+Evidence C:\Users\zyjhandsome\AppData\Local\Temp\sayink-playback-bdeaf8c7\run-1796662631473537900
+Initial model funasr-nano playback endpoint 扬声器 (Audio Device) other [('扬声器 (Audio Device)', True), ('扬声器 (网易虚拟音频设备)', False)]
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'C:/Users/zyjhandsome/AppData/Local/Temp/sayink-meeting-video-67352754/two-speaker-interview.mp4':
+  Metadata:
+    major_brand     : isom
+    minor_version   : 512
+    compatible_brands: isomiso2avc1mp41
+    title           : Controlled two-speaker interview
+    encoder         : Lavf63.1.100
+  Duration: 00:00:31.71, start: 0.000000, bitrate: 376 kb/s
+  Stream #0:0[0x1](und): Video: h264 (Constrained Baseline) (avc1 / 0x31637661), yuv420p(progressive), 320x180 [SAR 1:1 DAR 16:9], 286 kb/s, 12 fps, 12 tbr, 12288 tbn (default)
+      Metadata:
+        handler_name    : VideoHandler
+        vendor_id       : [0][0][0][0]
+        encoder         : Lavc63.1.100 libx264
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 87 kb/s (default)
+      Metadata:
+        handler_name    : SoundHandler
+        vendor_id       : [0][0][0][0]
+Starting system 电脑声音 当前电脑声回环输出：扬声器 (Audio Device) video duration 31710
+Opened system ('电脑声音：扬声器 (Audio Device) [Loopback]',) ['system'] enhanced True
+Played system True 380 31710 EndOfMedia []
+Result system {"source": "system", "endpoints": ["电脑声音：扬声器 (Audio Device) [Loopback]"], "routes": ["system"], "frames": 380, "status": "ended", "names": {}, "levels": [0.0, 0.1491], "warnings": [], "player_errors": [], "segments": [{"seq": 0, "speaker": 1, "route": "", "source": "system", "text": "大家好，我叫张三，我负责准备下周的产品演示，我会先汇报进度。"}, {"seq": 1, "speaker": 1, "route": "", "source": "system", "text": "My name is Alice. I will prepare the meeting notes and send everyone a copy on Friday."}, {"seq": 2, "speaker": 1, "route": "", "source": "system", "text": "今天我们先确认时间，再核对演示材料。我们现在开始讨论。"}, {"seq": 3, "speaker": 1, "route": "", "source": "system", "text": "Thank you for the update. I will send the final document tomorrow afternoon."}]}
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'C:/Users/zyjhandsome/AppData/Local/Temp/sayink-meeting-video-67352754/two-speaker-interview.mp4':
+  Metadata:
+    major_brand     : isom
+    minor_version   : 512
+    compatible_brands: isomiso2avc1mp41
+    title           : Controlled two-speaker interview
+    encoder         : Lavf63.1.100
+  Duration: 00:00:31.71, start: 0.000000, bitrate: 376 kb/s
+  Stream #0:0[0x1](und): Video: h264 (Constrained Baseline) (avc1 / 0x31637661), yuv420p(progressive), 320x180 [SAR 1:1 DAR 16:9], 286 kb/s, 12 fps, 12 tbr, 12288 tbn (default)
+      Metadata:
+        handler_name    : VideoHandler
+        vendor_id       : [0][0][0][0]
+        encoder         : Lavc63.1.100 libx264
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 87 kb/s (default)
+      Metadata:
+        handler_name    : SoundHandler
+        vendor_id       : [0][0][0][0]
+Starting mixed 麦克风 + 电脑声音 当前电脑声回环输出：扬声器 (Audio Device) video duration 31710
+Opened mixed ('麦克风：本机麦克风 (适用于数字麦克风的英特尔® 智音技术)', '电脑声音：扬声器 (Audio Device) [Loopback]') ['microphone', 'system'] enhanced True
+Played mixed True 380 31710 EndOfMedia []
+Result mixed {"source": "mixed", "endpoints": ["麦克风：本机麦克风 (适用于数字麦克风的英特尔® 智音技术)", "电脑声音：扬声器 (Audio Device) [Loopback]"], "routes": ["microphone", "system"], "frames": 380, "status": "ended", "names": {"1": "张三"}, "levels": [0.0002, 0.1506], "warnings": [], "player_errors": [], "segments": [{"seq": 0, "speaker": 1, "route": "system", "source": "mixed", "text": "大家好，我叫张三，我负责准备下周的产品演示，我会先汇报进度。"}, {"seq": 1, "speaker": 1, "route": "system", "source": "mixed", "text": "my name is alice i will prepare the meeting notes and send everyone a copy on friday"}, {"seq": 2, "speaker": 1, "route": "system", "source": "mixed", "text": "今天我们先确认时间，再核对演示材料。我们现在开始讨论。"}, {"seq": 3, "speaker": 1, "route": "system", "source": "mixed", "text": "Thank you for the update. I will send the final document tomorrow afternoon."}]}
+FINISHED

@@ -225,9 +225,16 @@ def test_browsing_another_meeting_stays_available_during_import(config, tmp_path
         controller.set_media_runner(runner)
         source = tmp_path / "clip.mp4"
         source.write_bytes(b"video")
+        from sayink.ui.media_import_dialog import MediaImportDialog
+
+        class _Accept(MediaImportDialog):
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr("sayink.ui.meeting_import_controller.MediaImportDialog", _Accept)
         monkeypatch.setattr(
-            "sayink.ui.meeting_page.QFileDialog.getOpenFileName",
-            lambda *args, **kwargs: (str(source), ""),
+            "sayink.ui.meeting_page.QFileDialog.getOpenFileNames",
+            lambda *args, **kwargs: ([str(source)], ""),
         )
         next(item for item in page.findChildren(QPushButton) if item.accessibleName() == "导入音视频").click()
         assert _wait_until(lambda: "25%" in page._import_progress.text())

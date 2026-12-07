@@ -440,6 +440,7 @@ def _segment_to_dict(seg: SegmentRecord) -> dict[str, Any]:
         "captured_at": int(seg.captured_at or 0),
         "corrected_text": str(seg.corrected_text or ""),
         "speaker_locked": bool(seg.speaker_locked),
+        "speaker_review": str(seg.speaker_review or ""),
     }
 
 
@@ -468,6 +469,7 @@ def _segment_from_dict(raw: dict[str, Any]) -> SegmentRecord | None:
         captured_at=int(raw.get("captured_at") or 0),
         corrected_text=str(raw.get("corrected_text") or ""),
         speaker_locked=bool(raw.get("speaker_locked", False)),
+        speaker_review=str(raw.get("speaker_review") or ""),
     )
 
 
@@ -619,6 +621,7 @@ def _bounded_final_assignments(
     *,
     protected_ids: set[int],
     locked_keys: set[int],
+    live: bool = False,
 ) -> dict[int, int]:
     return bounded_final_assignments(
         speakers,
@@ -626,6 +629,7 @@ def _bounded_final_assignments(
         protected_ids=protected_ids,
         locked_keys=locked_keys,
         sample_budget=_MAX_CLUSTER_TURNS,
+        live=live,
     )
 
 
@@ -800,7 +804,101 @@ class MeetingController(QObject):
         self.media_queue_notice = ""
         self.transcript_import_notice = ""
         self.srt_skip_note = ""
+        self.pending_media_checkpoint = None
         self._load_pending_sidecar()
+        self._load_media_checkpoint()
+
+    def _media_checkpoint_file(self):
+        from sayink.media_checkpoint import checkpoint_path
+
+        cfg_dir = getattr(self._config, "config_dir", None)
+        if cfg_dir is None:
+            return None
+        return checkpoint_path(cfg_dir)
+
+    def _load_media_checkpoint(self) -> None:
+        from sayink.media_checkpoint import load_checkpoint
+
+        path = self._media_checkpoint_file()
+        self.pending_media_checkpoint = load_checkpoint(path) if path is not None else None
+
+    def save_media_checkpoint(self, payload: dict[str, Any]) -> None:
+        from sayink.media_checkpoint import save_checkpoint
+
+        path = self._media_checkpoint_file()
+        if path is None:
+            return
+        body = dict(payload)
+        if not str(body.get("title") or "").strip():
+            body["title"] = str(self._media_title or Path(str(body.get("path") or "")).stem)
+        save_checkpoint(path, body)
+        self.pending_media_checkpoint = body
+
+    def clear_media_checkpoint(self) -> None:
+        from sayink.media_checkpoint import clear_checkpoint
+
+        path = self._media_checkpoint_file()
+        if path is not None:
+            clear_checkpoint(path)
+        self.pending_media_checkpoint = None
+
+    def keep_media_checkpoint(self):
+        """Save the lines finished before a crash and drop the checkpoint."""
+        from sayink.media_import import MediaTurn
+
+        payload = self.pending_media_checkpoint or {}
+        turns = [
+            MediaTurn(
+                int(item.get("speaker_id") or 0),
+                int(item.get("offset_ms") or 0),
+                int(item.get("duration_ms") or 0),
+                str(item.get("text") or ""),
+                str(item.get("review") or ""),
+            )
+            for item in (payload.get("turns") or [])
+            if str(item.get("text") or "").strip()
+        ]
+        if not turns:
+            return None
+        options = dict(payload.get("options") or {})
+        record = self._store.create_meeting_from_media(
+            turns,
+            title=str(payload.get("title") or ""),
+            status=STATUS_INTERRUPTED,
+            audio_ms=int(payload.get("audio_ms") or 0),
+            model_id=str(options.get("model_id") or ""),
+            audio_path=str(payload.get("path") or ""),
+            started_at=options.get("started_at"),
+        )
+        self.clear_media_checkpoint()
+        return record
+
+    def resume_media_checkpoint(self) -> str:
+        """Start the interrupted file again with the options from the checkpoint."""
+        payload = dict(self.pending_media_checkpoint or {})
+        path = str(payload.get("path") or "")
+        if not path or not Path(path).is_file():
+            return "找不到上次导入的文件"
+        options = dict(payload.get("options") or {})
+        queue = list(payload.get("queue") or [])
+        self.clear_media_checkpoint()
+        started = options.get("started_at")
+        try:
+            started_at = int(started) if started not in (None, "") else None
+        except (TypeError, ValueError):
+            started_at = None
+        message = self.start_media_import(
+            path,
+            title=str(payload.get("title") or ""),
+            language=str(options.get("language") or ""),
+            model_id=str(options.get("model_id") or ""),
+            started_at=started_at,
+        )
+        for item in queue:
+            queued_path = str(item.get("path") or "")
+            if queued_path and Path(queued_path).is_file():
+                self.start_media_import(queued_path, title=str(item.get("title") or ""))
+        return message
 
     @property
     def _unsaved_finalize(self) -> UnsavedFinalize | None:
@@ -1198,6 +1296,7 @@ class MeetingController(QObject):
                         turn.duration_ms,
                         turn.learnable,
                         turn.route,
+                        int(getattr(turn, "origin_speaker_id", 0) or cur_sid or 0),
                     )
                 new_turns.append(turn)
                 if observations is not None and key in observations:
@@ -1300,6 +1399,7 @@ class MeetingController(QObject):
                 threshold,
                 protected_ids=protected,
                 locked_keys=locked,
+                live=True,
             )
             if not assignments:
                 return {}
@@ -1320,7 +1420,9 @@ class MeetingController(QObject):
             }
             if changed:
                 log.debug("会议 %s 会中增量重聚类更新 %d 段", meeting_id[:8], len(changed))
-                ticket = self._store.set_segment_speakers(meeting_id, changed)
+                ticket = self._store.set_segment_speakers(
+                    meeting_id, changed, mark_review="adjusted",
+                )
                 if ticket > 0 and not isinstance(self._history, HistoryStore):
                     self.meeting_changed.emit(meeting_id)
             return changed
@@ -1699,9 +1801,10 @@ class MeetingController(QObject):
                     INSERT INTO history (
                       session_id, seq, created_at, raw_text, polished_text,
                       source, duration_ms, target_app, trigger_mode, model,
-                      speaker_id, speaker_route, captured_at, corrected_text, speaker_locked
+                      speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
+                      speaker_review
                     )
-                    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                     WHERE NOT EXISTS (
                       SELECT 1 FROM history WHERE session_id = ? AND seq = ? AND trigger_mode = ?
                     )
@@ -1722,6 +1825,7 @@ class MeetingController(QObject):
                         int(seg.captured_at or 0),
                         str(seg.corrected_text or ""),
                         1 if seg.speaker_locked else 0,
+                        str(seg.speaker_review or ""),
                         target_id,
                         int(seg.seq),
                         MEETING_TRIGGER_MODE,
@@ -2535,7 +2639,7 @@ class MeetingController(QObject):
         """Lock a persisted segment's speaker; None allocates a new manual identity."""
         record = self._store.get_meeting(meeting_id)
         if (record is None or record.status not in (STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED)
-                or self._generating_for == meeting_id or (speaker_id is not None and speaker_id <= 0)):
+                or self._generating_for == meeting_id or (speaker_id is not None and speaker_id < 0)):
             return False
         live = record.status == STATUS_LIVE
         if live and (self.current_id != meeting_id or self._state is MeetingState.DRAINING):
@@ -2549,6 +2653,18 @@ class MeetingController(QObject):
         if speaker_id is None:
             minimum = max(used_ids, default=0) + 1
             speaker_id = self._speakers.reserve_speaker_id(minimum) if live and self._speakers else minimum
+        elif speaker_id == 0:
+            self._store.restore_segment_speaker(meeting_id, seq)
+            if not self._store.flush():
+                return False
+            saved = self._store.get_segment(meeting_id, seq)
+            if saved is None or saved.speaker_id != 0 or saved.speaker_locked:
+                return False
+            if live and isinstance(self._speakers, MeetingSpeakerSession):
+                self._speakers.release(seq)
+            self.auto_name_speakers(meeting_id, _emit=False)
+            self.meeting_changed.emit(meeting_id)
+            return True
         elif live and speaker_id not in used_ids:
             return False
         self._store.set_segment_speaker(meeting_id, seq, speaker_id)
@@ -2559,6 +2675,62 @@ class MeetingController(QObject):
             return False
         if live and isinstance(self._speakers, MeetingSpeakerSession):
             self._speakers.confirm(seq, speaker_id)
+        self.auto_name_speakers(meeting_id, _emit=False)
+        self.meeting_changed.emit(meeting_id)
+        return True
+
+    def confirm_segment_speaker_lock(self, meeting_id: str, seq: int) -> bool:
+        """Mark the current assignment as checked without changing the number or the minutes."""
+        record = self._store.get_meeting(meeting_id)
+        if record is None or record.status not in (STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED):
+            return False
+        if record.status == STATUS_LIVE and (
+            self.current_id != meeting_id or self._state is MeetingState.DRAINING
+        ):
+            return False
+        segment = self._store.get_segment(meeting_id, seq)
+        if segment is None or int(segment.speaker_id) <= 0:
+            return False
+        notes = self._store.get_notes(meeting_id)
+        changed_before = bool(notes and notes.transcript_changed)
+        self._store.confirm_segment_speaker_lock(meeting_id, seq)
+        if not self._store.flush():
+            return False
+        saved = self._store.get_segment(meeting_id, seq)
+        if saved is None or not saved.speaker_locked or saved.speaker_id != segment.speaker_id:
+            return False
+        notes_after = self._store.get_notes(meeting_id)
+        if notes_after is not None and bool(notes_after.transcript_changed) != changed_before:
+            return False
+        self.meeting_changed.emit(meeting_id)
+        return True
+
+    def revert_segment_speaker(
+        self,
+        meeting_id: str,
+        seq: int,
+        speaker_id: int,
+        locked: bool,
+        review: str = "",
+    ) -> bool:
+        """Put one segment back to the speaker state from before the last correction."""
+        record = self._store.get_meeting(meeting_id)
+        if record is None or record.status not in (STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED):
+            return False
+        live = record.status == STATUS_LIVE
+        if live and (self.current_id != meeting_id or self._state is MeetingState.DRAINING):
+            return False
+        self._store.write_segment_speaker_state(meeting_id, seq, speaker_id, locked, review)
+        if not self._store.flush():
+            return False
+        saved = self._store.get_segment(meeting_id, seq)
+        if saved is None or saved.speaker_id != int(speaker_id) or bool(saved.speaker_locked) != bool(locked):
+            return False
+        if live and isinstance(self._speakers, MeetingSpeakerSession):
+            if int(speaker_id) > 0 and locked:
+                self._speakers.confirm(seq, int(speaker_id))
+            elif int(speaker_id) <= 0:
+                self._speakers.release(seq)
         self.auto_name_speakers(meeting_id, _emit=False)
         self.meeting_changed.emit(meeting_id)
         return True
@@ -2881,6 +3053,8 @@ class MeetingController(QObject):
             self.media_import_notice = f"已保留前面识别到的文字。后面识别失败：{error}"
         else:
             self.media_import_notice = ""
+        if saved is not None or getattr(result, "cancelled", False):
+            self.clear_media_checkpoint()
         self.media_import_finished.emit(saved.id if saved is not None else "")
         if self._shutting_down:
             return
@@ -2954,6 +3128,12 @@ class MeetingController(QObject):
 
     def _on_media_job_failed(self, message: str) -> None:
         self.last_failed_audio_path = str(self._media_source_path or "")
+        self.last_failed_media_options = {
+            "title": str(getattr(self, "_media_title", "") or ""),
+            "language": (self._media_options or {}).get("language", ""),
+            "model_id": (self._media_options or {}).get("model_id", ""),
+            "started_at": (self._media_options or {}).get("started_at"),
+        }
         self._importing_media = False
         self._media_source_path = ""
         self._media_options = {}

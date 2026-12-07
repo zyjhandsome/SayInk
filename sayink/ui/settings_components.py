@@ -729,9 +729,9 @@ class AudioSourcePicker(QWidget):
         lay.setSpacing(8)
 
         specs = [
-            (mic_radio, "仅麦克风", "日常口述"),
-            (sys_radio, "电脑声音", "录制系统播放的音频"),
-            (mixed_radio, "混合音源", "麦克风 + 电脑声音"),
+            (mic_radio, "仅麦克风", "日常口述，不区分说话人"),
+            (sys_radio, "电脑声音", "录制系统播放的音频，并区分说话人"),
+            (mixed_radio, "混合音源", "麦克风 + 电脑声音，并区分说话人"),
         ]
         for rb, title, sub in specs:
             lay.addWidget(CompactPickCard(title, sub, rb), 1)

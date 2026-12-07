@@ -244,7 +244,7 @@ def render_srt(
         if end <= start:
             end = start + 1000
         if show_speakers and (label_unknown or int(line.speaker_id) > 0):
-            body = f"{speaker_label(line.speaker_id, names)}：{line.text.strip()}"
+            body = f"{speaker_label(line.speaker_id, names)}{review_note(line.review)}：{line.text.strip()}"
         else:
             body = line.text.strip()
         blocks.append(
@@ -284,6 +284,19 @@ def segment_offset_ms(segment: SegmentRecord, meeting_started_at: int) -> int | 
     return max(0, int(segment.created_at) - int(segment.duration_ms or 0) - int(meeting_started_at))
 
 
+def review_note(review: str) -> str:
+    """Plain-text cue kept in copy and export when a line still needs a check."""
+    tokens = {part.strip() for part in str(review or "").split(",") if part.strip()}
+    notes: list[str] = []
+    if "adjusted" in tokens:
+        notes.append("归属已调整")
+    if "overlap" in tokens or "unlearnable" in tokens:
+        notes.append("归属待核对")
+    if not notes:
+        return ""
+    return "（" + "，".join(notes) + "）"
+
+
 def speaker_label(speaker_id: int, names: dict[int, str] | None = None) -> str:
     if int(speaker_id) <= 0:
         return "说话人待确认"
@@ -302,6 +315,7 @@ class TranscriptLine:
     route: str = ""
     duration_ms: int = 0
     time_known: bool = True
+    review: str = ""
 
     def render(
         self,
@@ -343,6 +357,7 @@ def transcript_lines(
                 route=seg.speaker_route or "",
                 duration_ms=max(0, int(seg.duration_ms or 0)),
                 time_known=offset is not None,
+                review=str(getattr(seg, "speaker_review", "") or ""),
             )
         )
     return lines
@@ -364,6 +379,9 @@ def transcript_prefix(
     """
     named = show_speakers and (label_unknown or int(line.speaker_id) > 0)
     speaker = speaker_label(line.speaker_id, names) if named else ""
+    note = review_note(getattr(line, "review", ""))
+    if speaker and note:
+        speaker = f"{speaker}{note}"
     show_clock = show_times and line.time_known
     if show_clock and speaker:
         return f"[{format_timestamp(line.offset_ms)}] {speaker}："
@@ -409,6 +427,7 @@ _SYSTEM_RULES = (
     "不要据此推断身份，除非文字稿中有人自报姓名。\n"
     "- 标为「说话人待确认」的各段可能来自不同的人，不得将它们合成一个人的发言，"
     "也不得沿用上一位说话人的姓名或推断待办负责人。\n"
+    "- 带「归属待核对」或「归属已调整」的段落，发言人不能当作已经确定的负责人。\n"
     "- 显示姓名也可能由用户手动命名。身份、姓名及系统能力的说法应归因于发言者，"
     "不要把「系统认出我是谁」等发言写成系统已验证真实身份的结论。\n"
     "- 显示姓名也可能来自原文明确自报姓名，仅是本场会议的称呼，不是声纹实名验证。"

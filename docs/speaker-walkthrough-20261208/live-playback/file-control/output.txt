@@ -1,0 +1,41 @@
+PATH C:\Users\zyjhandsome\AppData\Local\Temp\sayink-playback-bdeaf8c7\file-control MODEL funasr-nano files True INPUT 1493355
+ENTRY [('导入文字稿', True), ('导入音视频', True), ('开始会议', True), ('最近添加', True), ('选择', False)]
+READY True []
+DROP_CONFIRM_CANCEL 开始导入
+DROP_CANCEL False 0
+PICKER ExistingFile
+PICKER_CANCEL False 0
+PICKER ExistingFile
+PICKED ['C:/Users/zyjhandsome/AppData/Local/Temp/sayink-meeting-video-67352754/two-speaker-interview.mp4']
+AFTER_CHOOSE True modal None
+FINISH 5e2e54ee6e50
+PROGRESS ['正在解码音频...（0%）', '正在解码音频（0 秒）（0%）'] ['正在识别 4/4 段（95%）', '识别完成（100%）'] PHASES ['reading', 'recognizing', 'finalizing'] PREVIEW 4
+AFTER FINISH 1 已导入音视频。可先核对文字稿，或切换到「纪要」点击「生成纪要」。 [('导入文字稿', True), ('导入音视频', True), ('开始会议', True), ('更多', True), ('展开会议资料（补充参会人 / 议程 / 我的笔记）', True), ('播放', True), ('纪要', True), ('文字稿', True), ('导出', True), ('命名说话人', True), ('纠正发言人', True), ('复制文字稿', True), ('最近添加', True), ('选择', True)]
+ROWS [(1, 0, '大家好，我叫张三，我负责准备下周的产品演示，我会先汇报进度。'), (2, 1, 'my name is alice i will prepare the meeting notes and send everyone a copy on friday'), (1, 2, '今天我们先确认时间，再核对演示材料。我们现在开始讨论。'), (2, 3, 'Thank you for the update. I will send the final document tomorrow afternoon.')]
+NAMES {1: '张三'}
+TRANSCRIPT 张三
+[00:00]  大家好，我叫张三，我负责准备下周的产品演示，我会先汇报进度。 编辑
+说话人2
+[00:09]  my name is alice i will prepare the meeting notes and send everyone a copy on friday 编辑
+张三
+[00:16]  今天我们先确认时间，再核对演示材料。我们现在开始讨论。 编辑
+说话人2
+[00:25]  Thank you for the update. I will send the final document tomorrow afternoon. 编辑
+COPIED [00:00:00] 主持人：大家好，我叫张三，我负责准备下周的产品演示，我会先汇报进度。
+[00:00:09] 说话人2：my name is alice i will prepare the meeting notes and send everyone a copy on friday
+[00:00:16] 主持人：今天我们先确认时间，再核对演示材料。我们现在开始讨论。
+[00:00:25] 说话人2：Thank you for the update. I will send the final document tomorrow afternoon.
+EXPORT True # two-speaker-interview
+
+- 时间：2026-12-08 00:40
+- 时长：00:00:31
+
+## 文字稿
+
+[00:00:00] 主持人：大家好，我叫张三，我负责准备下周的产品演示，我会先汇报进度。
+[00:00:09] 说话人2：my name is alice i will prepare the meeting notes and send everyone a copy on friday
+[00:00:16] 主持人：今天我们先确认时间，再核对演示材料。我们现在开始讨论。
+[00:00:25] 说话人2：Thank you for the update. I will send the final document tomorrow afternoon.
+
+PLAYER C:\Users\zyjhandsome\AppData\Local\Temp\sayink-meeting-video-67352754\two-speaker-interview.mp4
+REOPEN two-speaker-interview {1: '主持人'} 4

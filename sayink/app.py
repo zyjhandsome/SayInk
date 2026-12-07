@@ -3007,13 +3007,19 @@ class App(QObject):
         )
         self._pending_turn_context = context if analyze_turns else None
         self._pending_turn_audio = audio if analyze_turns else None
-        speaker_id, speaker_route = (
-            (0, route)
+        labeled = (
+            (0, route, "")
             if (analyze_turns or skip_diarization)
             else self._label_speaker(audio, route, context)
         )
+        if len(labeled) == 2:
+            speaker_id, speaker_route = labeled
+            speaker_review = ""
+        else:
+            speaker_id, speaker_route, speaker_review = labeled
         pending_rec.speaker_id = speaker_id
         pending_rec.speaker_route = speaker_route
+        pending_rec.speaker_review = speaker_review
         if not self._is_continuous_mode():
             self._hold_duration_ms += pending_rec.duration_ms
         self._is_transcribing = True
@@ -3669,14 +3675,20 @@ class App(QObject):
         start_ms = int(context.captured_at or 0)
         end_ms = start_ms + int(audio.size * 1000 / TARGET_SAMPLE_RATE) if start_ms else 0
         if isinstance(context.speakers, MeetingSpeakerSession):
+            learnable = (
+                voice_sample_is_clear(audio)
+                if context.speaker_learnable is None
+                else bool(context.speaker_learnable)
+            )
             speaker_id = context.speakers.assign(
                 embedding, stored_route, start_ms=start_ms, end_ms=end_ms,
-                sample_key=context.seq, learnable=(voice_sample_is_clear(audio) if context.speaker_learnable is None
-                                                  else context.speaker_learnable),
+                sample_key=context.seq, learnable=learnable,
             )
+            review = "unlearnable" if speaker_id > 0 and not learnable else ""
         else:
             speaker_id = context.speakers.assign(embedding, stored_route, start_ms=start_ms, end_ms=end_ms)
-        return speaker_id, stored_route
+            review = ""
+        return speaker_id, stored_route, review
 
     def _handle_paste_result(
         self,
@@ -3975,6 +3987,44 @@ class App(QObject):
             return stt_model
         return DEFAULT_MODEL_ID
 
+    def _media_import_checkpoint(self, path, options):
+        """Persist finished import lines so a crash can keep them."""
+        def _write(rows, sample_stop: int) -> None:
+            from pathlib import Path
+
+            meeting = self._safe_attr("_meeting")
+            save = getattr(meeting, "save_media_checkpoint", None)
+            if not callable(save):
+                return
+            turns = [
+                {
+                    "text": str(getattr(turn, "text", "") or ""),
+                    "offset_ms": int(getattr(turn, "offset_ms", 0) or 0),
+                    "duration_ms": int(getattr(turn, "duration_ms", 0) or 0),
+                    "speaker_id": int(getattr(turn, "speaker_id", 0) or 0),
+                    "review": str(getattr(turn, "review", "") or ""),
+                }
+                for turn in rows
+                if str(getattr(turn, "text", "") or "").strip()
+            ]
+            if not turns:
+                return
+            queue = []
+            for item in getattr(meeting, "queued_media", lambda: ())() or ():
+                queue.append({"path": str(item[0]), "title": str(item[1]) if len(item) > 1 else ""})
+            last_ms = turns[-1]["offset_ms"] + turns[-1]["duration_ms"]
+            save({
+                "path": str(path),
+                "title": str((options or {}).get("title") or Path(str(path)).stem),
+                "options": dict(options or {}),
+                "queue": queue,
+                "turns": turns,
+                "audio_ms": last_ms,
+                "sample_stop": int(sample_stop),
+            })
+
+        return _write
+
     def _run_media_import(self, path, cancel, progress, preview=None, options=None, timeline=None):
         from contextlib import contextmanager
         from sayink import speech_recognizer as _sr
@@ -4136,6 +4186,7 @@ class App(QObject):
                 progress_cb=_forward_progress if progress is not None else None,
                 preview_cb=preview,
                 timeline_cb=_forward_timeline if timeline is not None else None,
+                checkpoint_cb=self._media_import_checkpoint(path, options),
                 speaker_model_enabled=speaker_model_enabled,
                 speaker_activity_enabled=speaker_activity_enabled,
                 activity_path=activity_path,

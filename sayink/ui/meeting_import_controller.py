@@ -14,7 +14,6 @@ from PyQt6.QtCore import QEvent, QTimer, Qt
 from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import (
     QDialog,
-    QFileDialog,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -29,7 +28,6 @@ from sayink.ui.media_import_dialog import MediaImportDialog, natural_media_sort_
 from sayink.ui.meeting_dialogs import _quiet_tooltips, _style_dialog_box
 from sayink.ui.native_dialog import native_file_dialog
 
-_ORIG_GET_OPEN_FILE_NAME = QFileDialog.getOpenFileName
 _DROPPABLE_TRANSCRIPT_SUFFIXES = frozenset({".txt", ".md", ".docx", ".srt", ".vtt", ".json"})
 
 
@@ -485,12 +483,6 @@ class MeetingImportController:
                 h._set_status(reason, tone="error")
                 return
         file_dialog = mp.QFileDialog
-        if file_dialog.getOpenFileName is not _ORIG_GET_OPEN_FILE_NAME:
-            with native_file_dialog(h):
-                path, _selected = file_dialog.getOpenFileName(h, "导入音视频", "", file_dialog_filter())
-            if path:
-                h._begin_media_paths([Path(path)])
-            return
         with native_file_dialog(h):
             paths, _selected = file_dialog.getOpenFileNames(h, "导入音视频", "", file_dialog_filter())
         if paths:
@@ -1004,11 +996,44 @@ class MeetingImportController:
             h._set_status("已放弃未保存的会议结束状态。")
         return ok
 
+    def sync_media_checkpoint_offer(self) -> None:
+        h = self._host
+        if not hasattr(h, "_checkpoint_keep_btn"):
+            return
+        payload = getattr(h._ctrl, "pending_media_checkpoint", None) or {}
+        show = bool(payload.get("turns")) and not getattr(h._ctrl, "importing_media", False)
+        h._checkpoint_keep_btn.setVisible(show)
+        h._checkpoint_resume_btn.setVisible(show)
+        if not show:
+            return
+        last = payload["turns"][-1]
+        ms = int(last.get("offset_ms") or 0) + int(last.get("duration_ms") or 0)
+        stamp = f"{ms // 60000:02d}:{(ms // 1000) % 60:02d}"
+        queued = len(payload.get("queue") or [])
+        extra = f"，还有 {queued} 个文件在等候" if queued else ""
+        h._set_status(f"上次导入未完成，已保存到 {stamp}{extra}。可以继续识别，或只保留已完成的文字。")
+
+    def keep_media_checkpoint(self) -> None:
+        h = self._host
+        record = h._ctrl.keep_media_checkpoint()
+        h.refresh()
+        if record is not None:
+            h.show_meeting(record.id)
+            h._set_status("已保留中断前识别到的文字。")
+
+    def resume_media_checkpoint(self) -> None:
+        h = self._host
+        message = h._ctrl.resume_media_checkpoint()
+        if message:
+            h._set_status(message, tone="error")
+        self.sync_media_checkpoint_offer()
+
     def retry_failed_media(self) -> None:
         h = self._host
         path = h._failed_media_path
         if not path or not Path(path).is_file():
             h._failed_media_path = ""
+            h._failed_media_options = {}
             self.sync_media_buttons()
             h._set_status("找不到刚才的文件，无法重新导入。", tone="error")
             return
@@ -1017,10 +1042,25 @@ class MeetingImportController:
             if reason:
                 h._set_status(reason, tone="error")
                 return
+        preset = dict(getattr(h, "_failed_media_options", {}) or {})
+        dialog = MediaImportDialog(
+            [Path(path)],
+            config=h._config,
+            existing_audio_paths=self.existing_media_audio_paths(),
+            preset=preset,
+            parent=h,
+        )
+        with _quiet_tooltips(h):
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if not accepted:
+            return
+        requests = dialog.import_requests()
         h._failed_media_path = ""
-        err = self.begin_media_paths([Path(path)])
+        h._failed_media_options = {}
+        err = self.begin_media_requests(requests) if requests else ""
         if err:
             h._failed_media_path = path
+            h._failed_media_options = preset
             self.sync_media_buttons()
 
     def on_media_failed(self, message: str) -> None:
@@ -1032,6 +1072,12 @@ class MeetingImportController:
             or ""
         )
         h._failed_media_path = failed
+        saved = dict(getattr(h._ctrl, "last_failed_media_options", None) or {})
+        h._failed_media_options = {
+            key: saved[key]
+            for key in ("title", "language", "model_id", "started_at")
+            if saved.get(key) not in (None, "")
+        }
         h._pending_media_import_path = ""
         h._media_cancel_pending = False
         more_queued = bool(self.queued_media()) and not getattr(h._ctrl, "_unsaved_media", None)
@@ -1183,5 +1229,4 @@ class MeetingImportController:
 
 __all__ = [
     "MeetingImportController",
-    "_ORIG_GET_OPEN_FILE_NAME",
 ]

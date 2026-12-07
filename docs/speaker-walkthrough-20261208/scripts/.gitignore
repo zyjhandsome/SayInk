@@ -1,0 +1,10 @@
+# Scripts write their outputs next to themselves; keep them out of git.
+run-*/
+profile/
+*.db
+*.db-*
+*.png
+*.md
+*.txt
+*.wav
+*.json

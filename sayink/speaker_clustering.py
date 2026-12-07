@@ -43,6 +43,10 @@ class TurnObservation:
     duration_ms: int = 0
     learnable: bool = True
     route: str = ""
+    # Online id from the first time this turn was heard. Re-clustering may
+    # change ``speaker_id``; this one stays so a later pass can still tell
+    # two voices apart after a live merge mixed their centroids.
+    origin_speaker_id: int = 0
 
 
 def _routes_conflict(routes_a: set[str], routes_b: set[str]) -> bool:
@@ -75,6 +79,57 @@ def _best_reference_match(
             if _routes_conflict(source_routes, ref_routes.get(label, set()))
             else base_floor
         )
+        if sim >= req and (best_label is None or (sim, label) > (best_sim, best_label)):
+            best_sim = sim
+            best_label = label
+    return best_sim, best_label
+
+
+def _learnable_online_ids(
+    usable: list[TurnObservation],
+    labels: np.ndarray,
+    label: int,
+) -> set[int]:
+    """Positive speaker ids this cluster already earned from learnable turns."""
+    target = int(label)
+    return {
+        int(turn.speaker_id)
+        for index, turn in enumerate(usable)
+        if int(labels[index]) == target and turn.learnable and int(turn.speaker_id) > 0
+    }
+
+
+def _best_live_reference_match(
+    vector: np.ndarray,
+    source_routes: set[str],
+    source_ids: set[int],
+    references: dict[int, np.ndarray],
+    ref_routes: dict[int, set[str]],
+    ref_ids: dict[int, set[int]],
+    base_floor: float,
+    *,
+    live: bool,
+    live_floor: float,
+) -> tuple[float, int | None]:
+    """Like ``_best_reference_match``, but already-separated live voices need ``live_floor``.
+
+    A fragment or an unknown (speaker 0) turn may still join a nearby voice at
+    ``base_floor``. Two groups that each already have their own learnable
+    online id merge only when the centroid similarity reaches the embedder's
+    cluster threshold.
+    """
+    best_sim = -2.0
+    best_label: int | None = None
+    for label, ref_vec in references.items():
+        sim = float(vector @ ref_vec)
+        req = (
+            max(base_floor, CROSS_ROUTE_MIN_SIMILARITY)
+            if _routes_conflict(source_routes, ref_routes.get(label, set()))
+            else base_floor
+        )
+        other_ids = ref_ids.get(label, set())
+        if live and source_ids and other_ids and source_ids.isdisjoint(other_ids):
+            req = max(req, live_floor)
         if sim >= req and (best_label is None or (sim, label) > (best_sim, best_label)):
             best_sim = sim
             best_label = label
@@ -311,6 +366,7 @@ def _fold_small_clusters(
     threshold: float,
     min_turns: int,
     min_seconds: float,
+    live: bool = False,
 ) -> None:
     fallback_seed = False
     big = [
@@ -335,6 +391,26 @@ def _fold_small_clusters(
         if fallback_seed
         else DISTINCT_VOICE_SIMILARITY
     )
+    live_floor = float(threshold)
+
+    def _ids(label: int) -> set[int]:
+        return _learnable_online_ids(usable, labels, label) if live else set()
+
+    def _ref_ids() -> dict[int, set[int]]:
+        return {label: _ids(label) for label in references}
+
+    def _match(label: int, center: np.ndarray, source_routes: set[str]):
+        return _best_live_reference_match(
+            center,
+            source_routes,
+            _ids(label),
+            references,
+            route_map,
+            _ref_ids(),
+            merge_floor,
+            live=live,
+            live_floor=live_floor,
+        )
     # A recurring or long voice unlike every reference is someone else
     # (an interviewer's few long questions), not a fragment to fold away.
     # In fallback_seed short meetings (where no cluster has reached min_turns
@@ -345,13 +421,7 @@ def _fold_small_clusters(
         if (
             l in founded
             and (fallback_seed or counts[l] >= min_turns or seconds[l] >= min_seconds)
-            and _best_reference_match(
-                _cluster_centroid(vectors, labels, l),
-                route_map.get(l, set()),
-                references,
-                route_map,
-                merge_floor,
-            )[1]
+            and _match(l, _cluster_centroid(vectors, labels, l), route_map.get(l, set()))[1]
             is None
         ):
             kept.append(l)
@@ -370,7 +440,7 @@ def _fold_small_clusters(
         if has_compat_ref:
             continue
         center = _cluster_centroid(vectors, labels, l)
-        if _best_reference_match(center, r_l, references, route_map, merge_floor)[1] is None:
+        if _match(l, center, r_l)[1] is None:
             kept.append(l)
             kept_set.add(l)
             references[l] = center
@@ -381,10 +451,22 @@ def _fold_small_clusters(
             continue
         r_l = route_map.get(l, set())
         center = _cluster_centroid(vectors, labels, l)
-        _sim, target = _best_reference_match(center, r_l, references, route_map, merge_floor)
+        _sim, target = _match(l, center, r_l)
+        src_ids = _ids(l)
+        separated = bool(
+            live
+            and src_ids
+            and all(src_ids.isdisjoint(_ids(ref)) for ref in references)
+        )
         if target is not None:
             labels[labels == l] = target
             route_map[target].update(r_l)
+        elif separated:
+            # Already given its own online number, and not close enough to be
+            # the same person. Leave the label; later fragments of this voice
+            # can still join it. The final pass may merge if the evidence grows.
+            references[l] = center
+            continue
         elif l in founded and not fallback_seed:
             compat_refs = {
                 ref: ref_vec
@@ -518,6 +600,7 @@ def reassign_turns(
     locked_keys: set[int] | None = None,
     min_turns: int = MIN_CLUSTER_TURNS,
     min_seconds: float = MIN_CLUSTER_SECONDS,
+    live: bool = False,
 ) -> dict[int, int]:
     """Cluster every turn embedding and return ``{turn_key: speaker_id}``.
 
@@ -535,6 +618,9 @@ def reassign_turns(
     speaker's time lends that number to the automatic turns in it.
     ``locked_keys`` are never moved and anchor their speaker.
     Other clusters are numbered by first appearance, skipping taken numbers.
+    ``live`` keeps two voices that already have different online numbers unless
+    their centroids reach ``threshold``. Unknown turns and same-person
+    fragments can still move.
     Turns keyed below zero carry no transcript sequence; callers should fall
     back to the centroid merge when none of the turns is keyed.
     """
@@ -576,6 +662,7 @@ def reassign_turns(
         threshold=threshold,
         min_turns=min_turns,
         min_seconds=min_seconds,
+        live=live,
     )
 
     # Uncertain observations may reinforce a similar voice, but an uncertain
@@ -592,12 +679,26 @@ def reassign_turns(
     )
 
 
+def _heard_voice_ids(turns: list[TurnObservation]) -> set[int]:
+    """Learnable voices this meeting has already numbered, including pre-merge ids."""
+    heard: set[int] = set()
+    for turn in turns:
+        if not turn.learnable or turn.vector is None:
+            continue
+        origin = int(getattr(turn, "origin_speaker_id", 0) or 0)
+        sid = origin if origin > 0 else int(turn.speaker_id)
+        if sid > 0:
+            heard.add(sid)
+    return heard
+
+
 def final_assignments(
     session,
     threshold: float,
     *,
     protected_ids: set[int] | None = None,
     locked_keys: set[int] | None = None,
+    live: bool = False,
 ) -> dict[int, int]:
     """End-of-session ``reassign_turns`` over a speaker session's keyed turns.
 
@@ -619,22 +720,37 @@ def final_assignments(
     }
     multi_voice_candidates = (
         int(getattr(session, "speaker_count", 0)) >= 2
+        or int(getattr(session, "peak_speaker_count", 0) or 0) >= 2
+        or len(_heard_voice_ids(turns)) >= 2
         or len(protected_ids or ()) >= 2
         or subsecond_unknowns >= MIN_CLUSTER_TURNS
         or len(distinct_routes) >= 2
     )
     limit = MAX_SPEAKERS if multi_voice_candidates else 1
-    return reassign_turns(turns, threshold=threshold, max_speakers=limit,
-                          protected_ids=protected_ids, locked_keys=locked_keys)
+    return reassign_turns(
+        turns,
+        threshold=threshold,
+        max_speakers=limit,
+        protected_ids=protected_ids,
+        locked_keys=locked_keys,
+        live=live,
+    )
 
 
 class _SampledSpeakerView:
     """Bounded turn view passed into ``final_assignments`` on multi-hour sessions."""
 
-    def __init__(self, turns: list[TurnObservation], confirmed: dict[int, int], speaker_count: int) -> None:
+    def __init__(
+        self,
+        turns: list[TurnObservation],
+        confirmed: dict[int, int],
+        speaker_count: int,
+        peak_speaker_count: int = 0,
+    ) -> None:
         self.turns = tuple(turns)
         self.confirmed = dict(confirmed)
         self.speaker_count = int(speaker_count)
+        self.peak_speaker_count = int(peak_speaker_count)
 
 
 def _subsample_evenly(indices: list[int], limit: int) -> list[int]:
@@ -781,6 +897,7 @@ def bounded_final_assignments(
     max_turns: int = MAX_UNBOUNDED_TURNS,
     sample_budget: int = MAX_SAMPLED_CLUSTER_TURNS,
     cancel=None,
+    live: bool = False,
 ) -> dict[int, int]:
     """Bounded end-of-session speaker assignment for multi-hour recordings/imports.
 
@@ -800,7 +917,7 @@ def bounded_final_assignments(
     locked = {int(k) for k in (locked_keys or ())}
     if len(keyed) <= max(1, int(max_turns)):
         return final_assignments(
-            session, threshold, protected_ids=protected, locked_keys=locked
+            session, threshold, protected_ids=protected, locked_keys=locked, live=live,
         )
     confirmed = dict(getattr(session, "confirmed", None) or {})
     chosen_indices = _select_bounded_turn_indices(
@@ -819,10 +936,12 @@ def bounded_final_assignments(
             sampled_turns,
             sampled_confirmed,
             int(getattr(session, "speaker_count", 0)),
+            int(getattr(session, "peak_speaker_count", 0) or 0),
         ),
         threshold,
         protected_ids=protected,
         locked_keys=locked & sampled_keys,
+        live=live,
     )
     if cancel is not None and cancel():
         return {}

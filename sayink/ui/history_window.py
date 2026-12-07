@@ -1831,6 +1831,8 @@ class HistoryWindow(QWidget):
         elif session.source:
             meta_parts.append(_source_description(session.source))
         meta_parts.append(f"{session.segment_count} 段")
+        if (session.source or "") in ("system", "mixed"):
+            meta_parts.append("已区分说话人")
         meta = _ElidedLabel(" · ".join(meta_parts), row, show_full_tooltip=False)
         meta.setObjectName("streamMeta")
         line.addWidget(meta, 1)

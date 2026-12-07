@@ -142,6 +142,7 @@ class MeetingSpeakerSession(SpeakerSession):
         self._turn_index: dict[int, int] = {}
         self._serial = 0
         self._dimension = 0
+        self._peak_speaker_count = 0
 
     @classmethod
     def for_embedder(
@@ -177,6 +178,21 @@ class MeetingSpeakerSession(SpeakerSession):
     def speaker_count(self) -> int:
         with self._lock:
             return len(self._profiles)
+
+    @property
+    def peak_speaker_count(self) -> int:
+        """Most simultaneous voice profiles this meeting has learned.
+
+        A live merge can drop ``speaker_count`` back to 1. The end-of-meeting
+        cap must still remember that two learnable voices were heard.
+        """
+        with self._lock:
+            return max(self._peak_speaker_count, len(self._profiles))
+
+    def _remember_peak_locked(self) -> None:
+        count = len(self._profiles)
+        if count > self._peak_speaker_count:
+            self._peak_speaker_count = count
 
     @property
     def confirmed(self) -> dict[int, int]:
@@ -215,6 +231,7 @@ class MeetingSpeakerSession(SpeakerSession):
             self._turn_index.clear()
             self._serial = 0
             self._dimension = 0
+            self._peak_speaker_count = 0
 
     def _evict_observations(self) -> None:
         if len(self._observations) <= MAX_RECENT_OBSERVATIONS:
@@ -301,6 +318,12 @@ class MeetingSpeakerSession(SpeakerSession):
             self._evict_observations()
             if self._keep_history:
                 duration = int(end_ms - start_ms) if end_ms and end_ms >= start_ms >= 0 else 0
+                existing_idx = self._turn_index.get(key)
+                prior_origin = 0
+                if existing_idx is not None and 0 <= existing_idx < len(self._turns):
+                    prior = self._turns[existing_idx]
+                    prior_origin = int(prior.origin_speaker_id or prior.speaker_id or 0)
+                origin = prior_origin if prior_origin > 0 else (int(speaker_id) if int(speaker_id) > 0 else 0)
                 obs_turn = TurnObservation(
                     key,
                     speaker_id,
@@ -308,8 +331,8 @@ class MeetingSpeakerSession(SpeakerSession):
                     duration,
                     bool(learnable),
                     route,
+                    origin,
                 )
-                existing_idx = self._turn_index.get(key)
                 if existing_idx is not None and 0 <= existing_idx < len(self._turns):
                     self._turns[existing_idx] = obs_turn
                 else:
@@ -319,6 +342,7 @@ class MeetingSpeakerSession(SpeakerSession):
             # Uncertain turns break the continuity chain.
             self._last_id = speaker_id
             self._last_end_ms = int(end_ms or start_ms or 0)
+            self._remember_peak_locked()
             return speaker_id
 
     def _effective_score(self, raw_score: float, profile: _Profile, route: str) -> float:
@@ -366,7 +390,13 @@ class MeetingSpeakerSession(SpeakerSession):
             if prev_turn_idx is not None and 0 <= prev_turn_idx < len(self._turns):
                 t = self._turns[prev_turn_idx]
                 self._turns[prev_turn_idx] = TurnObservation(
-                    t.key, new_sid, t.vector, t.duration_ms, t.learnable, t.route
+                    t.key,
+                    new_sid,
+                    t.vector,
+                    t.duration_ms,
+                    t.learnable,
+                    t.route,
+                    int(t.origin_speaker_id or t.speaker_id or new_sid),
                 )
             return new_sid, True
         bucket.append((key, vector.copy()))
@@ -505,11 +535,25 @@ class MeetingSpeakerSession(SpeakerSession):
             if turn_idx is not None and 0 <= turn_idx < len(self._turns):
                 t = self._turns[turn_idx]
                 self._turns[turn_idx] = TurnObservation(
-                    t.key, speaker_id, t.vector, t.duration_ms, t.learnable, t.route
+                    t.key,
+                    speaker_id,
+                    t.vector,
+                    t.duration_ms,
+                    t.learnable,
+                    t.route,
+                    int(t.origin_speaker_id or t.speaker_id or speaker_id),
                 )
             elif self._turns:
                 self._turns = [
-                    TurnObservation(t.key, speaker_id, t.vector, t.duration_ms, t.learnable, t.route)
+                    TurnObservation(
+                        t.key,
+                        speaker_id,
+                        t.vector,
+                        t.duration_ms,
+                        t.learnable,
+                        t.route,
+                        int(t.origin_speaker_id or t.speaker_id or speaker_id),
+                    )
                     if t.key == key
                     else t
                     for t in self._turns
@@ -525,7 +569,31 @@ class MeetingSpeakerSession(SpeakerSession):
             profile.add(key, observation.vector, confirmed=True)
             self._evict_observations()
             self._next_id = max(self._next_id, speaker_id + 1)
+            self._remember_peak_locked()
             return True
+
+    def release(self, sample_key: int) -> None:
+        """Drop a manual confirmation and return that turn to an unknown voice."""
+        with self._lock:
+            key = int(sample_key)
+            observation = self._observations.get(key)
+            for bucket in self._pending_cross_route.values():
+                bucket[:] = [(k, v) for k, v in bucket if k != key]
+            for sid, profile in list(self._profiles.items()):
+                profile.samples.pop(key, None)
+                profile.confirmed.discard(key)
+                if not profile.samples:
+                    del self._profiles[sid]
+            if observation is not None:
+                observation.speaker_id = 0
+            turn_idx = self._turn_index.get(key)
+            if turn_idx is not None and 0 <= turn_idx < len(self._turns):
+                turn = self._turns[turn_idx]
+                origin = int(turn.origin_speaker_id or turn.speaker_id or 0)
+                self._turns[turn_idx] = TurnObservation(
+                    turn.key, 0, turn.vector, turn.duration_ms, turn.learnable, turn.route, origin,
+                )
+            self._remember_peak_locked()
 
     def apply_reassignments(
         self,
@@ -572,6 +640,7 @@ class MeetingSpeakerSession(SpeakerSession):
                     resolved_keys.add(key)
                 if new_sid != cur_sid:
                     changed += 1
+                    origin = int(turn.origin_speaker_id or cur_sid or 0)
                     turn = TurnObservation(
                         key,
                         new_sid,
@@ -579,6 +648,17 @@ class MeetingSpeakerSession(SpeakerSession):
                         turn.duration_ms,
                         turn.learnable,
                         turn.route,
+                        origin if origin > 0 else new_sid,
+                    )
+                elif int(turn.origin_speaker_id or 0) <= 0 and cur_sid > 0:
+                    turn = TurnObservation(
+                        key,
+                        cur_sid,
+                        turn.vector,
+                        turn.duration_ms,
+                        turn.learnable,
+                        turn.route,
+                        cur_sid,
                     )
                 new_turns.append(turn)
 
@@ -642,5 +722,45 @@ class MeetingSpeakerSession(SpeakerSession):
             for sid, old_prof in preserved_protected.items():
                 if sid not in rebuilt:
                     rebuilt[sid] = old_prof
+            self._restore_merged_origin_profiles(rebuilt, prev_confirmed)
             self._profiles = rebuilt
+            self._remember_peak_locked()
             return changed
+
+    def _restore_merged_origin_profiles(
+        self,
+        rebuilt: dict[int, _Profile],
+        prev_confirmed: set[int],
+    ) -> None:
+        """Keep a pure profile for a voice whose turns were relabelled onto someone else.
+
+        The assigned id can change during a live merge, but the original
+        observations stay addressable so a later turn and the final clustering
+        can split that voice back out instead of matching one mixed centroid.
+        """
+        grouped: dict[int, list[TurnObservation]] = {}
+        for turn in self._turns:
+            origin = int(turn.origin_speaker_id or 0)
+            if origin <= 0 or origin == int(turn.speaker_id):
+                continue
+            if turn.vector is None or not (turn.learnable or int(turn.key) in prev_confirmed):
+                continue
+            grouped.setdefault(origin, []).append(turn)
+        for origin, turns in grouped.items():
+            if origin in rebuilt:
+                continue
+            profile = _Profile(origin, turns[0].route)
+            crossed = False
+            for turn in turns:
+                route = str(turn.route or "")
+                if not profile.route and route and not crossed:
+                    profile.route = route
+                elif profile.route and route and profile.route != route:
+                    if int(turn.key) in prev_confirmed:
+                        profile.route = ""
+                        crossed = True
+                    else:
+                        continue
+                profile.add(int(turn.key), turn.vector, confirmed=int(turn.key) in prev_confirmed)
+            if profile.samples:
+                rebuilt[origin] = profile

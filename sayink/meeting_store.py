@@ -794,8 +794,9 @@ class MeetingStore:
                 INSERT INTO history (
                   session_id, seq, created_at, raw_text, polished_text,
                   source, duration_ms, target_app, trigger_mode, model,
-                  speaker_id, speaker_route, captured_at, corrected_text, speaker_locked
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
+                  speaker_review
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -814,6 +815,7 @@ class MeetingStore:
                         int(seg.captured_at or 0),
                         seg.corrected_text or "",
                         int(seg.speaker_locked),
+                        seg.speaker_review or "",
                     )
                     for new_seq, seg in enumerate(segments)
                 ],
@@ -985,14 +987,15 @@ class MeetingStore:
                     record.id, seq, started + seq, str(turn.text).strip(), "", MEDIA_SOURCE,
                     int(turn.duration_ms or 0), "", MEETING_TRIGGER_MODE, model_id,
                     int(turn.speaker_id), "", started + int(turn.offset_ms),
+                    str(getattr(turn, "review", "") or ""),
                 ))
             conn.executemany(
                 """
                 INSERT INTO history (
                   session_id, seq, created_at, raw_text, polished_text,
                   source, duration_ms, target_app, trigger_mode, model,
-                  speaker_id, speaker_route, captured_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  speaker_id, speaker_route, captured_at, speaker_review
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
@@ -1303,6 +1306,7 @@ class MeetingStore:
         assignments: dict[int, int],
         *,
         locked: bool = False,
+        mark_review: str = "",
     ) -> int:
         """Apply an end-of-meeting re-assignment ``{seq: speaker_id}``.
 
@@ -1312,6 +1316,7 @@ class MeetingStore:
             ticket = self._history.relabel_session_segments(
                 meeting_id, assignments, trigger_mode=MEETING_TRIGGER_MODE,
                 failure_notice=MEETING_WRITE_FAILED_NOTICE,
+                mark_review=mark_review,
             )
             return self._record_ticket(ticket)
         if not assignments or not meeting_id:
@@ -1534,7 +1539,7 @@ class MeetingStore:
         """Lock one already-transcribed segment to the user's chosen speaker."""
         def _update(conn: sqlite3.Connection) -> None:
             changed = conn.execute(
-                "UPDATE history SET speaker_id = ?, speaker_locked = 1 "
+                "UPDATE history SET speaker_id = ?, speaker_locked = 1, speaker_review = '' "
                 "WHERE session_id = ? AND seq = ? AND trigger_mode = ? "
                 "AND (speaker_id != ? OR speaker_locked = 0) "
                 "AND EXISTS (SELECT 1 FROM meetings WHERE id = ? AND status IN (?, ?, ?))",
@@ -1551,6 +1556,60 @@ class MeetingStore:
                     "WHERE meeting_id = ?",
                     (meeting_id,),
                 )
+
+        self._write(_update)
+
+    def restore_segment_speaker(self, meeting_id: str, seq: int) -> None:
+        """Return one segment to 待确认 so a later pass can assign it again."""
+        def _update(conn: sqlite3.Connection) -> None:
+            changed = conn.execute(
+                "UPDATE history SET speaker_id = 0, speaker_locked = 0, speaker_review = '' "
+                "WHERE session_id = ? AND seq = ? AND trigger_mode = ? "
+                "AND (speaker_id != 0 OR speaker_locked != 0) "
+                "AND EXISTS (SELECT 1 FROM meetings WHERE id = ? AND status IN (?, ?, ?))",
+                (meeting_id, int(seq), MEETING_TRIGGER_MODE,
+                 meeting_id, STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED),
+            )
+            if changed.rowcount:
+                conn.execute(
+                    "UPDATE meeting_notes SET transcript_changed = 1 "
+                    "WHERE meeting_id = ?",
+                    (meeting_id,),
+                )
+
+        self._write(_update)
+
+    def confirm_segment_speaker_lock(self, meeting_id: str, seq: int) -> None:
+        """Lock the current speaker without renumbering or marking the minutes stale."""
+        def _update(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE history SET speaker_locked = 1, speaker_review = '' "
+                "WHERE session_id = ? AND seq = ? AND trigger_mode = ? AND speaker_id > 0 "
+                "AND EXISTS (SELECT 1 FROM meetings WHERE id = ? AND status IN (?, ?, ?))",
+                (meeting_id, int(seq), MEETING_TRIGGER_MODE,
+                 meeting_id, STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED),
+            )
+
+        self._write(_update)
+
+    def write_segment_speaker_state(
+        self,
+        meeting_id: str,
+        seq: int,
+        speaker_id: int,
+        locked: bool,
+        review: str = "",
+    ) -> None:
+        """Restore a segment's speaker fields after the user undoes a correction."""
+        def _update(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE history SET speaker_id = ?, speaker_locked = ?, speaker_review = ? "
+                "WHERE session_id = ? AND seq = ? AND trigger_mode = ? "
+                "AND EXISTS (SELECT 1 FROM meetings WHERE id = ? AND status IN (?, ?, ?))",
+                (int(speaker_id), 1 if locked else 0, str(review or ""),
+                 meeting_id, int(seq), MEETING_TRIGGER_MODE,
+                 meeting_id, STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED),
+            )
 
         self._write(_update)
 
@@ -2165,7 +2224,8 @@ class MeetingStore:
                 """
                 SELECT session_id, seq, created_at, raw_text, polished_text,
                        source, duration_ms, target_app, trigger_mode, model,
-                       speaker_id, speaker_route, captured_at, corrected_text, speaker_locked
+                       speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
+                       speaker_review
                 FROM history
                 WHERE session_id = ? AND trigger_mode = ?
                 ORDER BY seq ASC
@@ -2182,7 +2242,8 @@ class MeetingStore:
                 """
                 SELECT session_id, seq, created_at, raw_text, polished_text,
                        source, duration_ms, target_app, trigger_mode, model,
-                       speaker_id, speaker_route, captured_at, corrected_text, speaker_locked
+                       speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
+                       speaker_review
                 FROM history
                 WHERE session_id = ? AND seq = ? AND trigger_mode = ?
                 LIMIT 1

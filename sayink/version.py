@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 
-__version__ = "3.0.15"
+__version__ = "3.0.16"
 
 
 def file_version_quad() -> str:

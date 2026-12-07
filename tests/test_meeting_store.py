@@ -262,6 +262,20 @@ class TestHistoryHooks:
         assert [s.speaker_id for s in history.get_session_segments("d1")] == [1, 1, 2]
         assert [s.speaker_id for s in history.get_session_segments("d2")] == [2]
 
+    def test_live_relabel_marks_the_changed_row_once(self, history):
+        history.enqueue(_seg("d1", 0, "a", created_at=1, meeting=False, speaker_id=1))
+        history.enqueue(_seg("d1", 1, "b", created_at=2, meeting=False, speaker_id=2))
+        history.flush(timeout=2.0)
+        history.relabel_session_segments("d1", {0: 1, 1: 1}, mark_review="adjusted")
+        history.flush(timeout=2.0)
+        rows = history.get_session_segments("d1")
+        assert rows[0].speaker_review == ""
+        assert rows[1].speaker_id == 1 and rows[1].speaker_review == "adjusted"
+        history.relabel_session_segments("d1", {1: 3}, mark_review="adjusted")
+        history.flush(timeout=2.0)
+        again = history.get_session_segments("d1")
+        assert again[1].speaker_id == 3 and again[1].speaker_review == "adjusted"
+
     def test_set_segment_speakers_respects_locks_and_meeting_rows_only(self, history, meetings):
         meeting = meetings.create_meeting()
         for seq, sid in enumerate((1, 2, 1, 2)):

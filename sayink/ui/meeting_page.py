@@ -194,6 +194,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._templates_snapshot: object = None
         self._pending_media_import_path = ""
         self._failed_media_path = ""
+        self._failed_media_options: dict = {}
         self._import_owns_detail = False
         self._media_cancel_pending = False
         self._media_import_started = 0.0
@@ -208,6 +209,8 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._transcript_sequences: list[int] = []
         self._corrected_sequences: set[int] = set()
         self._speaker_locked_sequences: set[int] = set()
+        self._speaker_review: dict[int, str] = {}
+        self._speaker_undo: tuple | None = None
         self._transcript_editable = False
         self._citation_return: tuple[str, int] | None = None
         self._correcting_speakers = False
@@ -430,6 +433,21 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._status_label.setWordWrap(True)
         self._status_label.hide()
         status_row.addWidget(self._status_label, 1)
+        self._undo_speaker_btn = QPushButton("撤销本次更正")
+        self._undo_speaker_btn.setAccessibleName("撤销本次发言人更正")
+        self._undo_speaker_btn.clicked.connect(self._undo_speaker_correction)
+        self._undo_speaker_btn.hide()
+        status_row.addWidget(self._undo_speaker_btn)
+        self._checkpoint_keep_btn = QPushButton("仅保留已完成部分")
+        self._checkpoint_keep_btn.setAccessibleName("保留未完成导入的已识别文字")
+        self._checkpoint_keep_btn.clicked.connect(self._import_ui.keep_media_checkpoint)
+        self._checkpoint_keep_btn.hide()
+        status_row.addWidget(self._checkpoint_keep_btn)
+        self._checkpoint_resume_btn = QPushButton("继续识别")
+        self._checkpoint_resume_btn.setAccessibleName("继续上次未完成的导入")
+        self._checkpoint_resume_btn.clicked.connect(self._import_ui.resume_media_checkpoint)
+        self._checkpoint_resume_btn.hide()
+        status_row.addWidget(self._checkpoint_resume_btn)
         self._glossary_learn_btn = QPushButton("加入词典")
         self._glossary_learn_btn.setAccessibleName("将改错词条加入自定义词汇")
         self._glossary_learn_btn.clicked.connect(self.accept_glossary_suggestion)
@@ -1204,6 +1222,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._refresh_impl()
 
     def _refresh_impl(self) -> None:
+        self._import_ui.sync_media_checkpoint_offer()
         self._sync_live_return_banner()
         self._reload_templates()
         self._sync_sort_button()
@@ -2161,6 +2180,9 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._transcript_sequences = [s.seq for s in segments if (s.corrected_text or s.polished_text or s.raw_text).strip()]
         self._corrected_sequences = {s.seq for s in segments if s.corrected_text}
         self._speaker_locked_sequences = {s.seq for s in segments if s.speaker_locked}
+        self._speaker_review = {
+            s.seq: s.speaker_review for s in segments if str(s.speaker_review or "").strip()
+        }
         can_correct = record.status in (STATUS_ENDED, STATUS_INTERRUPTED) and not generating and bool(lines)
         self._transcript_editable = can_correct
         self._correct_speaker_btn.setEnabled(can_correct)
@@ -2429,6 +2451,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         meeting_id = self._ctrl.current_id if live else self._detail_id
         sequences = self._live_transcript_sequences if live else self._transcript_sequences
         locked = self._live_locked_sequences if live else self._speaker_locked_sequences
+        reviews = self._live_speaker_review if live else self._speaker_review
         correcting = self._live_correcting_speakers if live else self._correcting_speakers
         auto_names = {
             s.speaker_id for s in self._store.get_speakers(meeting_id)
@@ -2451,6 +2474,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             show_times=show_times,
             label_unknown=label_unknown,
             playable=playable,
+            review_by_seq=reviews,
         )
         rec = self._ctrl.current if live else (self._store.get_meeting(meeting_id) if meeting_id else None)
         gap_fn = getattr(self._ctrl, "asr_gap_lines", None)
@@ -3536,42 +3560,13 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._render_detail()
 
     def _prompt_segment_speaker(self, seq: int, *, meeting_id: str | None = None) -> None:
-        meeting_id = meeting_id or self._detail_id
-        record = self._store.get_meeting(meeting_id) if meeting_id else None
-        if record is None or self._ctrl.generating_for == record.id:
-            return
-        live = record.status == STATUS_LIVE
-        if live and (self._ctrl.current_id != record.id or self._ctrl.state is MeetingState.DRAINING):
-            return
-        get_seg = getattr(self._store, "get_segment", None)
-        speaker_ids_fn = getattr(self._store, "speaker_ids_in_segments", None)
-        if callable(get_seg) and callable(speaker_ids_fn):
-            segment = get_seg(record.id, seq)
-            if segment is None:
-                return
-            raw_ids = speaker_ids_fn(record.id)
-        else:
-            segments = self._store.get_segments(record.id)
-            segment = next((s for s in segments if s.seq == seq), None)
-            if segment is None:
-                return
-            raw_ids = {s.speaker_id for s in segments}
-        names = self._ctrl.speaker_names(record.id)
-        ids = sorted({int(sid) for sid in raw_ids if sid and int(sid) > 0})
-        choices = [(sid, f"{names[sid]} · 说话人{sid}" if sid in names else f"说话人{sid}") for sid in ids]
-        choices.append((None, "新增说话人" if live else "新增说话人（仅本段）"))
+        self._live_ui.prompt_segment_speaker(seq, meeting_id=meeting_id)
 
-        def save(speaker_id):
-            if live and (self._ctrl.current_id != record.id or self._ctrl.state is MeetingState.DRAINING):
-                return False
-            return self._ctrl.correct_segment_speaker(record.id, seq, speaker_id)
+    def _remember_speaker_undo(self, meeting_id: str, seq: int, before: tuple) -> None:
+        self._live_ui.remember_speaker_undo(meeting_id, seq, before)
 
-        dialog = _SegmentSpeakerDialog(segment, choices, self, save_speaker=save, live=live)
-        with _quiet_tooltips(self):
-            accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        if accepted:
-            self._speaker_edit_status(record.id, "已更正这一段的发言人，人工更正会保留。" if live else
-                                      "已更正这一段的发言人；请核对纪要中的相关归属。", transient=True)
+    def _undo_speaker_correction(self) -> None:
+        self._live_ui.undo_speaker_correction()
 
     def _prompt_rename_speaker(self, speaker_id: int, *, meeting_id: str | None = None) -> None:
         meeting_id = meeting_id or self._detail_id

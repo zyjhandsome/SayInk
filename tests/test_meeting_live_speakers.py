@@ -214,11 +214,10 @@ def test_unknown_turn_can_be_corrected_without_becoming_speaker_one_by_default(l
     assert "说话人待确认：好的" in controller.export_transcript_markdown(record.id)
 
     def choose(dialog):
-        assert dialog.speaker_combo.findData(0) == -1
-        assert dialog.speaker_combo.currentIndex() == -1
+        assert dialog.speaker_combo.findData(0) >= 0
+        assert dialog.speaker_combo.currentData() == 0
         dialog.save_btn.click()
-        assert dialog.result() != QDialog.DialogCode.Accepted
-        assert "请先选择" in dialog.error.text()
+        assert dialog.result() == QDialog.DialogCode.Accepted
         dialog.speaker_combo.setCurrentIndex(dialog.speaker_combo.findData(2))
         dialog.save_btn.click()
         return dialog.result()
@@ -579,3 +578,21 @@ def test_live_incremental_recluster_protects_named_speakers_and_locked_segments_
     finally:
         controller.shutdown()
         history.close(timeout=2)
+
+
+def test_a_wrong_speaker_correction_can_be_cleared_confirmed_and_undone(live_meeting):
+    page, controller, _history, record = live_meeting
+    original = controller.store.get_segment(record.id, 7)
+    assert controller.confirm_segment_speaker_lock(record.id, 7)
+    locked = controller.store.get_segment(record.id, 7)
+    assert locked.speaker_id == original.speaker_id and locked.speaker_locked
+    assert controller.revert_segment_speaker(record.id, 7, original.speaker_id, False, "")
+    restored = controller.store.get_segment(record.id, 7)
+    assert restored.speaker_id == original.speaker_id and not restored.speaker_locked
+    assert controller.correct_segment_speaker(record.id, 7, 0)
+    cleared = controller.store.get_segment(record.id, 7)
+    assert cleared.speaker_id == 0 and not cleared.speaker_locked
+    page._remember_speaker_undo(record.id, 7, (original.speaker_id, False, ""))
+    page._undo_speaker_correction()
+    back = controller.store.get_segment(record.id, 7)
+    assert back.speaker_id == original.speaker_id and not back.speaker_locked

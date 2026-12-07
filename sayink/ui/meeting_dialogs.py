@@ -180,9 +180,10 @@ class _MeetingTimeDialog(QDialog):
 
 
 class _SegmentSpeakerDialog(QDialog):
-    def __init__(self, segment, choices: list[tuple[int | None, str]], parent=None, *, save_speaker=None, live=False):
+    def __init__(self, segment, choices: list[tuple[int | None, str]], parent=None, *, save_speaker=None, confirm_speaker=None, live=False):
         super().__init__(parent)
         self._save_speaker = save_speaker
+        self._confirm_speaker = confirm_speaker
         from sayink.ui import design_tokens as tok
         from sayink.ui import settings_styles as ss
 
@@ -226,9 +227,16 @@ class _SegmentSpeakerDialog(QDialog):
         self.save_btn = QPushButton("应用更正")
         self.save_btn.setStyleSheet(ss.BTN_PRIMARY)
         self.save_btn.clicked.connect(self._save)
+        self.confirm_btn = QPushButton("确认归属")
+        self.confirm_btn.setStyleSheet(ss.BTN_GHOST_SM)
+        self.confirm_btn.setToolTip("编号不变，只把这一段标成已核对")
+        self.confirm_btn.clicked.connect(self._confirm_current)
+        self.confirm_btn.setEnabled(int(getattr(segment, "speaker_id", 0) or 0) > 0)
         buttons.addWidget(cancel)
+        buttons.addWidget(self.confirm_btn)
         buttons.addWidget(self.save_btn)
         lay.addLayout(buttons)
+        self._current_speaker_id = int(getattr(segment, "speaker_id", 0) or 0)
 
     @property
     def speaker_id(self) -> int | None:
@@ -240,8 +248,23 @@ class _SegmentSpeakerDialog(QDialog):
             self.error.setText("请先选择这一段的发言人。")
             self.error.show()
             return
+        chosen = self.speaker_id if self.speaker_id is not None else -1
+        if chosen == self._current_speaker_id:
+            self.accept()
+            return
         if self._save_speaker is not None and not self._save_speaker(self.speaker_id):
             self.error.setText("更正尚未保存，选择已保留。请重试；会议已结束或正在整理时，请关闭后重新选择。")
+            self.error.show()
+            return
+        self.accept()
+
+    def _confirm_current(self) -> None:
+        if self._current_speaker_id <= 0:
+            self.error.setText("这一段还没有发言人，请先选择或恢复待确认。")
+            self.error.show()
+            return
+        if self._confirm_speaker is not None and not self._confirm_speaker():
+            self.error.setText("确认尚未保存，请重试。")
             self.error.show()
             return
         self.accept()

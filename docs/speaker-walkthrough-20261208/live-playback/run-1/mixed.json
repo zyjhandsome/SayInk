@@ -1,0 +1,52 @@
+{
+  "source": "mixed",
+  "endpoints": [
+    "麦克风：本机麦克风 (适用于数字麦克风的英特尔® 智音技术)",
+    "电脑声音：扬声器 (Audio Device) [Loopback]"
+  ],
+  "routes": [
+    "microphone",
+    "system"
+  ],
+  "frames": 380,
+  "status": "ended",
+  "names": {
+    "1": "张三"
+  },
+  "levels": [
+    0.0002,
+    0.1506
+  ],
+  "warnings": [],
+  "player_errors": [],
+  "segments": [
+    {
+      "seq": 0,
+      "speaker": 1,
+      "route": "system",
+      "source": "mixed",
+      "text": "大家好，我叫张三，我负责准备下周的产品演示，我会先汇报进度。"
+    },
+    {
+      "seq": 1,
+      "speaker": 1,
+      "route": "system",
+      "source": "mixed",
+      "text": "my name is alice i will prepare the meeting notes and send everyone a copy on friday"
+    },
+    {
+      "seq": 2,
+      "speaker": 1,
+      "route": "system",
+      "source": "mixed",
+      "text": "今天我们先确认时间，再核对演示材料。我们现在开始讨论。"
+    },
+    {
+      "seq": 3,
+      "speaker": 1,
+      "route": "system",
+      "source": "mixed",
+      "text": "Thank you for the update. I will send the final document tomorrow afternoon."
+    }
+  ]
+}

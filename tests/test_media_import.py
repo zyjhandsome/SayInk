@@ -11,7 +11,7 @@ import pytest
 
 import numpy as np
 from PyQt6.QtCore import QCoreApplication
-from PyQt6.QtWidgets import QFileDialog, QPushButton
+from PyQt6.QtWidgets import QDialog, QPushButton
 
 from sayink.audio_utils import TARGET_SAMPLE_RATE
 from sayink.history_store import HistoryStore, SegmentRecord
@@ -265,7 +265,17 @@ def test_meeting_page_imports_a_file_and_cancel_keeps_the_partial_transcript(con
             return RecognitionResult((MediaTurn(1, 0, 800, "已经听到"),), cancelled=True)
 
         controller.set_media_runner(runner)
-        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(source), ""))
+        from sayink.ui.media_import_dialog import MediaImportDialog
+
+        class _Accept(MediaImportDialog):
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr("sayink.ui.meeting_import_controller.MediaImportDialog", _Accept)
+        monkeypatch.setattr(
+            "sayink.ui.meeting_page.QFileDialog.getOpenFileNames",
+            lambda *args, **kwargs: ([str(source)], ""),
+        )
         previous = controller.store.create_meeting(title="上一场")
         controller.store.end_meeting(previous.id, ended_at=previous.started_at + 1000)
         history.enqueue(SegmentRecord(
@@ -901,3 +911,92 @@ def test_batch_media_import_reuses_dedicated_recognizer_until_queue_drains(tmp_p
             assert app._cached_media_import_recognizer is None  # Released immediately when queue drained!
         finally:
             resident.deleteLater()
+
+
+def test_checkpoint_keeps_finished_lines_after_a_crash(config, tmp_path):
+    controller, history = _controller(config, tmp_path)
+    controller.save_media_checkpoint({
+        "path": str(tmp_path / "clip.wav"),
+        "title": "中断的导入",
+        "options": {"language": "zh", "started_at": 1_700_000_000_000},
+        "queue": [{"path": str(tmp_path / "next.wav"), "title": "下一个"}],
+        "turns": [
+            {"text": "已经听到", "offset_ms": 0, "duration_ms": 6300, "speaker_id": 1, "review": ""},
+        ],
+        "audio_ms": 6300,
+    })
+    controller.shutdown()
+    history.close(timeout=2)
+    reopened, history2 = _controller(config, tmp_path)
+    try:
+        assert reopened.pending_media_checkpoint["title"] == "中断的导入"
+        assert reopened.pending_media_checkpoint["queue"][0]["title"] == "下一个"
+        record = reopened.keep_media_checkpoint()
+        assert record is not None and record.title == "中断的导入"
+        assert reopened.pending_media_checkpoint is None
+        segments = reopened.store.get_segments(record.id)
+        assert segments[0].raw_text == "已经听到"
+        assert segments[0].speaker_id == 1
+    finally:
+        reopened.shutdown()
+        history2.close(timeout=2)
+
+
+def test_import_button_opens_the_confirm_card(config, tmp_path, monkeypatch):
+    """The button path must not skip the card just because getOpenFileName is unbound."""
+    controller, history = _controller(config, tmp_path)
+    page = MeetingPage(config, controller)
+    try:
+        source = tmp_path / "clip.wav"
+        source.write_bytes(b"RIFF")
+        opened: list[str] = []
+
+        from sayink.ui.media_import_dialog import MediaImportDialog
+
+        class _Spy(MediaImportDialog):
+            def exec(self):
+                opened.append(self._speaker_hint.text())
+                return QDialog.DialogCode.Rejected
+
+        monkeypatch.setattr("sayink.ui.meeting_import_controller.MediaImportDialog", _Spy)
+        monkeypatch.setattr(
+            "sayink.ui.meeting_page.QFileDialog.getOpenFileNames",
+            lambda *args, **kwargs: ([str(source)], ""),
+        )
+        button = next(item for item in page.findChildren(QPushButton) if item.accessibleName() == "导入音视频")
+        button.click()
+        assert opened and "说话人" in opened[0]
+        assert controller.importing_media is False
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_retry_dialog_keeps_the_previous_import_options(tmp_path, qapp):
+    from sayink.ui.media_import_dialog import MediaImportDialog
+
+    source = tmp_path / "clip.wav"
+    source.write_bytes(b"RIFF")
+    dialog = MediaImportDialog(
+        [source],
+        preset={
+            "title": "周会",
+            "language": "en",
+            "model_id": "not-installed",
+            "started_at": 1_700_000_000_000,
+        },
+    )
+    try:
+        assert dialog._title_edit.text() == "周会"
+        assert dialog.selected_language() == "en"
+        assert dialog.selected_model_id() == "not-installed"
+        assert dialog.time_mode() == "keep:1700000000000"
+        assert "说话人" in dialog._speaker_hint.text()
+        request = dialog.import_requests()[0]
+        assert request[1] == "周会"
+        assert request[2]["language"] == "en"
+        assert request[2]["model_id"] == "not-installed"
+        assert request[2]["started_at"] == 1_700_000_000_000
+    finally:
+        dialog.deleteLater()

@@ -193,6 +193,34 @@ class TestReassignTurns:
         turns = [_turn(0, 5, A), _turn(1, 7, B), _turn(2, 8, C)]
         assert reassign_turns(turns, threshold=0.6, max_speakers=1, protected_ids={5, 7, 8}) == {0: 5, 1: 7, 2: 8}
 
+    def test_live_recluster_keeps_a_short_second_voice_unless_they_match_at_threshold(self):
+        # A has two turns (~16s) and B has one (~6.3s). Cosine is ~0.31, just
+        # above DISTINCT_VOICE_SIMILARITY, so a non-live fold absorbs B.
+        # A live meeting must keep the online split unless the voices reach
+        # the cluster threshold (0.6). The same person split across numbers
+        # at cosine >= 0.6 still folds.
+        b_voice = _unit(0.31, (1.0 - 0.31 ** 2) ** 0.5, 0, 0)
+        short = [
+            _turn(0, 1, A, 8.0),
+            _turn(1, 2, b_voice, 6.3),
+            _turn(2, 1, A, 7.8),
+        ]
+        assert float(A @ b_voice) == pytest.approx(0.31, abs=1e-4)
+        folded = reassign_turns(short, threshold=0.6)
+        assert folded[0] == folded[1] == folded[2]
+        kept = reassign_turns(short, threshold=0.6, live=True)
+        assert kept[0] == kept[2] != kept[1]
+
+        same_person = _unit(0.8, 0.6, 0, 0)
+        assert float(A @ same_person) >= 0.6
+        split = [
+            _turn(0, 1, A, 8.0),
+            _turn(1, 2, same_person, 6.0),
+            _turn(2, 1, A2, 8.0),
+        ]
+        merged = reassign_turns(split, threshold=0.6, live=True)
+        assert len(set(merged.values())) == 1
+
 
 class TestFinalAssignments:
     def _session(self, speaker_count):
@@ -211,6 +239,22 @@ class TestFinalAssignments:
     def test_nothing_keyed_means_nothing_to_do(self):
         assert final_assignments(SimpleNamespace(turns=[TurnObservation(-1, 1, A)], speaker_count=1), 0.6) == {}
         assert final_assignments(SimpleNamespace(speaker_count=2), 0.6) == {}
+
+    def test_a_collapsed_profile_count_does_not_cap_a_meeting_that_heard_two_voices(self):
+        b_voice = _unit(0.31, (1.0 - 0.31 ** 2) ** 0.5, 0, 0)
+        turns = [
+            _turn(0, 1, A, 8.0),
+            _turn(1, 1, b_voice, 6.3),
+            _turn(2, 1, A, 7.8),
+            _turn(3, 1, b_voice, 6.3),
+        ]
+        collapsed = final_assignments(SimpleNamespace(turns=turns, speaker_count=1), 0.6)
+        assert set(collapsed.values()) == {1}
+        recovered = final_assignments(
+            SimpleNamespace(turns=turns, speaker_count=1, peak_speaker_count=2),
+            0.6,
+        )
+        assert recovered[0] == recovered[2] != recovered[1] == recovered[3]
 
 
 class TestSessionTurns:

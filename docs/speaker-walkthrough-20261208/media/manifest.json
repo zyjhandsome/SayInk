@@ -1,0 +1,28 @@
+{
+  "clips": [
+    {
+      "start_ms": 0,
+      "speaker": "A",
+      "audio": "turn0.wav",
+      "case": "alternating"
+    },
+    {
+      "start_ms": 12000,
+      "speaker": "B",
+      "audio": "turn1.wav",
+      "case": "alternating"
+    },
+    {
+      "start_ms": 24000,
+      "speaker": "A",
+      "audio": "turn2.wav",
+      "case": "alternating"
+    },
+    {
+      "start_ms": 36000,
+      "speaker": "B",
+      "audio": "turn3.wav",
+      "case": "alternating"
+    }
+  ]
+}

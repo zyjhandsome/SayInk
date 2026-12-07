@@ -41,6 +41,7 @@ class MediaTurn:
     offset_ms: int
     duration_ms: int
     text: str
+    review: str = ""
 
 
 @dataclass(frozen=True)
@@ -350,6 +351,7 @@ def _append_decoded_turns(
         start = int(chunk.start) + int(turn.start)
         stop = int(chunk.start) + int(turn.stop)
         speaker = 0
+        learnable = bool(getattr(turn, "learnable", False))
         if assign is not None:
             speaker = int(
                 assign(
@@ -357,15 +359,17 @@ def _append_decoded_turns(
                     start_ms=start // _SAMPLES_PER_MS,
                     end_ms=max(start, stop) // _SAMPLES_PER_MS,
                     sample_key=len(rows),
-                    learnable=bool(getattr(turn, "learnable", False)),
+                    learnable=learnable,
                 )
             )
+        review = "unlearnable" if speaker > 0 and not learnable else ""
         rows.append(
             MediaTurn(
                 speaker,
                 start // _SAMPLES_PER_MS,
                 max(0, (stop - start) // _SAMPLES_PER_MS),
                 text,
+                review,
             )
         )
 
@@ -380,6 +384,7 @@ def recognize_with_session(
     finalize=None,
     progress=None,
     preview=None,
+    checkpoint=None,
 ) -> RecognitionResult:
     """Recognize ready-cut or streamed chunks. ``cancel`` is checked before each chunk.
 
@@ -425,6 +430,8 @@ def recognize_with_session(
             progress(index, total if total is not None else index)
         if preview is not None and rows:
             preview(_preview_lines(rows))
+        if checkpoint is not None and rows:
+            checkpoint(rows, int(getattr(chunk, "stop", 0)))
         if cancel():
             mapping = _mapping(session, threshold, rows, finalize, default_finalize)
             return RecognitionResult(_apply_final_speakers(rows, mapping), True)
@@ -791,6 +798,7 @@ def recognize_file(
     progress_cb: Callable[[int, str], None] | None = None,
     preview_cb: Callable[[str], None] | None = None,
     timeline_cb: Callable[[ImportProgressSample], None] | None = None,
+    checkpoint_cb: Callable | None = None,
     speaker_model_enabled: bool = True,
     speaker_activity_enabled: bool = False,
     activity_path: str | Path | None | object = _UNSET,
@@ -926,6 +934,7 @@ def recognize_file(
             cancel=cancel,
             preview=preview_cb,
             finalize=_finalize_speakers,
+            checkpoint=checkpoint_cb,
         )
         final_audio_ms = source_stream.audio_ms
 

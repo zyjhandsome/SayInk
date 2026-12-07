@@ -13,6 +13,7 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -40,7 +41,8 @@ from sayink.minutes_prompts import format_timestamp, transcript_lines
 from sayink.recognition_settings import ADVANCED_RECOGNITION_PATH, audio_source
 from sayink.speech_recognizer import DEFAULT_MODEL_ID, MODEL_REGISTRY
 from sayink.ui.flow_layout import PairedToolBar
-from sayink.ui.meeting_dialogs import _quiet_tooltips, _style_dialog_box
+from sayink.meeting_store import STATUS_LIVE
+from sayink.ui.meeting_dialogs import _SegmentSpeakerDialog, _quiet_tooltips, _style_dialog_box
 from sayink.ui.meeting_player import _CleanComboBox, _LevelMeterBar
 from sayink.ui.meeting_views import _CompactTextBrowser, _TranscriptView, find_in_reading_view
 _SOURCE_LABELS = tuple((key, input_source_label(key)) for key in ("mixed", "microphone", "system"))
@@ -306,7 +308,12 @@ class MeetingLiveController:
         h._live_speaker_feedback.setTextFormat(Qt.TextFormat.PlainText)
         h._live_speaker_feedback.setWordWrap(True)
         h._live_speaker_feedback.hide()
+        h._live_undo_speaker_btn = QPushButton("撤销本次更正")
+        h._live_undo_speaker_btn.setAccessibleName("撤销本次发言人更正")
+        h._live_undo_speaker_btn.clicked.connect(h._undo_speaker_correction)
+        h._live_undo_speaker_btn.hide()
         lay.addWidget(h._live_speaker_feedback)
+        lay.addWidget(h._live_undo_speaker_btn)
 
     def build_live(self) -> QWidget:
         h = self._host
@@ -1089,27 +1096,7 @@ class MeetingLiveController:
         segments = h._store.get_segments(meeting_id)
         names = h._ctrl.speaker_names(meeting_id)
         prev_seg_count = h._drafts.live_segment_count
-        h._live_transcript_sequences = [
-            s.seq for s in segments if (s.corrected_text or s.polished_text or s.raw_text).strip()
-        ]
-        cur_seg_count = len(h._live_transcript_sequences)
-        h._live_locked_sequences = {s.seq for s in segments if s.speaker_locked}
-        editable = bool(h._live_transcript_sequences) and h._ctrl.state in (
-            MeetingState.LIVE,
-            MeetingState.PAUSED,
-        )
-        h._live_speaker_btn.setEnabled(editable)
-        h._live_correct_speaker_btn.setEnabled(editable)
-        h._live_correcting_speakers = h._live_correcting_speakers and editable
-        h._live_correct_speaker_btn.blockSignals(True)
-        h._live_correct_speaker_btn.setChecked(h._live_correcting_speakers)
-        h._live_correct_speaker_btn.blockSignals(False)
-        h._live_correct_speaker_btn.setText("完成纠正" if h._live_correcting_speakers else "纠正发言人")
-        h._live_speaker_hint.setText(
-            "点击目标段落旁的「更正」修改归属，人工更正会保留。"
-            if h._live_correcting_speakers
-            else "移到已出现的段落上可改文字；点击姓名可命名。还在识别的这一句要等落段后才能改。"
-        )
+        cur_seg_count = self._sync_live_correction_controls(segments)
         bar = h._live_transcript.verticalScrollBar()
         cursor = h._live_transcript.textCursor()
         position, anchor = cursor.position(), cursor.anchor()
@@ -1241,6 +1228,135 @@ class MeetingLiveController:
             box.exec()
         if box.clickedButton() == skip:
             h.skip_drain_requested.emit()
+
+    def _sync_live_correction_controls(self, segments) -> int:
+        h = self._host
+        h._live_transcript_sequences = [
+            s.seq for s in segments if (s.corrected_text or s.polished_text or s.raw_text).strip()
+        ]
+        h._live_locked_sequences = {s.seq for s in segments if s.speaker_locked}
+        h._live_speaker_review = {
+            s.seq: s.speaker_review for s in segments if str(getattr(s, "speaker_review", "") or "").strip()
+        }
+        editable = bool(h._live_transcript_sequences) and h._ctrl.state in (
+            MeetingState.LIVE,
+            MeetingState.PAUSED,
+        )
+        h._live_speaker_btn.setEnabled(editable)
+        h._live_correct_speaker_btn.setEnabled(editable)
+        h._live_correcting_speakers = h._live_correcting_speakers and editable
+        h._live_correct_speaker_btn.blockSignals(True)
+        h._live_correct_speaker_btn.setChecked(h._live_correcting_speakers)
+        h._live_correct_speaker_btn.blockSignals(False)
+        h._live_correct_speaker_btn.setText("完成纠正" if h._live_correcting_speakers else "纠正发言人")
+        h._live_speaker_hint.setText(
+            "点击目标段落旁的「更正」修改归属，人工更正会保留。"
+            if h._live_correcting_speakers
+            else "移到已出现的段落上可改文字；点击姓名可命名。还在识别的这一句要等落段后才能改。"
+        )
+        return len(h._live_transcript_sequences)
+
+    def remember_speaker_undo(self, meeting_id: str, seq: int, before: tuple) -> None:
+        h = self._host
+        h._speaker_undo = (meeting_id, int(seq), int(before[0]), bool(before[1]), str(before[2] or ""))
+        if hasattr(h, "_undo_speaker_btn"):
+            h._undo_speaker_btn.show()
+        if hasattr(h, "_live_undo_speaker_btn"):
+            h._live_undo_speaker_btn.show()
+
+    def undo_speaker_correction(self) -> None:
+        h = self._host
+        saved = h._speaker_undo
+        if not saved:
+            return
+        meeting_id, seq, speaker_id, locked, review = saved
+        if not h._ctrl.revert_segment_speaker(meeting_id, seq, speaker_id, locked, review):
+            h._speaker_edit_status(meeting_id, "撤销没有写回，请再试一次。")
+            return
+        h._speaker_undo = None
+        if hasattr(h, "_undo_speaker_btn"):
+            h._undo_speaker_btn.hide()
+        if hasattr(h, "_live_undo_speaker_btn"):
+            h._live_undo_speaker_btn.hide()
+        h._speaker_edit_status(meeting_id, "已撤销这次发言人更正。", transient=True)
+
+    def prompt_segment_speaker(self, seq: int, *, meeting_id: str | None = None) -> None:
+        h = self._host
+        meeting_id = meeting_id or h._detail_id
+        record = h._store.get_meeting(meeting_id) if meeting_id else None
+        if record is None or h._ctrl.generating_for == record.id:
+            return
+        live = record.status == STATUS_LIVE
+        if live and (h._ctrl.current_id != record.id or h._ctrl.state is MeetingState.DRAINING):
+            return
+        segment, raw_ids = self._segment_and_speaker_ids(record.id, seq)
+        if segment is None:
+            return
+        names = h._ctrl.speaker_names(record.id)
+        choices = self._speaker_choices(record.id, raw_ids, names, live=live)
+        before = (int(segment.speaker_id), bool(segment.speaker_locked), str(segment.speaker_review or ""))
+        dialog = _SegmentSpeakerDialog(
+            segment,
+            choices,
+            h,
+            save_speaker=lambda speaker_id: self._save_segment_speaker(record.id, seq, speaker_id, before, live=live),
+            confirm_speaker=lambda: self._confirm_segment_speaker(record.id, seq, before, live=live),
+            live=live,
+        )
+        with _quiet_tooltips(h):
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if not accepted:
+            return
+        saved = h._store.get_segment(record.id, seq)
+        if saved is None or (int(saved.speaker_id) == before[0] and bool(saved.speaker_locked) == before[1]):
+            return
+        h._speaker_edit_status(
+            record.id,
+            "已更正这一段的发言人，人工更正会保留。" if live else "已更正这一段的发言人；请核对纪要中的相关归属。",
+            transient=True,
+        )
+
+    def _segment_and_speaker_ids(self, meeting_id: str, seq: int) -> tuple:
+        h = self._host
+        get_seg = getattr(h._store, "get_segment", None)
+        speaker_ids_fn = getattr(h._store, "speaker_ids_in_segments", None)
+        if callable(get_seg) and callable(speaker_ids_fn):
+            return get_seg(meeting_id, seq), speaker_ids_fn(meeting_id)
+        segments = h._store.get_segments(meeting_id)
+        segment = next((s for s in segments if s.seq == seq), None)
+        return segment, {s.speaker_id for s in segments}
+
+    def _speaker_choices(self, meeting_id: str, raw_ids, names: dict, *, live: bool) -> list:
+        rows = self._host._store.get_speakers(meeting_id)
+        named_ids = {
+            int(s.speaker_id) for s in rows
+            if int(s.speaker_id) > 0 and (s.display_name or (s.suggested_name and not s.name_locked))
+        }
+        ids = sorted({int(sid) for sid in raw_ids if sid and int(sid) > 0} | named_ids)
+        choices = [(sid, f"{names[sid]} · 说话人{sid}" if sid in names else f"说话人{sid}") for sid in ids]
+        choices.append((0, "恢复待确认"))
+        choices.append((None, "新增说话人" if live else "新增说话人（仅本段）"))
+        return choices
+
+    def _save_segment_speaker(self, meeting_id: str, seq: int, speaker_id, before: tuple, *, live: bool) -> bool:
+        h = self._host
+        if live and (h._ctrl.current_id != meeting_id or h._ctrl.state is MeetingState.DRAINING):
+            return False
+        if speaker_id == before[0]:
+            return True
+        ok = h._ctrl.correct_segment_speaker(meeting_id, seq, speaker_id)
+        if ok:
+            self.remember_speaker_undo(meeting_id, seq, before)
+        return bool(ok)
+
+    def _confirm_segment_speaker(self, meeting_id: str, seq: int, before: tuple, *, live: bool) -> bool:
+        h = self._host
+        if live and (h._ctrl.current_id != meeting_id or h._ctrl.state is MeetingState.DRAINING):
+            return False
+        ok = h._ctrl.confirm_segment_speaker_lock(meeting_id, seq)
+        if ok:
+            self.remember_speaker_undo(meeting_id, seq, before)
+        return bool(ok)
 
 
 __all__ = [
