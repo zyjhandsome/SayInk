@@ -1380,17 +1380,150 @@ def short_retry_audio(audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> np.n
 
 _REPEATED_ASR_UNIT = re.compile(r"(.{1,24}?)\1{7,}")
 
+# Fun-ASR-Nano / Qwen3-ASR sometimes lock onto a short filler and emit it for
+# the rest of the decode ("对，" or "那个" dozens of times). The character
+# budget in `_repetition_overflow` stays under the limit because each repeat
+# is only one or two characters, so that check never asks for another decode.
+# Eight in a row is the same bar as the phrase-loop detector. Real emphasis
+# ("对对对", "那个那个") stays below it. Only these fillers are collapsed;
+# repeated instructions, laughter and numbers are left alone.
+_FILLER_REPEAT_MIN = 8
+_ONE_CHAR_FILLERS = frozenset("对嗯啊呃哦")
+_MULTI_CHAR_FILLERS = ("那个", "这个", "就是", "然后")
+_FILLER_SEPARATORS = frozenset("，,、。！？!?；;：:….．~～·")
+
+
+def _sep_end(text: str, start: int) -> int:
+    i = start
+    limit = len(text)
+    while i < limit and (text[i].isspace() or text[i] in _FILLER_SEPARATORS):
+        i += 1
+    return i
+
+
+def _filler_at(text: str, index: int) -> str:
+    for filler in _MULTI_CHAR_FILLERS:
+        if text.startswith(filler, index):
+            return filler
+    char = text[index]
+    return char if char in _ONE_CHAR_FILLERS else ""
+
+
+def _filler_run_at(text: str, index: int) -> tuple[int, str, int, str, str] | None:
+    """A consecutive filler run starting at ``index``.
+
+    Returns ``(end, filler, count, separator, trailing_separator)``.
+    ``end`` stops before a short run's trailing punctuation so the comma in
+    「对，好的」 stays with the following words. A long run includes one
+    trailing separator so 「对，对，对，后面」 keeps the pause before 后面.
+    """
+    filler = _filler_at(text, index)
+    if not filler:
+        return None
+    limit = len(text)
+    count = 0
+    pos = index
+    separator = ""
+    last_filler_end = index
+    while pos < limit and text.startswith(filler, pos):
+        count += 1
+        last_filler_end = pos + len(filler)
+        end = _sep_end(text, last_filler_end)
+        this_sep = text[last_filler_end:end]
+        if end < limit and text.startswith(filler, end):
+            if this_sep and not separator:
+                separator = this_sep
+            pos = end
+            continue
+        trailing = this_sep if count >= _FILLER_REPEAT_MIN else ""
+        stop = end if trailing else last_filler_end
+        return stop, filler, count, separator, trailing
+    return None
+
+
+def _max_filler_repeat(text: str) -> int:
+    best = 0
+    index = 0
+    limit = len(text)
+    while index < limit:
+        run = _filler_run_at(text, index)
+        if run is None:
+            index += 1
+            continue
+        stop, _filler, count, _separator, _trailing = run
+        if count > best:
+            best = count
+        index = stop if stop > index else index + 1
+    return best
+
+
+def compress_asr_filler_loops(text: str) -> str:
+    """Shorten a stuck filler loop; keep a normal-length remnant.
+
+    One-character fillers keep three copies (「对对对」). Two-character
+    fillers keep two (「那个那个」). The punctuation between copies follows
+    the first separator the decoder actually emitted.
+    """
+    if not text or _max_filler_repeat(text) < _FILLER_REPEAT_MIN:
+        return text
+    pieces: list[str] = []
+    index = 0
+    limit = len(text)
+    changed = False
+    while index < limit:
+        run = _filler_run_at(text, index)
+        if run is None:
+            pieces.append(text[index])
+            index += 1
+            continue
+        stop, filler, count, separator, trailing = run
+        if count >= _FILLER_REPEAT_MIN:
+            keep = 3 if len(filler) == 1 else 2
+            pieces.append(separator.join([filler] * keep) + trailing)
+            changed = True
+        else:
+            pieces.append(text[index:stop])
+        index = stop if stop > index else index + 1
+    return "".join(pieces) if changed else text
+
+
+def finish_slice_texts(parts: list[str]) -> str:
+    """Join slice transcripts, then collapse a filler loop that crosses the join."""
+    if not parts:
+        return ""
+    merged = parts[0] if len(parts) == 1 else merge_slice_texts(parts)
+    return compress_asr_filler_loops(merged)
+
 
 def _repetition_overflow(text: str, samples: int, sample_rate: int) -> bool:
-    """A retry signal, never permission to delete repetitions from a transcript.
+    """Retry when text is longer than the audio can carry and a phrase loops.
 
-    Ordinary emphasis and repeated instructions fit comfortably under this
-    generous speech-character budget. A long loop alone is not enough.
+    Ordinary emphasis and repeated instructions fit under this budget. A long
+    loop alone is not enough; short filler loops use :func:`_max_filler_repeat`.
     """
     core = "".join(ch for ch in text if ch.isalnum())
     if len(core) <= 15 * samples / sample_rate + 20:
         return False
     return any(not match.group(1).isdigit() for match in _REPEATED_ASR_UNIT.finditer(core))
+
+
+def _should_retry_repetition(text: str, samples: int, sample_rate: int) -> bool:
+    if _repetition_overflow(text, samples, sample_rate):
+        return True
+    return _max_filler_repeat(text) >= _FILLER_REPEAT_MIN
+
+
+def _accept_repetition_retry(original: str, candidate: str, samples: int, sample_rate: int) -> bool:
+    """Keep a second pass only when it fits the audio and eases a filler loop."""
+    if not candidate:
+        return False
+    size = sum(ch.isalnum() for ch in candidate)
+    if size > 15 * samples / sample_rate + 20:
+        return False
+    original_run = _max_filler_repeat(original)
+    if original_run >= _FILLER_REPEAT_MIN and _max_filler_repeat(candidate) >= original_run:
+        return False
+    return True
 
 
 def prepare_quiet_asr_audio(
@@ -1471,44 +1604,49 @@ def decode_asr_slice(
         return normalize_asr_output(stream.result.text)
 
     text = decode(audio)
-    if _repetition_overflow(text, len(audio), sample_rate) and not (cancelled and cancelled()):
+    if _should_retry_repetition(text, len(audio), sample_rate) and not (cancelled and cancelled()):
         # Ask the acoustics again, with bounded shorter context, instead of
         # assuming a repeated phrase was not actually spoken. Both halves
         # cover the entire original clip, sharing only a small seam.
+        # A filler loop is collapsed before the length check so a recovered
+        # sentence with a stuck tail ("预算通过" + 对×30) can still replace it.
         middle = len(audio) // 2
         margin = min(int(sample_rate * 0.2), middle // 2)
         pieces = [audio[:middle + margin], audio[middle - margin:]]
         try:
             parts = []
+            aborted = False
             for piece in pieces:
                 if cancelled and cancelled():
-                    return text
+                    aborted = True
+                    break
                 parts.append(decode(piece))
-            candidate = merge_slice_texts(parts)
-            size = sum(ch.isalnum() for ch in candidate)
-            if candidate and size <= 15 * len(audio) / sample_rate + 20:
-                text = candidate
-                log.info("异常重复片段已用完整音频分两片重新识别")
+            if not aborted and len(parts) == len(pieces):
+                candidate = compress_asr_filler_loops(merge_slice_texts(parts))
+                if _accept_repetition_retry(text, candidate, len(audio), sample_rate):
+                    text = candidate
+                    log.info("异常重复片段已用完整音频分两片重新识别")
         except Exception as exc:
             log.warning("异常重复重识别失败，保留首次文字: %s", exc)
-    if text or not retry_empty or (cancelled is not None and cancelled()):
-        return text
-    already_boosted = quiet_speech is True or quiet_speech is None
-    if already_boosted:
-        retry_source = prepare_quiet_asr_audio(
-            audio, sample_rate, assume_speech=quiet_speech, noise_floor=seg_floor
-        )
-    else:
-        retry_source = audio
-    retry = short_retry_audio(retry_source, sample_rate)
-    if retry is None:
-        return text
-    try:
-        log.info("短句识别为空，使用保留上下文的音频重试一次")
-        return decode(retry, boost=not already_boosted)
-    except Exception as exc:
-        log.warning("短句重试失败，保留首次识别结果: %s", exc)
-        return text
+    elif not text and retry_empty and not (cancelled is not None and cancelled()):
+        already_boosted = quiet_speech is True or quiet_speech is None
+        if already_boosted:
+            retry_source = prepare_quiet_asr_audio(
+                audio, sample_rate, assume_speech=quiet_speech, noise_floor=seg_floor
+            )
+        else:
+            retry_source = audio
+        retry = short_retry_audio(retry_source, sample_rate)
+        if retry is not None:
+            try:
+                log.info("短句识别为空，使用保留上下文的音频重试一次")
+                text = decode(retry, boost=not already_boosted)
+            except Exception as exc:
+                log.warning("短句重试失败，保留首次识别结果: %s", exc)
+    collapsed = compress_asr_filler_loops(text)
+    if collapsed != text:
+        log.info("已收起识别结果里过长的口头禅重复")
+    return collapsed
 
 
 class TranscribeWorker(QThread):
@@ -1653,14 +1791,14 @@ class TranscribeWorker(QThread):
                         len(piece) / SAMPLE_RATE,
                     )
                 texts.append(self._decode_slice(piece))
-                merged = merge_slice_texts(texts)
+                merged = finish_slice_texts(texts)
                 if merged:
                     self.partial_ready.emit(merged)
 
             if self._is_cancelled():
                 return
 
-            text = merge_slice_texts(texts) if len(pieces) > 1 else (texts[0] if texts else "")
+            text = finish_slice_texts(texts)
             log.debug("识别结果长度: %d 字符", len(text))
             self.result_ready.emit(text)
 
@@ -1697,7 +1835,7 @@ class TranscribeWorker(QThread):
                 texts.append(self._decode_slice(piece))
                 covered = min(int(turn.stop), covered + int(len(piece)))
                 self._report_audio_progress(covered, len(audio))
-            text = merge_slice_texts(texts) if len(texts) > 1 else texts[0]
+            text = finish_slice_texts(texts)
             results.append(RecognizedTurn(turn.start, turn.stop, text, turn.embedding, turn.learnable))
             self._report_audio_progress(int(turn.stop), len(audio))
             preview = join_segment_texts([t.text for t in results])

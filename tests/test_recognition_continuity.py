@@ -40,13 +40,73 @@ def test_overflow_retry_uses_all_audio_and_an_acoustic_candidate():
     np.testing.assert_array_equal(rec.audio[2], audio[12800:])
 
 
-@pytest.mark.parametrize("text", ["请注意。" * 8, "对，" * 16, " ".join(["8888"] * 100)])
+@pytest.mark.parametrize("text", [
+    "请注意。" * 8, "对，" * 4, "对对对", "那个那个那个", "对不起，开始吧",
+    "对不对", "那个车，" * 6, "哈" * 30, " ".join(["8888"] * 100),
+])
 def test_realistic_repeats_and_numbers_do_not_trigger_extra_decodes(text):
     from sayink.speech_recognizer import decode_asr_slice
 
     rec = SequenceRecognizer([text])
     assert decode_asr_slice(rec, np.ones(15 * RATE, np.float32)) == text
     assert len(rec.audio) == 1
+
+
+@pytest.mark.parametrize("spoken,expected", [
+    ("对，" * 15, "对，对，对，"),
+    ("对，" * 7, "对，" * 7),
+    ("对" * 30, "对对对"),
+    ("那个" * 13, "那个那个"),
+    ("这个方案可以。" + "对，" * 12, "这个方案可以。对，对，对，"),
+    ("嗯，" * 9 + "好的", "嗯，嗯，嗯，好的"),
+    ("就是" * 8, "就是就是"),
+    ("请注意。" * 8, "请注意。" * 8),
+    ("那个车，" * 12, "那个车，" * 12),
+    ("哈" * 30, "哈" * 30),
+])
+def test_filler_loop_compression_keeps_a_short_remnant(spoken, expected):
+    from sayink.speech_recognizer import compress_asr_filler_loops
+
+    assert compress_asr_filler_loops(spoken) == expected
+    assert compress_asr_filler_loops(expected) == expected
+
+
+def test_filler_loop_retries_and_keeps_recovered_speech():
+    from sayink.speech_recognizer import decode_asr_slice
+
+    # Under the character budget (13×2 chars, 8 s), so the old length gate
+    # would have stored the loop. The halves hear the actual sentence.
+    rec = SequenceRecognizer(["那个" * 13, "我们下周", "讨论预算"])
+    assert decode_asr_slice(rec, np.ones(8 * RATE, np.float32)) == "我们下周讨论预算"
+    assert len(rec.audio) == 3
+
+
+def test_filler_loop_collapses_when_the_retry_still_loops():
+    from sayink.speech_recognizer import decode_asr_slice
+
+    loop = "对，" * 20
+    rec = SequenceRecognizer([loop, loop, loop])
+    assert decode_asr_slice(rec, np.ones(8 * RATE, np.float32)) == "对，对，对，"
+    assert len(rec.audio) == 3
+
+
+def test_filler_tail_keeps_the_sentence_when_retry_repeats_it():
+    from sayink.speech_recognizer import decode_asr_slice
+
+    spoken = "这个方案可以。" + "对，" * 12
+    # Each half still carries a loop long enough to collapse; overlap drops the
+    # duplicated tail before the remnant is shortened to three.
+    rec = SequenceRecognizer([spoken, "这个方案可以。" + "对，" * 10, "对，" * 10])
+    assert decode_asr_slice(rec, np.ones(8 * RATE, np.float32)) == "这个方案可以。对，对，对，"
+
+
+def test_joined_slices_collapse_a_filler_loop_across_the_boundary():
+    from sayink.speech_recognizer import finish_slice_texts
+
+    merged = finish_slice_texts(["我们开始。" + "对，" * 10, "对，" * 10 + "下一个议题。"])
+    assert merged.startswith("我们开始。")
+    assert merged.endswith("下一个议题。")
+    assert merged.count("对") == 3
 
 
 @pytest.mark.parametrize("retry", [["", ""], [RuntimeError("native failure")],
