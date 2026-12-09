@@ -1,7 +1,7 @@
 """Crash checkpoint for an in-progress audio/video import.
 
-The recognizer writes one snapshot after each finished chunk. A later launch
-can keep those lines or start the same file again with the same options.
+The active file, waiting requests and finished turns share one atomic snapshot.
+A later launch can keep those lines or continue recognition at the saved cursor.
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def load_checkpoint(path: Path) -> dict[str, Any] | None:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return None
-    if not isinstance(payload, dict) or not payload.get("turns"):
+    if not isinstance(payload, dict) or not payload.get("path") or not isinstance(payload.get("turns"), list):
         return None
     return payload
 

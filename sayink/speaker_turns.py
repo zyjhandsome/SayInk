@@ -74,6 +74,7 @@ class SpeakerTurn:
     stop: int
     embedding: np.ndarray
     learnable: bool
+    review: str = ""
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,7 @@ class RecognizedTurn:
     text: str
     embedding: np.ndarray
     learnable: bool
+    review: str = ""
 
 
 def analyze_turns(audio: np.ndarray, analyzer, *, cancelled=None) -> list[SpeakerTurn]:

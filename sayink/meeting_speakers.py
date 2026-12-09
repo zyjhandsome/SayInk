@@ -512,7 +512,7 @@ class MeetingSpeakerSession(SpeakerSession):
             return max(CROSS_ROUTE_MIN_SIMILARITY, self._threshold + 2 * self._margin)
         return self._threshold
 
-    def confirm(self, sample_key: int, speaker_id: int) -> bool:
+    def confirm(self, sample_key: int, speaker_id: int, *, manual: bool = True) -> bool:
         """Teach a successfully saved manual correction when evidence permits.
 
         Rebuild the original profile without this sample, so an incorrect
@@ -566,7 +566,7 @@ class MeetingSpeakerSession(SpeakerSession):
             profile = self._profiles.setdefault(speaker_id, _Profile(speaker_id, observation.route))
             if profile.route and observation.route and profile.route != observation.route:
                 profile.route = ""  # An explicit correction can link capture lanes.
-            profile.add(key, observation.vector, confirmed=True)
+            profile.add(key, observation.vector, confirmed=manual)
             self._evict_observations()
             self._next_id = max(self._next_id, speaker_id + 1)
             self._remember_peak_locked()

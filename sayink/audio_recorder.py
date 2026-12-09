@@ -385,7 +385,11 @@ class AudioRecorder(QObject):
         self._split_boundaries = {}
         self._split_targets = {}
         self._split_ready = []
-        if not self._separate_lanes_requested or {lane.endpoint.role for lane in self._lanes} != {"microphone", "system"}:
+        # In meetings the two sources must retain their own speech boundaries.
+        # Otherwise room sound can bridge the silence between two video speakers.
+        if not (self._meeting_profile or self._separate_lanes_requested):
+            return
+        if {lane.endpoint.role for lane in self._lanes} != {"microphone", "system"}:
             return
         from sayink.asr_context import BoundaryContextBuffer
         overlap_sec = 0.0 if self._boundary_requested else FORCED_CUT_OVERLAP_SEC

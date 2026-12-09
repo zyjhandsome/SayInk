@@ -48,6 +48,8 @@ def test_explicit_self_introduction(text, name):
     "张三说，我叫李四。", "Alice said, My name is Bob.",
     "可能，我叫张三。", "先假定一下，我是李明。",
     "她的邮件写着：大家好，我是张三。",
+    "她的邮件写着：各位好，初次见面，我是张三。",
+    "她的邮件写着：“各位好。初次见面，我是张三。请多关照。”",
     "他说：我是李四。",
     "我是张三，对吧？",
     "据李四说，我是王五。",
@@ -56,6 +58,10 @@ def test_explicit_self_introduction(text, name):
 ])
 def test_mentions_quotes_roles_and_uncertainty_do_not_name_a_speaker(text):
     assert infer_speaker_names(_lines((1, text))) == {}
+
+
+def test_overlap_cannot_supply_an_automatic_name():
+    assert infer_speaker_names([TranscriptLine(0, 1, "我叫张三。", review="overlap")]) == {}
 
 
 def test_address_followed_by_short_reply_and_participant_list_are_not_identity():
@@ -148,6 +154,29 @@ def _meeting(controller, history, *, template_id="general", edited=False, raw=No
         controller.store.save_user_markdown(record.id, "手写补充：说话人1负责。说话人2审核。说话人3补充。说话人11另有安排。")
     assert controller.store.flush()
     return record
+
+
+@pytest.mark.parametrize("button_text,expected", [("确认姓名", "张三"), ("驳回并恢复编号", "")])
+def test_verify_name_from_its_source(naming, config, monkeypatch, button_text, expected):
+    from PyQt6.QtWidgets import QDialog, QLabel, QPushButton
+
+    controller, history = naming
+    record = _meeting(controller, history)
+    assert controller.auto_name_speakers(record.id)
+    page = MeetingPage(config, controller)
+
+    def choose(dialog):
+        assert any("我叫张三，今天汇报。" in label.text() for label in dialog.findChildren(QLabel))
+        next(b for b in dialog.findChildren(QPushButton) if b.text() == button_text).click()
+        return dialog.result()
+
+    monkeypatch.setattr(QDialog, "exec", choose)
+    page._prompt_rename_speaker(1, meeting_id=record.id)
+    row = next(s for s in controller.store.get_speakers(record.id) if s.speaker_id == 1)
+    assert row.name_locked and row.display_name == expected
+    assert controller.auto_name_speakers(record.id)
+    assert controller.speaker_names(record.id).get(1, "") == expected
+    page.deleteLater()
 
 
 @pytest.mark.parametrize("template", BUILTIN_TEMPLATES + (get_template("custom", [{"id": "custom", "name": "自定义"}]),), ids=lambda t: t.id)

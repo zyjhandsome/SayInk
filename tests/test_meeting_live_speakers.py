@@ -596,3 +596,17 @@ def test_a_wrong_speaker_correction_can_be_cleared_confirmed_and_undone(live_mee
     page._undo_speaker_correction()
     back = controller.store.get_segment(record.id, 7)
     assert back.speaker_id == original.speaker_id and not back.speaker_locked
+
+
+def test_live_undo_restores_the_voice_for_subsequent_turns(live_meeting):
+    _, controller, history, record = live_meeting
+    vector = _unit(0, 1, 0)
+    original = controller.speakers.assign(vector, sample_key=21)
+    history.enqueue(SegmentRecord(record.id, 21, record.started_at, raw_text="继续",
+                                  speaker_id=original, trigger_mode="meeting"))
+    assert history.flush()
+    assert original != 1
+    assert controller.correct_segment_speaker(record.id, 21, 1)
+    assert controller.revert_segment_speaker(record.id, 21, original, False)
+    assert 21 not in controller.speakers.confirmed
+    assert controller.speakers.assign(vector, sample_key=22) == original

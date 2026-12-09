@@ -364,10 +364,10 @@ def _sync_materials_and_overlay(page) -> None:
     page._position_live_new_msg_btn()
 
 
-def sync_viewport_width(page, host_width: int | None = None) -> None:
+def sync_viewport_width(page, host_width: int | None = None, *, at_breakpoint: bool = False) -> None:
     if host_width is not None and host_width > 0:
         page._host_viewport_width = int(host_width)
-    if defer_while_live_resize(page, page._follow_live_resize):
+    if not at_breakpoint and defer_while_live_resize(page, page._follow_live_resize):
         return
     _sync_responsive_layout(page, host_width=host_width)
     _sync_materials_and_overlay(page)

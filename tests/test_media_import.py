@@ -94,6 +94,15 @@ def test_recognize_file_keeps_a_partial_result_and_does_not_copy_the_source(tmp_
         cancel=lambda: seen["n"] >= 1, progress=lambda _text: None,
     )
     assert result.cancelled and [turn.text for turn in result.turns] == ["第1段"]
+    resumed = recognize_file(
+        source, recognizer=Recognizer(), speaker_path=None, vad="energy", vad_path=None,
+        cancel=lambda: False, resume_checkpoint={
+            "turns": [dataclasses.asdict(result.turns[0])], "sample_stop": chunks[0].stop,
+        },
+    )
+    assert seen["n"] == 2
+    assert [t.text for t in resumed.turns] == ["第1段", "第2段"]
+    assert [t.offset_ms for t in resumed.turns] == [0, 1000]
     assert source.read_bytes() == b"original-bytes"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["talk.mp4"]
     root = Path(__file__).resolve().parents[1]
@@ -931,9 +940,16 @@ def test_checkpoint_keeps_finished_lines_after_a_crash(config, tmp_path):
     try:
         assert reopened.pending_media_checkpoint["title"] == "中断的导入"
         assert reopened.pending_media_checkpoint["queue"][0]["title"] == "下一个"
+        before = reopened.pending_media_checkpoint.copy()
+        (tmp_path / "clip.wav").touch()
+        reopened.set_media_runner(None)
+        assert reopened.resume_media_checkpoint()
+        assert reopened.pending_media_checkpoint == before
+        assert reopened._media_checkpoint_file().is_file()
         record = reopened.keep_media_checkpoint()
         assert record is not None and record.title == "中断的导入"
-        assert reopened.pending_media_checkpoint is None
+        assert reopened.pending_media_checkpoint["path"] == str(tmp_path / "next.wav")
+        assert reopened.pending_media_checkpoint["turns"] == []
         segments = reopened.store.get_segments(record.id)
         assert segments[0].raw_text == "已经听到"
         assert segments[0].speaker_id == 1

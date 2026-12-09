@@ -806,6 +806,13 @@ class MeetingImportController:
             h._last_media_preview_text = incoming
             sb.setValue(sb.maximum() if at_bottom else saved_scroll)
         visible = bool(incoming) and bool(getattr(h._ctrl, "importing_media", False))
+        checkpoint = getattr(h._ctrl, "pending_media_checkpoint", None)
+        saved_ms = checkpoint.get("audio_ms") if isinstance(checkpoint, dict) else None
+        if saved_ms is not None:
+            seconds = int(saved_ms) // 1000
+            h._import_live_caption.setText(f"已保存到 {seconds // 60:02d}:{seconds % 60:02d}，完成后可以修改文字。")
+        else:
+            h._import_live_caption.setText("已识别的文字，完成后还可以修改。")
         h._import_live.setVisible(visible)
         h._import_live_caption.setVisible(visible)
 
@@ -1001,32 +1008,38 @@ class MeetingImportController:
         if not hasattr(h, "_checkpoint_keep_btn"):
             return
         payload = getattr(h._ctrl, "pending_media_checkpoint", None) or {}
-        show = bool(payload.get("turns")) and not getattr(h._ctrl, "importing_media", False)
+        show = bool(payload.get("path")) and not getattr(h._ctrl, "importing_media", False) and not self._has_unsaved_media()
         h._checkpoint_keep_btn.setVisible(show)
         h._checkpoint_resume_btn.setVisible(show)
         if not show:
             return
-        last = payload["turns"][-1]
+        turns = payload.get("turns") or []
+        h._checkpoint_keep_btn.setText("仅保留已完成部分" if turns else "跳过此文件")
+        last = turns[-1] if turns else {}
         ms = int(last.get("offset_ms") or 0) + int(last.get("duration_ms") or 0)
         stamp = f"{ms // 60000:02d}:{(ms // 1000) % 60:02d}"
         queued = len(payload.get("queue") or [])
         extra = f"，还有 {queued} 个文件在等候" if queued else ""
-        h._set_status(f"上次导入未完成，已保存到 {stamp}{extra}。可以继续识别，或只保留已完成的文字。")
+        title = payload.get("title") or Path(payload["path"]).name
+        h._set_status(f"「{title}」导入未完成，已保存到 {stamp}{extra}。")
 
     def keep_media_checkpoint(self) -> None:
         h = self._host
+        had_turns = bool((h._ctrl.pending_media_checkpoint or {}).get("turns"))
         record = h._ctrl.keep_media_checkpoint()
         h.refresh()
         if record is not None:
             h.show_meeting(record.id)
             h._set_status("已保留中断前识别到的文字。")
+        elif had_turns:
+            h._set_status("保存未完成，已保留导入进度，可以重试。", tone="error")
 
     def resume_media_checkpoint(self) -> None:
         h = self._host
         message = h._ctrl.resume_media_checkpoint()
+        self.sync_media_checkpoint_offer()
         if message:
             h._set_status(message, tone="error")
-        self.sync_media_checkpoint_offer()
 
     def retry_failed_media(self) -> None:
         h = self._host

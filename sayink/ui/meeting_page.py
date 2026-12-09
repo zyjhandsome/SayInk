@@ -211,6 +211,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._speaker_locked_sequences: set[int] = set()
         self._speaker_review: dict[int, str] = {}
         self._speaker_undo: tuple | None = None
+        self._speaker_name_drafts: dict[tuple[str, int], str] = {}
         self._transcript_editable = False
         self._citation_return: tuple[str, int] | None = None
         self._correcting_speakers = False
@@ -867,7 +868,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._transcript_bar = PairedToolBar(spacing=8)
         self._speaker_btn = QPushButton("命名说话人")
         self._speaker_btn.setAccessibleName("为整组说话人命名")
-        self._speaker_btn.setToolTip("为同一组发言设置显示名称；名称来自手动设置，不表示已验证身份")
+        self._speaker_btn.setToolTip("查看自报姓名的依据，或为整组发言手动命名")
         self._speaker_menu = QMenu(self._speaker_btn)
         self._speaker_btn.setMenu(self._speaker_menu)
         self._transcript_bar.add_right(self._speaker_btn)
@@ -3111,9 +3112,9 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         from sayink.ui import meeting_workspace_chrome as mwc
         mwc._apply_compact_pane_visibility(self)
 
-    def sync_viewport_width(self, host_width: int | None = None) -> None:
+    def sync_viewport_width(self, host_width: int | None = None, *, at_breakpoint: bool = False) -> None:
         from sayink.ui import meeting_workspace_chrome as mwc
-        mwc.sync_viewport_width(self, host_width)
+        mwc.sync_viewport_width(self, host_width, at_breakpoint=at_breakpoint)
 
     def _sync_responsive_layout(self) -> None:
         from sayink.ui import meeting_workspace_chrome as mwc
@@ -3585,17 +3586,33 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         scope = ("这组已有发言和后续归入本组的发言都会使用该姓名；留空恢复编号。" if live else
                  "会更新这一组发言的名称和纪要中的称呼；留空恢复编号。")
         from sayink.ui.prompts import prompt_text
+        row = next((r for r in self._store.get_speakers(meeting_id) if r.speaker_id == speaker_id), None)
+        suggested = bool(row and row.suggested_name and not row.display_name and not row.name_locked)
+        if suggested:
+            from sayink.speaker_naming import infer_speaker_names
 
+            evidence: dict[int, list[str]] = {}
+            lines = transcript_lines(self._store.get_segments(meeting_id), record.started_at, prefer_polished=False)
+            infer_speaker_names(lines, evidence=evidence)
+            scope += "\n姓名来自原文自报。"
+            for source in evidence.get(speaker_id, ())[:3]:
+                scope += f"\n「{source}」"
+        key = (meeting_id, speaker_id)
         name = prompt_text(
             self, "为整组说话人命名",
             f"「说话人{speaker_id}」的显示名称\n{scope}",
-            current,
+            self._speaker_name_drafts.get(key, current),
+            suggested_name=suggested,
         )
         if name is not None:
+            self._speaker_name_drafts[key] = name
             if live and (self._ctrl.current_id != meeting_id or self._ctrl.state is MeetingState.DRAINING):
                 self._speaker_edit_status(meeting_id, "会议已结束或正在整理，姓名尚未保存，请在会后重新命名。")
                 return
-            self._rename_speaker(speaker_id, name, meeting_id=meeting_id, confirm_duplicate=True)
+            if self._rename_speaker(speaker_id, name, meeting_id=meeting_id, confirm_duplicate=True):
+                self._speaker_name_drafts.pop(key, None)
+        else:
+            self._speaker_name_drafts.pop(key, None)
 
     def _confirm_speaker_merge(self, speaker_id: int, name: str) -> bool:
         from sayink.ui.prompts import confirm_box
@@ -3620,12 +3637,12 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         *,
         meeting_id: str | None = None,
         confirm_duplicate: bool = False,
-    ) -> None:
+    ) -> bool:
         meeting_id = meeting_id or self._detail_id
         if not meeting_id:
-            return
+            return False
         if meeting_id == self._detail_id and not self._save_notes_draft():
-            return
+            return False
         name = name.strip()
         if name:
             existing_names = self._ctrl.speaker_names(meeting_id)
@@ -3635,7 +3652,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             )
             if duplicate_sids:
                 if confirm_duplicate and not self._confirm_speaker_merge(speaker_id, name):
-                    return
+                    return False
                 target_sid = duplicate_sids[0]
                 merge_fn = getattr(self._ctrl, "merge_speakers", None)
                 if callable(merge_fn):
@@ -3656,18 +3673,19 @@ class MeetingPage(MeetingPageDelegates, QWidget):
                         merged = cleared is not None and renamed is not None
                 if not merged:
                     self._speaker_edit_status(meeting_id, "姓名尚未保存，请在整理完成后重试。")
-                    return
+                    return False
                 self._speaker_edit_status(
                     meeting_id,
                     f"已将说话人{speaker_id}并入「{name}」",
                     transient=True,
                 )
-                return
+                return True
         if self._ctrl.rename_speaker(meeting_id, speaker_id, name) is None:
             self._speaker_edit_status(meeting_id, "姓名尚未保存，请在整理完成后重试。")
-            return
+            return False
         self._speaker_edit_status(meeting_id, f"已将说话人{speaker_id}改为「{name}」" if name else
                                   f"已恢复「说话人{speaker_id}」", transient=True)
+        return True
 
     def _speaker_edit_status(self, meeting_id: str, text: str, *, transient: bool = False) -> None:
         if self._stack.currentIndex() == PAGE_LIVE and self._drafts.live_meeting_id == meeting_id:

@@ -52,6 +52,28 @@ if sys.platform == "win32":
             ("lppos", _win32_ctypes.c_void_p),
         ]
 
+    class _MonitorInfo(_win32_ctypes.Structure):
+        _fields_ = [
+            ("cbSize", _win32_wintypes.DWORD),
+            ("rcMonitor", _WIN32_RECT_TYPE),
+            ("rcWork", _WIN32_RECT_TYPE),
+            ("dwFlags", _win32_wintypes.DWORD),
+        ]
+
+    def _monitor_info(hwnd, rect=None):
+        api = _win32_ctypes.windll.user32
+        if rect is None:
+            api.MonitorFromWindow.argtypes = [_win32_wintypes.HWND, _win32_wintypes.DWORD]
+            api.MonitorFromWindow.restype = _win32_wintypes.HMONITOR
+            monitor = api.MonitorFromWindow(hwnd, _MONITOR_DEFAULTTONEAREST)
+        else:
+            api.MonitorFromRect.argtypes = [_win32_ctypes.POINTER(_WIN32_RECT_TYPE), _win32_wintypes.DWORD]
+            api.MonitorFromRect.restype = _win32_wintypes.HMONITOR
+            monitor = api.MonitorFromRect(_win32_ctypes.byref(rect), _MONITOR_DEFAULTTONEAREST)
+        api.GetMonitorInfoW.argtypes = [_win32_wintypes.HMONITOR, _win32_ctypes.POINTER(_MonitorInfo)]
+        info = _MonitorInfo(cbSize=_win32_ctypes.sizeof(_MonitorInfo))
+        return info if monitor and api.GetMonitorInfoW(monitor, _win32_ctypes.byref(info)) else None
+
     class _WIN32_WINDOWPOS_TYPE(_win32_ctypes.Structure):
         _fields_ = [
             ("hwnd", _win32_wintypes.HWND),
@@ -641,8 +663,8 @@ class MainWindow(QWidget):
         self._size_grip.setFixedSize(16, 16)
         self._size_grip.setToolTip("拖动调整窗口大小")
         self._position_size_grip()
-        # The grip resizes through Qt, not the native sizing loop. Without
-        # this, every move installs a new rounded region and the corner flashes.
+        # Direct Qt grip events still need repaint deferral when a native
+        # non-client mouse drag isn't available.
         self._size_grip.installEventFilter(self)
         self._settings.runtime_status_changed.connect(self._set_runtime_status)
         self._settings.navigation_requested.connect(self.show_page)
@@ -813,6 +835,7 @@ class MainWindow(QWidget):
             self._output_label.setProperty("outputWarning", hints.output_warning)
         self._paint_status_dot()
         self._paint_output_hint()
+        self._sync_status_tooltip()
 
     def set_continuous_listening(self, active: bool) -> None:
         self._continuous_listening = bool(active)
@@ -872,10 +895,13 @@ class MainWindow(QWidget):
                 btn.setText(labels[idx])
         for lbl in (self._runtime_label, self._mode_label, self._output_label, self._shortcut_label):
             lbl.setVisible(not compact)
-        if compact:
-            self._status_dot.setToolTip(self._runtime_label.text())
-        else:
-            self._status_dot.setToolTip("")
+        self._sync_status_tooltip()
+
+    def _sync_status_tooltip(self) -> None:
+        self._status_dot.setToolTip(
+            "\n".join(self.sidebar_summary_texts().values())
+            if self.sidebar_width == tok.COMPACT_SIDEBAR_WIDTH else ""
+        )
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -893,6 +919,17 @@ class MainWindow(QWidget):
         # Rebuilding the history and meeting panes on every pixel is what makes
         # an edge drag hitch. The final size still gets one layout pass.
         if self._live_resizing:
+            old_width, width = event.oldSize().width(), event.size().width()
+            # The regular sidebar and the two frame pixels reduce the space
+            # available to the list/detail workspace before the sidebar folds.
+            thresholds = (tok.COMPACT_WINDOW_THRESHOLD,
+                          tok.SIDEBAR_WIDTH + 2 + tok.COMPACT_WORKSPACE_THRESHOLD)
+            if any(min(old_width, width) < t <= max(old_width, width) for t in thresholds):
+                self._sync_compact_sidebar(width)
+                for page in (self._history, self._meeting):
+                    sync = getattr(page, "sync_viewport_width", None)
+                    if callable(sync):
+                        sync(width, at_breakpoint=True)
             self._schedule_resize_followup()
             return
         self._follow_resize()
@@ -1099,6 +1136,33 @@ class MainWindow(QWidget):
     def _sync_max_glyph(self) -> None:
         self._max_btn.set_restore_glyph(self.isMaximized())
 
+    def showMaximized(self) -> None:
+        if not self._uses_win32_surface():
+            super().showMaximized()
+            return
+        if self.isHidden():
+            self.show()
+        # Qt emulates maximize for frameless windows by changing their geometry.
+        # Windows would then remember the work area as the ordinary window rect.
+        self._show_native_state(3)  # SW_MAXIMIZE
+
+    def showNormal(self) -> None:
+        if not self._uses_win32_surface() or not self.isVisible() or self.isFullScreen():
+            super().showNormal()
+            return
+        self._show_native_state(9)  # SW_RESTORE
+        if self.isMaximized():
+            # Restoring an iconic, previously maximized window first unminimizes it.
+            self._show_native_state(9)
+        if not self.isMaximized() and not self.isMinimized():
+            self._fit_to_available_screen()
+            self._clamp_into_visible_screen()
+
+    def _show_native_state(self, command: int) -> None:
+        show_window = _win32_ctypes.windll.user32.ShowWindow
+        show_window.argtypes = [_win32_wintypes.HWND, _win32_ctypes.c_int]
+        show_window(int(self.winId()), command)
+
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowDeactivate:
@@ -1109,6 +1173,7 @@ class MainWindow(QWidget):
             return
         if hasattr(self, "_max_btn"):
             self._sync_max_glyph()
+        self._position_size_grip()
         # State changes already resize. Do not restyle or remask here: both
         # run on the UI thread and show up as a pause, then a corner pop.
         # Fullscreen and maximize do reparent Qt's title-bar helper to (0, 0);
@@ -1130,6 +1195,7 @@ class MainWindow(QWidget):
                 self.showMaximized()
             self._sync_frame_margin()
             self._position_frame_edges()
+            self._position_size_grip()
             self._apply_window_shape()
         finally:
             self.setUpdatesEnabled(True)
@@ -1628,23 +1694,18 @@ class MainWindow(QWidget):
         glyph over the close button and open snap layouts, and the Qt button
         never receives the click.
         """
-        edge = self._hit_test_edge(x, y)
-        if edge is not None:
-            return edge
+        grip = getattr(self, "_size_grip", None)
+        if grip is not None and grip.isVisible() and grip.geometry().contains(x, y) and not self.isMaximized():
+            return _HTBOTTOMRIGHT
         caption = getattr(self, "_caption", None)
-        if caption is None:
-            return None
-        # Fast-path interior coordinates below the caption strip to avoid per-pixel
-        # QPoint allocation and 4x widget.mapTo() calls on WM_NCHITTEST.
-        if y > caption.height() + 12:
-            return None
-        point = QPoint(x, y)
-        buttons = (self._min_btn, self._max_btn, self._close_btn)
-        if any(self._widget_rect(btn).contains(point) for btn in buttons):
-            return None
-        if self._widget_rect(caption).contains(point):
-            return _HTCAPTION
-        return None
+        if caption is not None and y <= caption.height() + 1:
+            point = QPoint(x, y)
+            buttons = (self._min_btn, self._max_btn, self._close_btn)
+            if any(self._widget_rect(btn).contains(point) for btn in buttons):
+                return None
+            if self._widget_rect(caption).contains(point):
+                return self._hit_test_edge(x, y) or _HTCAPTION
+        return self._hit_test_edge(x, y)
 
     def _enable_native_snap(self) -> None:
         """Give the frameless window back Aero Snap and the system menu.
@@ -1719,7 +1780,13 @@ class MainWindow(QWidget):
         minimum = self.minimumSize()
         info.ptMinTrackSize.x = math.ceil(minimum.width() * ratio)
         info.ptMinTrackSize.y = math.ceil(minimum.height() * ratio)
-        self._fit_maximized_to_work_area(msg)
+        monitor = _monitor_info(msg.hWnd)
+        if monitor is not None:
+            work, bounds = monitor.rcWork, monitor.rcMonitor
+            info.ptMaxPosition.x = work.left - bounds.left
+            info.ptMaxPosition.y = work.top - bounds.top
+            info.ptMaxSize.x = work.right - work.left
+            info.ptMaxSize.y = work.bottom - work.top
         return True
 
     @staticmethod
@@ -2165,60 +2232,6 @@ class MainWindow(QWidget):
         except Exception:
             return
 
-    def _fit_maximized_to_work_area(self, msg) -> bool:
-        """Pin the maximized frame to the monitor work area, without the frame offset."""
-        from ctypes import POINTER, Structure, byref, c_long, c_ulong, cast, sizeof, windll, wintypes
-
-        class POINT(Structure):
-            _fields_ = [("x", c_long), ("y", c_long)]
-
-        class MINMAXINFO(Structure):
-            _fields_ = [
-                ("ptReserved", POINT),
-                ("ptMaxSize", POINT),
-                ("ptMaxPosition", POINT),
-                ("ptMinTrackSize", POINT),
-                ("ptMaxTrackSize", POINT),
-            ]
-
-        class RECT(Structure):
-            _fields_ = [
-                ("left", c_long),
-                ("top", c_long),
-                ("right", c_long),
-                ("bottom", c_long),
-            ]
-
-        class MONITORINFO(Structure):
-            _fields_ = [
-                ("cbSize", c_ulong),
-                ("rcMonitor", RECT),
-                ("rcWork", RECT),
-                ("dwFlags", c_ulong),
-            ]
-
-        mon_from_win = windll.user32.MonitorFromWindow
-        get_mon_info = windll.user32.GetMonitorInfoW
-        if hasattr(mon_from_win, "argtypes"):
-            mon_from_win.argtypes = [wintypes.HWND, wintypes.DWORD]
-            mon_from_win.restype = wintypes.HMONITOR
-        if hasattr(get_mon_info, "argtypes"):
-            get_mon_info.argtypes = [wintypes.HMONITOR, POINTER(MONITORINFO)]
-            get_mon_info.restype = wintypes.BOOL
-
-        info = MONITORINFO()
-        info.cbSize = sizeof(MONITORINFO)
-        monitor = mon_from_win(msg.hWnd, _MONITOR_DEFAULTTONEAREST)
-        if not monitor or not get_mon_info(monitor, byref(info)):
-            return False
-        fitted = cast(msg.lParam, POINTER(MINMAXINFO)).contents
-        work, mon = info.rcWork, info.rcMonitor
-        fitted.ptMaxPosition.x = work.left - mon.left
-        fitted.ptMaxPosition.y = work.top - mon.top
-        fitted.ptMaxSize.x = work.right - work.left
-        fitted.ptMaxSize.y = work.bottom - work.top
-        return True
-
     def event(self, event: QEvent) -> bool:
         if event.type() == QEvent.Type.UngrabMouse and (self._live_resizing or self._sizing_edge):
             self._end_live_resize()
@@ -2284,7 +2297,19 @@ class MainWindow(QWidget):
                     # The extra pixel is only off while an edge is actively sizing
                     # so Qt and Windows size the exact same rect. Pure caption moves
                     # (_sizing_edge == 0) keep the resting extension untouched.
-                    if not self._is_zoomed(msg.hWnd) and not self._sizing_edge:
+                    if self._is_zoomed(msg.hWnd):
+                        # Windows can extend a maximized thick frame beyond the
+                        # work area. Keep the custom caption and content inside it.
+                        if not self.isFullScreen():
+                            client = self._nccalc_params(msg).rgrc[0]
+                            info = _monitor_info(msg.hWnd, client)
+                            if info is not None:
+                                work = info.rcWork
+                                if (client.left <= work.left and client.top <= work.top
+                                        and client.right >= work.right and client.bottom >= work.bottom):
+                                    client.left, client.top = work.left, work.top
+                                    client.right, client.bottom = work.right, work.bottom
+                    elif not self._sizing_edge:
                         self._nudge_client_bottom(msg)
                     if resizing:
                         return True, self._client_alignment()

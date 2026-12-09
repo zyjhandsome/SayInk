@@ -576,14 +576,17 @@ class GeneralSettingsPage(SettingsPage):
         mixing_lay.setContentsMargins(0, 0, 0, 0)
         mixing_lay.setSpacing(0)
         self.separate_lanes_row = ToggleOptionRow(
-            "混合音源分别识别（实验性）",
-            "分别识别麦克风和电脑声音，减少同时说话时的互相遮盖；可能增加处理耗时。下次录音生效。",
+            "普通转写也分别识别混合音源",
+            "会议会分别识别麦克风和电脑声音。普通转写启用后也会分开处理，可能增加耗时。下次录音生效。",
         )
         self.separate_lanes_row.toggled.connect(self.separate_lanes_toggled.emit)
         mixing_lay.addWidget(self.separate_lanes_row)
         lay.addWidget(self.advanced_mixing_panel)
         section = settings_section("录音与输入", card)
         section.setObjectName("recordingInputSection")
+        # Stacked source cards can exceed the section's preferred height. Let
+        # the scroll document allocate their full height at the current width.
+        section.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         return section
 
     def _build_extra_hotkeys_panel(self, lay: QVBoxLayout) -> None:

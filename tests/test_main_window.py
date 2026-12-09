@@ -1047,10 +1047,12 @@ def test_close_hides_does_not_quit(qapp, tmp_path, monkeypatch):
 def test_reopening_minimized_window_restores_previous_size(qapp, tmp_path, monkeypatch, maximized):
     win, store = _make_main_window(tmp_path, monkeypatch)
     try:
+        win.resize(720, 510)
+        win.show()
+        qapp.processEvents()
+        ordinary = win.geometry()
         if maximized:
             win.showMaximized()
-        else:
-            win.show()
         qapp.processEvents()
         previous_size = win.size()
 
@@ -1064,9 +1066,54 @@ def test_reopening_minimized_window_restores_previous_size(qapp, tmp_path, monke
         assert not win.isMinimized()
         assert win.isMaximized() is maximized
         assert win.size() == previous_size
+        if maximized:
+            win._max_btn.click()
+            qapp.processEvents()
+        assert win.geometry() == ordinary
+        assert win._size_grip.isVisible()
     finally:
         win.close()
         store.close()
+
+
+def test_live_resize_keeps_history_editor_through_both_breakpoints(qapp, tmp_path, monkeypatch):
+    from sayink.history_store import SegmentRecord
+    from sayink.ui import design_tokens as tok
+
+    win, store = _make_main_window(tmp_path, monkeypatch, with_meeting=True)
+    store.enqueue(SegmentRecord("resize-draft", 0, 123456, "原文"))
+    store.flush()
+    win.show()
+    win.resize(840, 550)
+    win.show_page("history")
+    history = win.history_panel
+    history.refresh()
+    qapp.processEvents()
+    history._edit_btn.click()
+    history._details.insertPlainText("草稿")
+    draft = history._details.toPlainText()
+    cursor = history._details.textCursor().position()
+    win._live_resizing = True
+    try:
+        for width, sidebar in ((749, tok.SIDEBAR_WIDTH), (640, tok.COMPACT_SIDEBAR_WIDTH)):
+            win.resize(width, 550)
+            qapp.processEvents()
+            assert win.sidebar_width == sidebar
+            assert history.is_compact_single_pane and win.meeting_panel.is_compact_single_pane
+            assert history._left_pane.isHidden()
+            assert history._details.isVisible() and history._edit_btn.isVisible()
+            assert history._details.textCursor().position() == cursor
+            assert win.focusWidget() is history._details
+        win.resize(840, 550)
+        qapp.processEvents()
+        assert history._left_pane.isVisible() and history._details.isVisible()
+        assert not win.meeting_panel.is_compact_single_pane
+    finally:
+        win._end_live_resize()
+    assert history._details.toPlainText() == draft
+    history._edit_btn.click()
+    store.flush()
+    assert store.get_session_segments("resize-draft")[0].polished_text == draft
 
 
 def test_show_page_embeds_hosts(qapp, tmp_path, monkeypatch):
@@ -1264,7 +1311,7 @@ def test_failed_minutes_save_keeps_the_meeting_page(qapp, tmp_path, monkeypatch)
 def test_caption_hit_keeps_buttons_clickable_and_title_draggable(qapp, tmp_path, monkeypatch):
     from PyQt6.QtCore import QPoint
 
-    from sayink.ui.main_window import _HTCAPTION, _HTMAXBUTTON
+    from sayink.ui.main_window import _HTBOTTOMRIGHT, _HTCAPTION, _HTMAXBUTTON
 
     win, store = _make_main_window(tmp_path, monkeypatch)
     try:
@@ -1278,6 +1325,10 @@ def test_caption_hit_keeps_buttons_clickable_and_title_draggable(qapp, tmp_path,
         for btn in (win._min_btn, win._max_btn, win._close_btn):
             point = btn.mapTo(win, QPoint(4, 4))
             assert win._hit_test(point.x(), point.y()) is None
+            top = btn.mapTo(win, QPoint(btn.width() // 2, 0))
+            assert win._hit_test(top.x(), top.y()) is None
+        grip = win._size_grip.geometry().center()
+        assert win._hit_test(grip.x(), grip.y()) == _HTBOTTOMRIGHT
         calls: list[str] = []
         monkeypatch.setattr(win, "isMaximized", lambda: False)
         monkeypatch.setattr(win, "showMaximized", lambda: calls.append("max"))

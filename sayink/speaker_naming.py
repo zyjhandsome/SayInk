@@ -146,10 +146,17 @@ def _safe_introductions(text: str) -> set[str]:
     The introduction clause itself, the clause before it, and a following hedge
     or report still do.
     """
+    # A quoted passage or report can contain several comma-separated clauses.
+    # Keep quoted speech out even when an introduction is far from either quote.
+    text = re.sub(r'“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)', " ", text)
     clauses = _split_clauses(text)
     found: set[str] = set()
+    reported = False
     for index, clause in enumerate(clauses):
-        if _PUNCT_UNSAFE.search(clause) or _clause_is_reported(clause):
+        if index and re.search(r"[。.!！；;？?\n]", clauses[index - 1][-1:]):
+            reported = False
+        reported = reported or bool(_REPORTED.search(clause))
+        if reported or _PUNCT_UNSAFE.search(clause) or _clause_is_reported(clause):
             continue
         names = {
             match.group("name")
@@ -169,6 +176,7 @@ def _safe_introductions(text: str) -> set[str]:
 
 def infer_speaker_names(
     lines: Sequence[TranscriptLine], *, manual_names: Mapping[int, str] | None = None,
+    evidence: dict[int, list[str]] | None = None,
 ) -> dict[int, str]:
     """Return only unique, uncontradicted introductions from original ASR text.
 
@@ -182,7 +190,7 @@ def infer_speaker_names(
     previous_line: TranscriptLine | None = None
     previous_names: set[str] = set()
     for line in lines:
-        if line.speaker_id <= 0:
+        if line.speaker_id <= 0 or {"overlap", "unlearnable"}.intersection(line.review.split(",")):
             previous_line, previous_names = None, set()
             continue
         text = line.text.strip()
@@ -197,6 +205,10 @@ def infer_speaker_names(
         # Stale or interrupted evidence may expose a conflict, but cannot
         # silently correct a name across an unrelated intervening turn.
         corrections = {old: name for old, name in corrections.items() if old in context}
+        if evidence is not None and (introduced or corrections):
+            sources = evidence.setdefault(line.speaker_id, [])
+            if text not in sources:
+                sources.append(text)
         if ambiguous:
             ambiguous_speakers.add(line.speaker_id)
         names = candidates[line.speaker_id]

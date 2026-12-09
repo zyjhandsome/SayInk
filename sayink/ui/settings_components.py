@@ -611,8 +611,6 @@ class CompactPickCard(QFrame):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(4)
-        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
-
         self._title_label = QLabel(title)
         self._title_label.setProperty("viRole", "pickTitle")
         title_row = QHBoxLayout()
@@ -627,6 +625,7 @@ class CompactPickCard(QFrame):
         self._subtitle_label.setProperty("viRole", "pickSubtitle")
         self._subtitle_label.setWordWrap(True)
         lay.addWidget(self._subtitle_label)
+        lay.addStretch()
 
         radio.setVisible(True)
         self.setFocusProxy(radio)
@@ -712,8 +711,45 @@ class CompactPickCard(QFrame):
         super().keyPressEvent(event)
 
 
-class AudioSourcePicker(QWidget):
-    """Horizontal 3-column audio source picks (settings › general prototype)."""
+class _PickCardLayout(QHBoxLayout):
+    """Measure the new arrangement before the scroll area allocates its rows."""
+
+    def _stacked(self, width: int) -> bool:
+        margins = self.contentsMargins()
+        return width < margins.left() + margins.right() + self.count() * 160 + (self.count() - 1) * self.spacing()
+
+    def heightForWidth(self, width: int) -> int:
+        margins = self.contentsMargins()
+        inner = max(0, width - margins.left() - margins.right())
+        count = self.count()
+        if not count:
+            return margins.top() + margins.bottom()
+        gaps = (count - 1) * self.spacing()
+        stacked = self._stacked(width)
+        card_width = inner if stacked else (inner - gaps) // count
+        heights = [self.itemAt(i).heightForWidth(card_width) for i in range(count)]
+        return margins.top() + margins.bottom() + (sum(heights) + gaps if stacked else max(heights))
+
+    def minimumHeightForWidth(self, width: int) -> int:
+        return self.heightForWidth(width)
+
+    def setGeometry(self, rect) -> None:
+        self.setDirection(self.Direction.TopToBottom if self._stacked(rect.width()) else self.Direction.LeftToRight)
+        super().setGeometry(rect)
+
+
+class _PickCardRow(QWidget):
+    def __init__(self, options: list[tuple[QRadioButton, str, str]], parent=None):
+        super().__init__(parent)
+        layout = _PickCardLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+        for radio, title, subtitle in options:
+            layout.addWidget(CompactPickCard(title, subtitle, radio), 1)
+
+
+class AudioSourcePicker(_PickCardRow):
+    """Audio source choices with room for their wrapped descriptions."""
 
     def __init__(
         self,
@@ -722,22 +758,15 @@ class AudioSourcePicker(QWidget):
         mixed_radio: QRadioButton,
         parent=None,
     ):
-        super().__init__(parent)
-        lay = QHBoxLayout(self)
-        # Prototype .picker: padding 12px; gap 8px.
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(8)
-
         specs = [
             (mic_radio, "仅麦克风", "日常口述，不区分说话人"),
-            (sys_radio, "电脑声音", "录制系统播放的音频，并区分说话人"),
-            (mixed_radio, "混合音源", "麦克风 + 电脑声音，并区分说话人"),
+            (sys_radio, "电脑声音", "录制系统播放的音频。持续转写时在历史记录中区分说话人，粘贴为纯文本"),
+            (mixed_radio, "混合音源", "麦克风 + 电脑声音。持续转写时在历史记录中区分说话人，粘贴为纯文本"),
         ]
-        for rb, title, sub in specs:
-            lay.addWidget(CompactPickCard(title, sub, rb), 1)
+        super().__init__(specs, parent)
 
 
-class TriggerModePicker(QWidget):
+class TriggerModePicker(_PickCardRow):
     """Side-by-side trigger mode picks (settings › general prototype)."""
 
     def __init__(
@@ -746,17 +775,11 @@ class TriggerModePicker(QWidget):
         hotkey_radio: QRadioButton,
         parent=None,
     ):
-        super().__init__(parent)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(8)
-
         specs = [
             (hotkey_radio, "单次转写", "按住录音 · 松开后识别"),
             (continuous_radio, "持续转写", "启动后持续录音 · 停顿后出字"),
         ]
-        for rb, title, sub in specs:
-            lay.addWidget(CompactPickCard(title, sub, rb), 1)
+        super().__init__(specs, parent)
 
 
 class ThemeModeSegment(QWidget):

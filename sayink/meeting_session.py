@@ -797,6 +797,7 @@ class MeetingController(QObject):
         self._media_title = ""
         self._media_source_path = ""
         self._media_options: dict[str, Any] = {}
+        self._resuming_media = False
         self.last_imported_audio_path = ""
         self.last_failed_audio_path = ""
         self._unsaved_media: UnsavedMediaImport | tuple | None = None
@@ -805,6 +806,7 @@ class MeetingController(QObject):
         self.transcript_import_notice = ""
         self.srt_skip_note = ""
         self.pending_media_checkpoint = None
+        self._media_checkpoint_lock = threading.RLock()
         self._load_pending_sidecar()
         self._load_media_checkpoint()
 
@@ -828,11 +830,36 @@ class MeetingController(QObject):
         path = self._media_checkpoint_file()
         if path is None:
             return
-        body = dict(payload)
-        if not str(body.get("title") or "").strip():
-            body["title"] = str(self._media_title or Path(str(body.get("path") or "")).stem)
-        save_checkpoint(path, body)
-        self.pending_media_checkpoint = body
+        with self._media_checkpoint_lock:
+            previous = self.pending_media_checkpoint or {}
+            body = dict(payload)
+            body.setdefault("title", self._media_title or Path(str(body["path"])).stem)
+            body.setdefault("queue", self._queued_checkpoint_items())
+            if previous.get("path") == body["path"]:
+                for key in ("meeting_id", "file_stat"):
+                    if key in previous:
+                        body.setdefault(key, previous[key])
+            body.setdefault("meeting_id", uuid.uuid4().hex)
+            save_checkpoint(path, body)
+            self.pending_media_checkpoint = body
+
+    def _queued_checkpoint_items(self):
+        return [{"path": path, "title": title, "options": opts} for path, title, opts in self._media_queue]
+
+    def _save_media_queue(self):
+        with self._media_checkpoint_lock:
+            if self.pending_media_checkpoint is not None:
+                self.save_media_checkpoint({**self.pending_media_checkpoint, "queue": self._queued_checkpoint_items()})
+
+    def _advance_media_checkpoint(self):
+        if not self._media_queue and (self.pending_media_checkpoint or {}).get("queue"):
+            # A restarted database-save retry hasn't rebuilt its in-memory queue.
+            self._restore_media_queue(self.pending_media_checkpoint)
+        if self._media_queue:
+            first, *rest = self._queued_checkpoint_items()
+            self.save_media_checkpoint({**first, "turns": [], "queue": rest, "meeting_id": uuid.uuid4().hex})
+        else:
+            self.clear_media_checkpoint()
 
     def clear_media_checkpoint(self) -> None:
         from sayink.media_checkpoint import clear_checkpoint
@@ -847,19 +874,13 @@ class MeetingController(QObject):
         from sayink.media_import import MediaTurn
 
         payload = self.pending_media_checkpoint or {}
+        if self.importing_media or not payload:
+            return None
         turns = [
-            MediaTurn(
-                int(item.get("speaker_id") or 0),
-                int(item.get("offset_ms") or 0),
-                int(item.get("duration_ms") or 0),
-                str(item.get("text") or ""),
-                str(item.get("review") or ""),
-            )
+            MediaTurn.from_checkpoint(item)
             for item in (payload.get("turns") or [])
             if str(item.get("text") or "").strip()
         ]
-        if not turns:
-            return None
         options = dict(payload.get("options") or {})
         record = self._store.create_meeting_from_media(
             turns,
@@ -869,19 +890,37 @@ class MeetingController(QObject):
             model_id=str(options.get("model_id") or ""),
             audio_path=str(payload.get("path") or ""),
             started_at=options.get("started_at"),
-        )
-        self.clear_media_checkpoint()
+            meeting_id=payload.get("meeting_id"),
+        ) if turns else None
+        if turns and (record is None or not self._store.flush() or self._store.get_meeting(record.id) is None):
+            return None
+        self._restore_media_queue(payload)
+        self._advance_media_checkpoint()
+        if self._media_runner is not None and not self.media_block_reason():
+            self._kick_media_queue()
         return record
 
+    def _restore_media_queue(self, payload):
+        self._media_queue = [(str(item["path"]), str(item.get("title") or ""), dict(item.get("options") or {}))
+                             for item in payload.get("queue", ()) if item.get("path")]
+
     def resume_media_checkpoint(self) -> str:
-        """Start the interrupted file again with the options from the checkpoint."""
+        """Resume the interrupted job while keeping its snapshot available on failure."""
         payload = dict(self.pending_media_checkpoint or {})
+        blocked = self.media_block_reason()
+        if blocked:
+            return blocked
         path = str(payload.get("path") or "")
         if not path or not Path(path).is_file():
             return "找不到上次导入的文件"
         options = dict(payload.get("options") or {})
-        queue = list(payload.get("queue") or [])
-        self.clear_media_checkpoint()
+        try:
+            stat = Path(path).stat()
+        except OSError as exc:
+            return f"无法读取上次导入的文件：{exc}"
+        if payload.get("file_stat") and payload["file_stat"] != [stat.st_size, stat.st_mtime_ns]:
+            return "原文件已变化，无法从中断处继续。可以保留已完成部分。"
+        self._restore_media_queue(payload)
         started = options.get("started_at")
         try:
             started_at = int(started) if started not in (None, "") else None
@@ -893,11 +932,9 @@ class MeetingController(QObject):
             language=str(options.get("language") or ""),
             model_id=str(options.get("model_id") or ""),
             started_at=started_at,
+            auto_generate=options.get("auto_generate") if options.get("explicit_auto_generate") else None,
+            _resume=payload,
         )
-        for item in queue:
-            queued_path = str(item.get("path") or "")
-            if queued_path and Path(queued_path).is_file():
-                self.start_media_import(queued_path, title=str(item.get("title") or ""))
         return message
 
     @property
@@ -1443,6 +1480,7 @@ class MeetingController(QObject):
             threshold = embedder.cluster_threshold if embedder is not None else speakers.threshold
             assignments = _bounded_final_assignments(
                 speakers, threshold, protected_ids=protected, locked_keys=locked,
+                live=self._options is not None and self._options.input_source in ("system", "mixed"),
             )
             current = {s.seq: s.speaker_id for s in segments}
             changed = {
@@ -2727,8 +2765,8 @@ class MeetingController(QObject):
         if saved is None or saved.speaker_id != int(speaker_id) or bool(saved.speaker_locked) != bool(locked):
             return False
         if live and isinstance(self._speakers, MeetingSpeakerSession):
-            if int(speaker_id) > 0 and locked:
-                self._speakers.confirm(seq, int(speaker_id))
+            if int(speaker_id) > 0:
+                self._speakers.confirm(seq, int(speaker_id), manual=locked)
             elif int(speaker_id) <= 0:
                 self._speakers.release(seq)
         self.auto_name_speakers(meeting_id, _emit=False)
@@ -2798,9 +2836,12 @@ class MeetingController(QObject):
     def discard_unsaved_media(self) -> bool:
         if self._unsaved_media is None:
             return False
+        item = UnsavedMediaImport.coerce(self._unsaved_media)
         self._unsaved_media = None
         self.media_import_notice = ""
         self._save_pending_sidecar()
+        if item and (self.pending_media_checkpoint or {}).get("meeting_id") == item.meeting_id:
+            self._advance_media_checkpoint()
         if not self._shutting_down:
             self._kick_media_queue()
             if not self._importing_media:
@@ -2839,6 +2880,7 @@ class MeetingController(QObject):
     def cancel_all_media_imports(self) -> None:
         """Stop the current file and clear all waiting queued files."""
         self._media_queue.clear()
+        self._save_media_queue()
         self.media_queue_notice = ""
         self._media_cancel.set()
 
@@ -2853,6 +2895,7 @@ class MeetingController(QObject):
         if queue is None or not 0 <= int(index) < len(queue):
             return
         del queue[int(index)]
+        self._save_media_queue()
 
     def start_media_import(
         self,
@@ -2864,6 +2907,7 @@ class MeetingController(QObject):
         started_at: int | None = None,
         auto_generate: bool | None = None,
         _from_queue: bool = False,
+        _resume: dict | None = None,
     ) -> str:
         from sayink.audio_file_decoder import SUPPORTED_EXTENSIONS
 
@@ -2885,8 +2929,11 @@ class MeetingController(QObject):
         if self._importing_media:
             entry: tuple = (str(path), chosen_title, opts)
             self._media_queue.append(entry)
+            self._save_media_queue()
             self.media_queue_notice = f"已加入队列，前面还有 {len(self._media_queue)} 个文件"
             return ""
+        if self.pending_media_checkpoint and not (_resume or _from_queue):
+            return "请先处理上次中断的导入。"
         if _from_queue:
             if self._unsaved_media is not None:
                 return self.media_block_reason()
@@ -2910,6 +2957,19 @@ class MeetingController(QObject):
         self._media_title = chosen_title
         self._media_source_path = str(path or "")
         self._media_options = dict(opts)
+        self._resuming_media = bool(_resume)
+        if _resume:
+            opts["resume_checkpoint"] = _resume
+        try:
+            if not _resume:
+                snapshot = {"path": str(path), "title": chosen_title, "options": self._media_options, "turns": []}
+                if Path(path).is_file():
+                    stat = Path(path).stat()
+                    snapshot["file_stat"] = [stat.st_size, stat.st_mtime_ns]
+                self.save_media_checkpoint(snapshot)
+        except OSError as exc:
+            self._importing_media = False
+            return f"导入进度无法保存：{exc}"
         job = _MediaImportJob(path, self._media_runner, self._media_cancel, None, options=opts)
         job.progressed.connect(self.media_import_progress)
         job.previewed.connect(self.media_import_preview)
@@ -2933,7 +2993,8 @@ class MeetingController(QObject):
         auto_generate: bool | None = None,
     ) -> MeetingRecord | None:
         """Persist finished turns and clear the import lock."""
-        target_id = _meeting_id or uuid.uuid4().hex[:12]
+        checkpoint = self.pending_media_checkpoint or {}
+        target_id = _meeting_id or (checkpoint.get("meeting_id") if self._importing_media else None) or uuid.uuid4().hex[:12]
         resolved_audio_path = str(
             getattr(result, "audio_path", "")
             or _audio_path
@@ -3032,6 +3093,9 @@ class MeetingController(QObject):
             self._media_cancel.clear()
 
     def _on_media_job_done(self, result) -> None:
+        if self._resuming_media and getattr(result, "error", "") and not getattr(result, "cancelled", False):
+            self._on_media_job_failed(str(result.error))
+            return
         try:
             saved = self.commit_media_import(result, self._media_title)
         except MediaCommitError as exc:
@@ -3053,8 +3117,7 @@ class MeetingController(QObject):
             self.media_import_notice = f"已保留前面识别到的文字。后面识别失败：{error}"
         else:
             self.media_import_notice = ""
-        if saved is not None or getattr(result, "cancelled", False):
-            self.clear_media_checkpoint()
+        self._advance_media_checkpoint()
         self.media_import_finished.emit(saved.id if saved is not None else "")
         if self._shutting_down:
             return
@@ -3088,6 +3151,7 @@ class MeetingController(QObject):
                         force=bool(opts.get("explicit_auto_generate", False)),
                     )
                 self.meeting_changed.emit(meeting_id)
+                self._advance_media_checkpoint()
                 self.media_import_finished.emit(meeting_id)
                 self._kick_media_queue()
                 if not self._importing_media and not self._shutting_down:
@@ -3112,6 +3176,7 @@ class MeetingController(QObject):
         if saved is None:
             return self.media_import_notice or "没有识别到文字"
         self.media_import_notice = ""
+        self._advance_media_checkpoint()
         self.media_import_finished.emit(saved.id)
         self._kick_media_queue()
         if not self._importing_media and not self._shutting_down:
@@ -3138,8 +3203,11 @@ class MeetingController(QObject):
         self._media_source_path = ""
         self._media_options = {}
         self._media_cancel.clear()
+        recoverable = self._resuming_media or bool((self.pending_media_checkpoint or {}).get("turns"))
+        if not recoverable:
+            self._advance_media_checkpoint()
         self.media_import_failed.emit(message or "导入音视频失败")
-        if self._shutting_down:
+        if self._shutting_down or recoverable:
             return
         self._kick_media_queue()
         if not self._importing_media:
@@ -3189,8 +3257,10 @@ class MeetingController(QObject):
             _from_queue=True,
         )
         if message:
+            # Leave a refused queued request at the head of the durable queue.
+            self._media_queue.insert(0, entry)
+            self._advance_media_checkpoint()
             self.media_import_failed.emit(message)
-            self._kick_media_queue()
 
     def transcript_shape(self, record: MeetingRecord, lines: list[TranscriptLine] | None = None) -> tuple[bool, bool]:
         """(speakers are real, timestamps are real).

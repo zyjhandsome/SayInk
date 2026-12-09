@@ -3990,8 +3990,6 @@ class App(QObject):
     def _media_import_checkpoint(self, path, options):
         """Persist finished import lines so a crash can keep them."""
         def _write(rows, sample_stop: int) -> None:
-            from pathlib import Path
-
             meeting = self._safe_attr("_meeting")
             save = getattr(meeting, "save_media_checkpoint", None)
             if not callable(save):
@@ -4009,15 +4007,10 @@ class App(QObject):
             ]
             if not turns:
                 return
-            queue = []
-            for item in getattr(meeting, "queued_media", lambda: ())() or ():
-                queue.append({"path": str(item[0]), "title": str(item[1]) if len(item) > 1 else ""})
             last_ms = turns[-1]["offset_ms"] + turns[-1]["duration_ms"]
             save({
                 "path": str(path),
-                "title": str((options or {}).get("title") or Path(str(path)).stem),
-                "options": dict(options or {}),
-                "queue": queue,
+                "options": {k: v for k, v in (options or {}).items() if k != "resume_checkpoint"},
                 "turns": turns,
                 "audio_ms": last_ms,
                 "sample_stop": int(sample_stop),
@@ -4187,6 +4180,7 @@ class App(QObject):
                 preview_cb=preview,
                 timeline_cb=_forward_timeline if timeline is not None else None,
                 checkpoint_cb=self._media_import_checkpoint(path, options),
+                **({"resume_checkpoint": opts["resume_checkpoint"]} if opts.get("resume_checkpoint") else {}),
                 speaker_model_enabled=speaker_model_enabled,
                 speaker_activity_enabled=speaker_activity_enabled,
                 activity_path=activity_path,

@@ -601,6 +601,7 @@ def reassign_turns(
     min_turns: int = MIN_CLUSTER_TURNS,
     min_seconds: float = MIN_CLUSTER_SECONDS,
     live: bool = False,
+    recover_single_profile: bool = False,
 ) -> dict[int, int]:
     """Cluster every turn embedding and return ``{turn_key: speaker_id}``.
 
@@ -650,6 +651,21 @@ def reassign_turns(
     counts = {int(l): int(np.sum(labels == l)) for l in np.unique(labels)}
     seconds = {l: float(durations[labels == l].sum()) for l in counts}
     anchored = {int(labels[i]) for i in range(len(usable)) if manual_rows[i]}
+    if live:
+        # A missed first introduction can leave every turn numbered 1 online.
+        # Independent, recurring acoustic clusters can overturn that initial guess.
+        clear_counts: dict[int, int] = defaultdict(int)
+        clear_seconds: dict[int, float] = defaultdict(float)
+        for label, duration, turn in zip(labels, durations, usable, strict=True):
+            if turn.learnable:
+                clear_counts[int(label)] += 1
+                clear_seconds[int(label)] += float(duration)
+        recurring = {label for label, count in clear_counts.items()
+                     if count >= 2 and clear_seconds[label] >= min_seconds}
+        if len(recurring) >= 2:
+            anchored.update(recurring)
+            if recover_single_profile:
+                max_speakers = min(MAX_SPEAKERS, len(recurring))
     founded = _established_labels(usable, vectors, labels, counts, manual_rows, min_turns)
     _fold_small_clusters(
         usable,
@@ -731,6 +747,7 @@ def final_assignments(
         turns,
         threshold=threshold,
         max_speakers=limit,
+        recover_single_profile=live and not multi_voice_candidates,
         protected_ids=protected_ids,
         locked_keys=locked_keys,
         live=live,

@@ -1836,7 +1836,7 @@ class TranscribeWorker(QThread):
                 covered = min(int(turn.stop), covered + int(len(piece)))
                 self._report_audio_progress(covered, len(audio))
             text = finish_slice_texts(texts)
-            results.append(RecognizedTurn(turn.start, turn.stop, text, turn.embedding, turn.learnable))
+            results.append(RecognizedTurn(turn.start, turn.stop, text, turn.embedding, turn.learnable, turn.review))
             self._report_audio_progress(int(turn.stop), len(audio))
             preview = join_segment_texts([t.text for t in results])
             if preview:

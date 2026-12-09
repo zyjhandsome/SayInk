@@ -188,7 +188,8 @@ WITH paged AS (
   SELECT
     h.session_id,
     MIN(CASE WHEN h.captured_at > 0 THEN h.captured_at ELSE h.created_at END) AS session_created,
-    COUNT(*) AS segment_count
+    COUNT(*) AS segment_count,
+    MIN(NULLIF(h.speaker_id, 0)) < MAX(h.speaker_id) AS has_speaker_labels
   FROM history h
   WHERE h.trigger_mode != ?
   GROUP BY h.session_id
@@ -223,7 +224,8 @@ SELECT
   COALESCE(
     MAX(CASE WHEN r.polished_text != ? AND r.rn_vis = 1 THEN r.eff_text END),
     ''
-  ) AS preview
+  ) AS preview,
+  p.has_speaker_labels
 FROM paged p
 LEFT JOIN ranked r ON r.session_id = p.session_id
 GROUP BY p.session_id, p.session_created, p.segment_count
@@ -263,6 +265,7 @@ class SessionSummary:
     source: str
     target_app: str
     preview: str
+    has_speaker_labels: bool = False
 
 
 def row_to_segment(r: tuple) -> SegmentRecord:
@@ -295,6 +298,7 @@ def _rows_to_summaries(rows: list[tuple]) -> list[SessionSummary]:
             source=r[3] or "",
             target_app=r[4] or "",
             preview=r[5] or "",
+            has_speaker_labels=bool(r[6]),
         )
         for r in rows
     ]
@@ -1079,12 +1083,14 @@ class HistoryStore:
                            ) AS target_app,
                            (SELECT matched_text FROM matching m
                             WHERE m.session_id = summaries.session_id
-                            ORDER BY m.seq LIMIT 1)
+                            ORDER BY m.seq LIMIT 1),
+                           summaries.has_speaker_labels
                     FROM (
                         SELECT
                             h.session_id,
                             MIN(CASE WHEN h.captured_at > 0 THEN h.captured_at ELSE h.created_at END) AS session_created,
-                            COUNT(*) AS segment_count
+                            COUNT(*) AS segment_count,
+                            MIN(NULLIF(h.speaker_id, 0)) < MAX(h.speaker_id) AS has_speaker_labels
                         FROM history h
                         WHERE h.trigger_mode != ?
                           AND h.session_id IN (SELECT session_id FROM matching)

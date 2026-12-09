@@ -10,6 +10,7 @@ from collections import deque
 from contextlib import closing
 from dataclasses import dataclass, replace
 import inspect
+import logging
 from pathlib import Path
 import time
 from typing import Callable, Iterator
@@ -42,6 +43,12 @@ class MediaTurn:
     duration_ms: int
     text: str
     review: str = ""
+
+    @classmethod
+    def from_checkpoint(cls, item):
+        return cls(int(item.get("speaker_id") or 0), int(item.get("offset_ms") or 0),
+                   int(item.get("duration_ms") or 0), str(item.get("text") or ""),
+                   str(item.get("review") or ""))
 
 
 @dataclass(frozen=True)
@@ -362,7 +369,7 @@ def _append_decoded_turns(
                     learnable=learnable,
                 )
             )
-        review = "unlearnable" if speaker > 0 and not learnable else ""
+        review = getattr(turn, "review", "") or ("unlearnable" if speaker > 0 and not learnable else "")
         rows.append(
             MediaTurn(
                 speaker,
@@ -385,6 +392,7 @@ def recognize_with_session(
     progress=None,
     preview=None,
     checkpoint=None,
+    initial_rows=(),
 ) -> RecognitionResult:
     """Recognize ready-cut or streamed chunks. ``cancel`` is checked before each chunk.
 
@@ -397,7 +405,7 @@ def recognize_with_session(
     def default_finalize(sess, thresh):
         return bounded_final_assignments(sess, thresh, cancel=cancel)
 
-    rows: list[MediaTurn] = []
+    rows: list[MediaTurn] = list(initial_rows)
     total = len(chunks) if hasattr(chunks, "__len__") else None
     chunk_iter = iter(chunks)
     index = 0
@@ -428,10 +436,10 @@ def recognize_with_session(
         index += 1
         if progress is not None:
             progress(index, total if total is not None else index)
-        if preview is not None and rows:
-            preview(_preview_lines(rows))
         if checkpoint is not None and rows:
             checkpoint(rows, int(getattr(chunk, "stop", 0)))
+        if preview is not None and rows:
+            preview(_preview_lines(rows))
         if cancel():
             mapping = _mapping(session, threshold, rows, finalize, default_finalize)
             return RecognitionResult(_apply_final_speakers(rows, mapping), True)
@@ -446,16 +454,70 @@ def _mapping(session, threshold, rows, finalize, default):
     return choose(session, threshold) or {}
 
 
+def _remaining_chunks(source, cursor, saved, embedder, session, cancel):
+    """Rebuild speaker history from the source, without transcribing saved speech twice."""
+    from sayink.speaker_turns import analyze_turns
+
+    index = 0
+    for chunk in source:
+        if cancel is not None and cancel():
+            return
+        if chunk.start < cursor:
+            prefix = chunk.audio[:cursor - chunk.start]
+            analyzer = _chunk_analyzer(embedder, session, chunk)
+            analyzed = analyze_turns(prefix, analyzer, cancelled=cancel)
+            by_start = {(chunk.start + t.start) // _SAMPLES_PER_MS: t for t in analyzed}
+            while index < len(saved) and saved[index].offset_ms < min(cursor, chunk.stop) // _SAMPLES_PER_MS:
+                row = saved[index]
+                turn = by_start.get(row.offset_ms)
+                start = max(0, row.offset_ms * _SAMPLES_PER_MS - chunk.start)
+                end = start + row.duration_ms * _SAMPLES_PER_MS
+                if turn is not None or (start < len(prefix) and end > start):
+                    vector = turn.embedding if turn is not None else embedder(prefix[start:end])
+                    sid = session.assign(vector, start_ms=row.offset_ms, end_ms=row.offset_ms + row.duration_ms,
+                                         sample_key=index, learnable=not row.review and row.speaker_id > 0)
+                    if sid != row.speaker_id and row.speaker_id > 0:
+                        session.confirm(index, row.speaker_id, manual=False)
+                index += 1
+        if chunk.stop > cursor:
+            yield (chunk if chunk.start >= cursor else
+                   AudioChunk(cursor, chunk.stop, chunk.audio[cursor - chunk.start:]))
+
+
 def _chunk_analyzer(embedder, session, chunk):
     from sayink.speaker_turns import SpeakerTurn, SpeakerTurnDetector
 
     if embedder.supports_turn_detection:
-        return SpeakerTurnDetector(
+        detector = SpeakerTurnDetector(
             embedder,
             context=session.turn_context,
             start_ms=int(chunk.start * 1000 / TARGET_SAMPLE_RATE),
             route="import",
         )
+        guard = getattr(embedder, "activity_guard", None)
+        if guard is None:
+            return detector
+
+        def reviewed(clip, cancelled=None):
+            turns = detector(clip, cancelled=cancelled)
+            if not turns:
+                return turns
+            # A stable dominant voice can mask a second speaker without ever
+            # triggering the turn detector's on-demand activity check.
+            try:
+                evidence = guard.analyze(clip, cancelled=cancelled)
+            except InterruptedError:
+                raise
+            except Exception:
+                logging.getLogger("SayInk").warning("导入时未能核对发言重叠", exc_info=True)
+                return [replace(turn, learnable=False, review="unlearnable") for turn in turns]
+            return [
+                replace(turn, learnable=False, review="overlap")
+                if any(a < turn.stop and turn.start < b for a, b in evidence.overlaps)
+                else turn for turn in turns
+            ]
+
+        return reviewed
 
     def analyzer(clip, cancelled=None):
         if cancelled is not None and cancelled():
@@ -799,6 +861,7 @@ def recognize_file(
     preview_cb: Callable[[str], None] | None = None,
     timeline_cb: Callable[[ImportProgressSample], None] | None = None,
     checkpoint_cb: Callable | None = None,
+    resume_checkpoint: dict | None = None,
     speaker_model_enabled: bool = True,
     speaker_activity_enabled: bool = False,
     activity_path: str | Path | None | object = _UNSET,
@@ -926,8 +989,14 @@ def recognize_file(
 
             return bounded_final_assignments(sess, threshold, cancel=cancel)
 
+        checkpoint = resume_checkpoint or {}
+        saved = [MediaTurn.from_checkpoint(row) for row in checkpoint.get("turns", ()) if row.get("text")]
+        cursor = int(checkpoint.get("sample_stop") or 0)
+        if saved and not cursor:
+            cursor = (saved[-1].offset_ms + saved[-1].duration_ms) * _SAMPLES_PER_MS
+        chunks = _remaining_chunks(source_stream, cursor, saved, embedder, session, cancel) if cursor else source_stream
         result = recognize_with_session(
-            source_stream,
+            chunks,
             decode_chunk,
             session,
             threshold=float(embedder.cluster_threshold),
@@ -935,6 +1004,7 @@ def recognize_file(
             preview=preview_cb,
             finalize=_finalize_speakers,
             checkpoint=checkpoint_cb,
+            initial_rows=saved,
         )
         final_audio_ms = source_stream.audio_ms
 

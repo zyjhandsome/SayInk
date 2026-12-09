@@ -97,7 +97,7 @@ def test_tab_walks_the_general_page_top_to_bottom_then_back_to_the_current_nav(m
         "通用", "录音与输入", "识别", "会议默认设置", "应用与历史",
         "单次转写", "录音快捷键", "仅麦克风", "识别结果去向",
         "测试声音（约 2 秒）", "设备恢复自动选择", "手动选择音频设备",
-        "混合音源分别识别（实验性）",
+        "普通转写也分别识别混合音源",
         "识别语言", "自定义词汇", "展开高级识别设置",
         "会议音频来源", "会议识别模型", "保存会议录音", "查看 / 恢复未完成录音", "开始前显示会议信息卡", "开始卡片恢复默认",
         "AI 服务代理模式",
@@ -235,6 +235,26 @@ def test_task_choices_have_visible_native_radios(main_window):
         assert not card._radio.isHidden()
         assert card._radio.accessibleName()
         assert card.focusProxy() is card._radio
+
+
+def test_source_cards_fit_without_covering_next_setting(main_window):
+    from sayink.ui.settings_components import AudioSourcePicker
+
+    main_window.show()
+    picker = main_window.findChild(AudioSourcePicker)
+    output_row = main_window.settings_panel.general_page.output_mode_combo.parentWidget()
+    assert output_row.parentWidget() is picker.parentWidget()
+    for width in (560, 960, 560):
+        main_window.resize(width, 480)
+        # Picker reflow posts a layout request to the enclosing scroll document.
+        QTest.qWait(50)
+        cards = picker.findChildren(CompactPickCard)
+        assert (cards[1].y() > cards[0].y()) == (width == 560)
+        for card in cards:
+            label = card._subtitle_label
+            assert label.height() >= label.heightForWidth(label.width())
+            assert picker.rect().contains(card.geometry())
+        assert picker.geometry().bottom() < output_row.y()
 
 
 def test_radio_choices_support_arrow_keys(main_window, _qapp_session):

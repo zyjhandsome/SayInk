@@ -250,6 +250,10 @@ class TestFinalAssignments:
         ]
         collapsed = final_assignments(SimpleNamespace(turns=turns, speaker_count=1), 0.6)
         assert set(collapsed.values()) == {1}
+        # A loopback meeting can miss the second voice online. Two recurring
+        # acoustic groups must still survive the end-of-meeting pass.
+        live = final_assignments(SimpleNamespace(turns=turns, speaker_count=1), 0.6, live=True)
+        assert live[0] == live[2] != live[1] == live[3]
         recovered = final_assignments(
             SimpleNamespace(turns=turns, speaker_count=1, peak_speaker_count=2),
             0.6,

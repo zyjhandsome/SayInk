@@ -1395,12 +1395,12 @@ class HistoryWindow(QWidget):
             if hasattr(self, "_back_to_list_btn"):
                 self._back_to_list_btn.hide()
 
-    def sync_viewport_width(self, host_width: int | None = None) -> None:
+    def sync_viewport_width(self, host_width: int | None = None, *, at_breakpoint: bool = False) -> None:
         if not hasattr(self, "_left_pane") or not hasattr(self, "_right_pane"):
             return
         if host_width is not None and host_width > 0:
             self._pending_host_viewport_width = int(host_width)
-        if defer_while_live_resize(self, self.sync_viewport_width):
+        if not at_breakpoint and defer_while_live_resize(self, self.sync_viewport_width):
             return
         stashed = getattr(self, "_pending_host_viewport_width", None)
         self._pending_host_viewport_width = None
@@ -1442,6 +1442,8 @@ class HistoryWindow(QWidget):
             or hist_w < tok.COMPACT_WORKSPACE_THRESHOLD
         )
         if compact_single:
+            if not self.is_compact_single_pane and self._editing_session:
+                self._compact_showing_detail = True
             self._compact_single_pane = True
             if outer is not None and outer.contentsMargins().left() != 12:
                 outer.setContentsMargins(12, 12, 12, 12)
@@ -1831,7 +1833,7 @@ class HistoryWindow(QWidget):
         elif session.source:
             meta_parts.append(_source_description(session.source))
         meta_parts.append(f"{session.segment_count} 段")
-        if (session.source or "") in ("system", "mixed"):
+        if session.has_speaker_labels:
             meta_parts.append("已区分说话人")
         meta = _ElidedLabel(" · ".join(meta_parts), row, show_full_tooltip=False)
         meta.setObjectName("streamMeta")

@@ -172,6 +172,7 @@ def text_prompt_box(
     text: str = "",
     *,
     validator=None,
+    suggested_name: bool = False,
 ) -> tuple[QDialog, QLineEdit]:
     """A one-line prompt whose buttons say 保存 and 取消."""
     from sayink.ui import design_tokens as tok
@@ -186,6 +187,8 @@ def text_prompt_box(
     )
     layout = QVBoxLayout(dialog)
     message = QLabel(label, dialog)
+    if suggested_name:
+        message.setTextFormat(Qt.TextFormat.PlainText)
     message.setWordWrap(True)
     layout.addWidget(message)
     edit = QLineEdit(text, dialog)
@@ -202,7 +205,7 @@ def text_prompt_box(
     layout.addWidget(error_label)
     dialog._error_label = error_label  # type: ignore[attr-defined]
     buttons = QDialogButtonBox(dialog)
-    save = buttons.addButton("保存", QDialogButtonBox.ButtonRole.AcceptRole)
+    save = buttons.addButton("确认姓名" if suggested_name else "保存", QDialogButtonBox.ButtonRole.AcceptRole)
     cancel = buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
     save.setStyleSheet(settings_styles.BTN_PRIMARY)
     cancel.setStyleSheet(settings_styles.BTN_GHOST)
@@ -238,6 +241,10 @@ def text_prompt_box(
 
     edit.textChanged.connect(lambda _txt: _set_validation_error("") if error_label.isVisible() else None)
     buttons.accepted.connect(_on_accept)
+    if suggested_name:
+        reject_name = buttons.addButton("驳回并恢复编号", QDialogButtonBox.ButtonRole.ActionRole)
+        reject_name.clicked.connect(edit.clear)
+        reject_name.clicked.connect(_on_accept)
     buttons.rejected.connect(dialog.reject)
     layout.addWidget(buttons)
 
@@ -275,9 +282,10 @@ def prompt_text(
     text: str = "",
     *,
     validator=None,
+    suggested_name: bool = False,
 ) -> str | None:
     """Return the entered text, including "", or None when cancelled."""
-    dialog, edit = text_prompt_box(parent, title, label, text, validator=validator)
+    dialog, edit = text_prompt_box(parent, title, label, text, validator=validator, suggested_name=suggested_name)
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return None
     return edit.text()
