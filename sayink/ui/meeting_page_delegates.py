@@ -85,13 +85,18 @@ class MeetingPageDelegates:
             player.stop()
         return True
 
-    def _abandon_open_notes_edit(self) -> bool:
+    def _abandon_open_notes_edit(
+        self,
+        *,
+        title: str = "恢复上一版",
+        prompt: str = "放弃当前编辑并恢复上一版？",
+    ) -> bool:
         from sayink.ui.prompts import confirm_box
 
         box, accept = confirm_box(
             self,
-            "恢复上一版",
-            "放弃当前编辑并恢复上一版？",
+            title,
+            prompt,
             accept="放弃编辑并恢复",
             cancel="返回",
             destructive=True,

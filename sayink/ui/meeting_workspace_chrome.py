@@ -767,17 +767,22 @@ def confirm_remote_ai_consent(
         else:
             lead = (
                 f"所选会议里还没有纪要的完整文字稿、会议标题、参会人、议程、"
-                f"时间标记、我的笔记、自定义词汇与说话人称呼将发送到 {host}。"
+                f"时间标记、自定义词汇与说话人称呼将发送到 {host}。"
             )
     elif is_refinement:
         lead = f"这场会议的文字稿、说话人称呼与自定义词汇将发送到 {host} 整理原文。"
     else:
         lead = (
             f"这场会议的完整文字稿、会议标题、参会人、议程、时间标记、"
-            f"我的笔记、自定义词汇与说话人称呼将发送到 {host} 生成纪要。"
+            f"自定义词汇与说话人称呼将发送到 {host} 生成纪要。"
         )
     box.setText(lead)
-    box.setInformativeText("不会发送音频。确认后本机记住该地址，后续生成不再重复询问。")
+    notes_clause = "" if is_refinement else "是否包含「我的笔记」以下方勾选为准。"
+    box.setInformativeText(
+        "不会发送音频。"
+        + (f"{notes_clause}" if notes_clause else "")
+        + "确认后本机记住该地址，后续生成不再重复询问。"
+    )
     notes_cb: QCheckBox | None = None
     if not is_refinement:
         notes_cb = QCheckBox("发送时包含「我的笔记」", page)
@@ -788,8 +793,8 @@ def confirm_remote_ai_consent(
         if callable(set_cb):
             set_cb(notes_cb)
     ok = box.addButton("发送并生成", mp.QMessageBox.ButtonRole.AcceptRole)
-    box.addButton("取消", mp.QMessageBox.ButtonRole.RejectRole)
-    box.setDefaultButton(ok)
+    cancel = box.addButton("取消", mp.QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(cancel)
     mp._style_dialog_box(box)
     with mp._quiet_tooltips(page):
         box.exec()
@@ -898,6 +903,23 @@ def sync_detail_integrity_and_empty_state(
     recover_btn = getattr(page, "_empty_recover_btn", None)
     if recover_btn is not None:
         recover_btn.setVisible(bool(interrupted and is_live_recorded))
+    tail_bar = getattr(page, "_tail_recover_bar", None)
+    if tail_bar is not None:
+        hint = ""
+        if interrupted and is_live_recorded and segments and not page._editing_notes:
+            from sayink.audio_recovery import unfinished_journal_hint
+
+            audio = ""
+            resolver = getattr(page, "_resolve_meeting_audio_path", None)
+            if callable(resolver):
+                audio = str(resolver(record) or "")
+            if not audio:
+                audio = str(getattr(record, "audio_path", "") or "")
+            hint = unfinished_journal_hint(audio)
+        label = getattr(page, "_tail_recover_label", None)
+        if label is not None:
+            label.setText(hint)
+        tail_bar.setVisible(bool(hint))
     if zero_spoken and interrupted:
         empty_msg = "这场会议已中断，还没有文字稿。若本机还有未保存录音，点「恢复未保存录音」。"
         page._transcript_view.setPlaceholderText("会议已中断")

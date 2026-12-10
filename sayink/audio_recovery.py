@@ -265,6 +265,35 @@ class RecoveryRecording:
             temporary.unlink(missing_ok=True)
 
 
+def recovery_list_state(meta: dict) -> str:
+    """Short label for one cached recording. A clean crash is not a cache failure."""
+    if meta.get("complete") is True:
+        return "已结束"
+    if meta.get("metadata_damaged") or str(meta.get("error") or "").strip():
+        return "缓存失败"
+    return "异常中断"
+
+
+def unfinished_journal_hint(path: str | Path | None) -> str:
+    """Explain a journal that still has audio the meeting has not fully written."""
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    folder = Path(raw)
+    session = folder / "session.json" if folder.is_dir() else None
+    if session is None or not session.is_file():
+        return ""
+    try:
+        meta = json.loads(session.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "录音缓存不完整，可补回还没写入的文字。"
+    if not isinstance(meta, dict) or meta.get("complete") is True:
+        return ""
+    if meta.get("metadata_damaged") or str(meta.get("error") or "").strip():
+        return "录音缓存写入未完成，可补回已经保存的部分。"
+    return "还有未写入文字的录音，可补回这场会议。"
+
+
 def recordings(root: Path) -> list[RecoveryRecording]:
     found = []
     if not root.exists():

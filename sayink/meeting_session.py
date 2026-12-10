@@ -3679,6 +3679,17 @@ class MeetingController(QObject):
     def auto_generate_enabled(self) -> bool:
         return bool(self._config.get("meeting.auto_generate", False))
 
+    def end_auto_generate_notice(self, meeting_id: str) -> str:
+        """One line for the meeting that just ended, when automatic minutes are on."""
+        if not meeting_id or not self.auto_generate_enabled() or not minutes_settings_complete(self._config):
+            return ""
+        if self.transcript_char_count(meeting_id) < AUTO_MIN_TRANSCRIPT_CHARS:
+            return f"文字稿不足 {AUTO_MIN_TRANSCRIPT_CHARS} 字，未自动生成纪要。"
+        job = self.queued_generation(meeting_id)
+        if self._generating_for == meeting_id or (job is not None and job.automatic and not job.failed):
+            return "已按默认模板开始生成纪要。"
+        return ""
+
     def queued_generation(self, meeting_id: str) -> QueuedGeneration | None:
         return self._store.queued_generation(meeting_id)
 
@@ -3797,8 +3808,8 @@ class MeetingController(QObject):
             self._retry_timer.start(max(1000, wake - now))
 
     def _record_failure(self, meeting_id: str, message: str, *, transient: bool) -> None:
-        """Automatic jobs retry transient failures after a wait, then stay
-        queued as failed for the user; user requests are reported and dropped."""
+        """Automatic jobs retry transient failures after a wait. Every failure
+        that will not retry stays on the meeting so the list can show it."""
         job = self._store.queued_generation(meeting_id)
         automatic = job is not None and job.automatic
         if automatic and transient and job.attempts < len(AUTO_RETRY_DELAYS_MS):
@@ -3809,10 +3820,12 @@ class MeetingController(QObject):
             log.info("会议 %s 纪要自动生成暂时失败，%d 秒后重试: %s", meeting_id[:8], delay // 1000, message)
             self.generation_queued.emit(meeting_id)
             return
-        if automatic:
-            self._store.fail_generation(meeting_id, message)
-        else:
-            self._store.dequeue_generation(meeting_id)
+        if job is None:
+            template_id = str(self._config.get("meeting.template_id", GENERAL_TEMPLATE_ID) or GENERAL_TEMPLATE_ID)
+            self._store.enqueue_generation(
+                meeting_id, template_id, priority=QUEUE_PRIORITY_USER, include_notes=False,
+            )
+        self._store.fail_generation(meeting_id, message)
         self._store.flush()
         self.generation_failed.emit(meeting_id, message)
 

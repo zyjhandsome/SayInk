@@ -680,6 +680,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._notes_state.setTextFormat(Qt.TextFormat.PlainText)
         self._notes_state.setWordWrap(True)
         self._notes_state.setAccessibleName("纪要来源与保存状态")
+        self._notes_state.installEventFilter(self)
         self._state_row = QWidget()
         self._state_row.setObjectName("meetingState")
         state_lay = QHBoxLayout(self._state_row)
@@ -944,6 +945,21 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         empty_bar_lay.addStretch(1)
         self._empty_speech_bar.hide()
         right_lay.addWidget(self._empty_speech_bar)
+        self._tail_recover_bar = QWidget()
+        tail_lay = QHBoxLayout(self._tail_recover_bar)
+        tail_lay.setContentsMargins(0, 2, 0, 2)
+        tail_lay.setSpacing(8)
+        self._tail_recover_label = QLabel()
+        self._tail_recover_label.setWordWrap(True)
+        self._tail_recover_label.setAccessibleName("未写入录音")
+        tail_lay.addWidget(self._tail_recover_label, 1)
+        self._tail_recover_btn = QPushButton("补回录音")
+        self._tail_recover_btn.setAccessibleName("补回录音")
+        self._tail_recover_btn.setToolTip("打开录音恢复，把中断前还没写入的声音补回这场会议")
+        self._tail_recover_btn.clicked.connect(self.recovery_requested.emit)
+        tail_lay.addWidget(self._tail_recover_btn, 0)
+        self._tail_recover_bar.hide()
+        right_lay.addWidget(self._tail_recover_bar)
 
         self._content_stack = QStackedWidget()
         self._content_stack.setMinimumHeight(140)
@@ -1683,6 +1699,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._content_hint.hide()
             self._integrity_banner.hide()
             self._empty_speech_bar.hide()
+            self._tail_recover_bar.hide()
 
     def _select_loaded_meetings(self) -> None:
         if not self._batch_mode:
@@ -1861,6 +1878,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._compact_showing_detail = True
         self._import_owns_detail = False
         self.refresh()
+        self._announce_generation_failure(meeting_id)
         self._sync_media_buttons()
 
     def show_start_refusal(self, reason: str) -> None:
@@ -1957,6 +1975,13 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self.refresh()
         if unsaved_live or self._has_unsaved_record_notes():
             self._set_status("笔记尚未保存，输入已保留。")
+        else:
+            notice_fn = getattr(self._ctrl, "end_auto_generate_notice", None)
+            notice = str(notice_fn(meeting_id) or "").strip() if callable(notice_fn) else ""
+            if notice:
+                self._set_status(notice)
+            else:
+                self._announce_generation_failure(meeting_id)
 
     @property
     def current_meeting_id(self) -> str:
@@ -2004,6 +2029,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._detail_find_bar.hide()
         self._integrity_banner.hide()
         self._empty_speech_bar.hide()
+        self._tail_recover_bar.hide()
         self._materials.hide()
         self._record_notes.blockSignals(True)
         self._record_notes.clear()
@@ -2176,6 +2202,9 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         names = self._ctrl.speaker_names(self._detail_id)
         lines = transcript_lines(segments, record.started_at)
         self._transcript_has_speakers, self._transcript_has_times = self._ctrl.transcript_shape(record, lines)
+        if configured and record.status != STATUS_LIVE and not lines and not blocked:
+            self._generate_btn.setEnabled(False)
+            self._generate_btn.setToolTip("文字稿为空，无法生成纪要。可先检查音频设备，或手写纪要。")
         self._transcript_offsets = [line.offset_ms for line in lines]
         self._transcript_time_known = [line.time_known for line in lines]
         self._transcript_sequences = [s.seq for s in segments if (s.corrected_text or s.polished_text or s.raw_text).strip()]
@@ -2326,9 +2355,17 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         if job is not None:
             state += " · " + self._queue_state(job)
         self._notes_state.setText(state)
+        actionable = "尚未生成纪要" in state or "尚未整理原文" in state
+        self._notes_state.setCursor(
+            Qt.CursorShape.PointingHandCursor if actionable else Qt.CursorShape.ArrowCursor
+        )
         if job is not None:
             self._notes_state.setToolTip(
-                "自动生成没有成功，不会再自动重试；修正问题后可手动生成。" if job.failed else
+                (
+                    "自动生成没有成功，不会再自动重试；修正问题后可手动生成。"
+                    if job.automatic else
+                    "这次生成没有成功，不会自动再试。修正问题后可点「生成纪要」。"
+                ) if job.failed else
                 "多场会议逐场生成，手动点的排在会后自动生成的前面；点「取消排队」可移出队列。"
             )
         else:
@@ -2337,12 +2374,38 @@ class MeetingPage(MeetingPageDelegates, QWidget):
                 if result_label == "精整正文" else
                 "纪要根据文字稿生成；点击引用可核对来源。手动编辑不等于内容已经核实。"
             )
+        if actionable:
+            opener = "点击打开纪要页。"
+            tip = self._notes_state.toolTip()
+            if opener not in tip:
+                self._notes_state.setToolTip(f"{tip} {opener}".strip())
         self._paint_notes_state()
+
+    def _failure_reason(self, message: str) -> str:
+        text = " ".join((message or "").split()).rstrip("。")
+        for prefix in ("纪要生成失败:", "纪要生成失败：", "原文整理失败:", "原文整理失败："):
+            if text.startswith(prefix):
+                return text[len(prefix):].strip()
+        return text
+
+    def _format_generation_failure(self, message: str) -> str:
+        reason = self._failure_reason(message)
+        label = "原文整理" if self._is_refinement() else "纪要生成"
+        return f"{label}失败：{reason}" if reason else f"{label}失败"
+
+    def _announce_generation_failure(self, meeting_id: str) -> None:
+        if not meeting_id or not self._shows_meeting(meeting_id):
+            return
+        job = self._ctrl.queued_generation(meeting_id)
+        if job is None or not job.failed:
+            return
+        self._set_status(self._format_generation_failure(job.last_error))
 
     def _queue_state(self, job: QueuedGeneration) -> str:
         reason = job.last_error.rstrip("。")
         if job.failed:
-            return f"自动生成失败：{reason}"
+            kind = "自动生成失败" if job.automatic else "生成失败"
+            return f"{kind}：{self._failure_reason(reason)}"
         if job.not_before > now_ms():
             at = _safe_dt(job.not_before).strftime("%H:%M")
             return f"自动生成暂时失败（{reason}），{at} 自动重试"
@@ -2879,8 +2942,11 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         backup = self._available_user_backup(self._detail_id, notes)
         if not backup:
             return
-        if self._editing_notes:
-            self._editing_notes = False
+        if self._editing_notes and not self._abandon_open_notes_edit(
+            title="恢复手动修改版",
+            prompt="放弃当前编辑并恢复手动修改版？",
+        ):
+            return
         restore_fn = (
             getattr(self._ctrl, "restore_user_markdown", None)
             or getattr(self._store, "restore_user_markdown", None)
@@ -2976,21 +3042,24 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._switch_tab(0)
             self._render_detail()
             if not self._batch_mode:
-                self._set_status(
-                    "原文已精整，可切换到文字稿核对重要内容。" if self._result_label() == "精整正文" else
-                    "纪要已生成，可点击时间戳核对文字稿。"
-                )
+                if self._result_label() == "精整正文":
+                    done = "原文已精整，可切换到文字稿核对重要内容。"
+                elif self._transcript_has_times:
+                    done = "纪要已生成，可点击时间戳核对文字稿。"
+                else:
+                    done = "纪要已生成，可切换到文字稿核对。"
+                self._set_status(done)
         self.refresh()
 
     def _on_generation_failed(self, meeting_id: str, message: str) -> None:
         self.refresh()
         if self._shows_meeting(meeting_id):
-            self._set_status(f"{'原文整理' if self._is_refinement() else '纪要生成'}失败：{message}")
+            self._set_status(self._format_generation_failure(message))
         elif self._batch_mode:
             # Batch view has no open meeting; name the one that failed.
             record = self._records.get(meeting_id) or self._store.get_meeting(meeting_id)
             title = record.display_title if record is not None else "一场会议"
-            self._set_status(f"「{title}」生成失败：{message}")
+            self._set_status(f"「{title}」{self._format_generation_failure(message)}")
 
     def _on_generation_cancelled(self, meeting_id: str) -> None:
         self.refresh()
@@ -3132,6 +3201,11 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         super().keyPressEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
+        if obj is getattr(self, "_notes_state", None) and event.type() == QEvent.Type.MouseButtonPress:
+            text = self._notes_state.text()
+            if "尚未生成纪要" in text or "尚未整理原文" in text:
+                self._switch_tab(0)
+                return True
         if event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop):
             if obj in getattr(self, "_import_drop_widgets", ()) and self._handle_import_drag(
                 event, dropping=event.type() == QEvent.Type.Drop,

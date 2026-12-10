@@ -716,7 +716,7 @@ def test_queued_job_starting_updates_the_list(meeting, monkeypatch):
     controller._on_generation_error("HTTP 401")
     assert controller.generating_for == waiting.id
     assert "纪要生成中" in _row_text(page, waiting.id)
-    assert "纪要" not in _row_text(page, record.id).splitlines()[1]
+    assert "纪要生成失败" in _row_text(page, record.id)
 
 
 def test_failed_automatic_job_shows_the_reason_and_generate_retries_it(meeting, config, monkeypatch):
@@ -1377,6 +1377,20 @@ def test_only_empty_decision_sections_are_compacted_for_display():
     assert "## 决策" not in shown and "## 待办" not in shown
     assert "决策 / 待办：暂未提取到明确内容" in shown
     assert "需要评审。" in shown
+
+
+def test_empty_filler_sections_are_collapsed_instead_of_saying_unrecognized():
+    markdown = (
+        "## 摘要\n小林负责整理清单。\n\n"
+        "## 议题要点\n\n本场未识别到\n\n"
+        "## 遗留问题\n\n本场未识别到\n\n"
+        "## 章节\n\n本场未识别到\n\n"
+        "## 发言人摘要\n\n本场未识别到\n"
+    )
+    shown = notes_for_display(markdown, "会议")
+    assert "本场未识别到" not in shown
+    assert "小林负责整理清单。" in shown
+    assert "议题要点 / 遗留问题 / 章节 / 发言人摘要：暂未提取到明确内容" in shown
 
 
 def _begin_live(page, controller):

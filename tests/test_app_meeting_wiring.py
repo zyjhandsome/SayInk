@@ -209,6 +209,50 @@ def test_user_pause_stops_capture_without_ending_or_auto_resuming() -> None:
         assert not app._meeting_user_paused
 
 
+def test_permission_failure_keeps_the_specific_pause_reason() -> None:
+    with app_harness() as h:
+        app = h["app"]
+
+        def denied():
+            h["recorder"].is_continuous = False
+            app._on_recorder_error("无法访问音频设备，请检查系统隐私与麦克风权限")
+
+        h["recorder"].start_continuous.side_effect = denied
+        with patch("sayink.meeting_session.aux_model_path", return_value=None):
+            assert app.start_meeting(MeetingOptions(input_source="microphone", title="权限恢复检验"))
+        assert app.meeting.state is MeetingState.PAUSED
+        assert "系统隐私与麦克风权限" in app.meeting.paused_detail
+        assert "音频设备打开失败" not in app.meeting.paused_detail
+        assert "采集中断" not in app.meeting.paused_detail
+
+
+def test_device_disconnect_pause_is_a_single_line() -> None:
+    with app_harness() as h:
+        app = h["app"]
+        _start(app, h)
+        app._on_recorder_error("测试音频设备已断开")
+        detail = app.meeting.paused_detail
+        assert "音频设备已断开" in detail
+        assert "录音与输入" in detail
+        assert "采集中断" not in detail
+        assert "\n" not in detail
+
+
+def test_minutes_failure_notifies_when_the_meeting_is_not_on_screen() -> None:
+    with app_harness() as h:
+        app = h["app"]
+        panel = type("Panel", (), {"current_meeting_id": "other", "_batch_mode": False})()
+        main = type("Main", (), {"meeting_panel": panel, "isVisible": lambda self: True})()
+        app._main = main
+        h["tray"].showMessage.reset_mock()
+        app._on_minutes_failed("mid", "HTTP 401；请检查接口密钥")
+        assert h["tray"].showMessage.called
+        h["tray"].showMessage.reset_mock()
+        panel.current_meeting_id = "mid"
+        app._on_minutes_failed("mid", "HTTP 401；请检查接口密钥")
+        h["tray"].showMessage.assert_not_called()
+
+
 def test_failed_auto_resume_replaces_the_auto_continue_promise() -> None:
     with app_harness() as h:
         app = h["app"]

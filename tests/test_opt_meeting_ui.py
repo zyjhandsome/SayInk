@@ -352,9 +352,11 @@ def test_meeting_3_remote_consent_disclosure_exclude_notes_and_batch_copy(
                     "text": box.text(),
                     "info": box.informativeText(),
                     "cb_text": cb.text() if has_cb else "",
+                    "default": box.defaultButton().text() if box.defaultButton() is not None else "",
                 }
             )
-            box._clicked_override = box.defaultButton()
+            chosen = next(button for button in box.buttons() if button.text() == "发送并生成")
+            box._clicked_override = chosen
             return int(QMessageBox.StandardButton.Ok)
 
         monkeypatch.setattr(QMessageBox, "exec", _fake_exec_exclude_notes)
@@ -374,11 +376,13 @@ def test_meeting_3_remote_consent_disclosure_exclude_notes_and_batch_copy(
             "参会人",
             "议程",
             "时间标记",
-            "我的笔记",
             "自定义词汇",
             "说话人称呼",
         ):
             assert expected_term in str(d1["text"])
+        assert "我的笔记" not in str(d1["text"])
+        assert "勾选" in str(d1["info"])
+        assert d1["default"] == "取消"
         assert d1["cb_text"] == "发送时包含「我的笔记」"
         assert len(captured_requests) == 1
         assert captured_requests[0].context.notes_user == ""
@@ -414,7 +418,9 @@ def test_meeting_3_remote_consent_disclosure_exclude_notes_and_batch_copy(
         d_batch = dialogs_seen[0]
         assert "确认后本机记住该地址，后续生成不再重复询问" in str(d_batch["info"])
         assert "这次批量生成只问这一次" not in str(d_batch["info"])
-        assert "我的笔记" in str(d_batch["text"])
+        assert "我的笔记" not in str(d_batch["text"])
+        assert "勾选" in str(d_batch["info"])
+        assert d_batch["default"] == "取消"
         assert len(captured_requests) >= 1
         assert captured_requests[0].context.notes_user == ""
     finally:

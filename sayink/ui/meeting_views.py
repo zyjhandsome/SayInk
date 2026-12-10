@@ -156,7 +156,11 @@ def notes_for_display(markdown: str, title: str) -> str:
         empty.append(match.group(1))
         return ""
 
-    rendered = re.sub(r"(?m)^## (决策|待办)\n(?:[ \t]*\n)*本场未识别到[ \t]*\n*(?=## |\Z)", compact, rendered)
+    rendered = re.sub(
+        r"(?m)^## ([^\n]+)\n(?:[ \t]*\n)*本场未识别到[ \t]*\n*(?=## |\Z)",
+        compact,
+        rendered,
+    )
     if empty:
         rendered = rendered.rstrip() + "\n\n" + " / ".join(empty) + "：暂未提取到明确内容，可对照文字稿核对。"
     return rendered.strip() + "\n" if rendered.strip() else ""

@@ -622,13 +622,15 @@ class TestGenerationQueue:
         assert controller.generating_for == second.id
         assert controller.queue_position(first.id) == 0
 
-    def test_failed_user_request_is_reported_and_not_kept(self, controller, config, history, calls):
+    def test_failed_user_request_stays_visible_and_does_not_retry(self, controller, config, history, calls):
         self._configure(config)
         record = self._ended(controller, history, "手动")
         assert controller.generate(record.id) is True
         controller._generator.last_error_transient = True
         controller._on_generation_error("纪要生成超时")
-        assert controller.store.queued_generation(record.id) is None
+        job = controller.store.queued_generation(record.id)
+        assert job is not None and job.failed and "超时" in job.last_error
+        assert not job.automatic
         assert not controller._retry_timer.isActive()
 
     def test_unconfirmed_remote_host_is_never_sent_automatically(self, controller, config, history, calls):
@@ -1077,6 +1079,160 @@ class TestMeetingPage:
         monkeypatch.setattr(controller, "generate", lambda *a, **k: calls.append(a))
         page._generate()
         assert calls == []
+
+    def test_restore_user_backup_keeps_an_open_draft_until_confirmed(self, page, controller, monkeypatch):
+        from PyQt6.QtWidgets import QMessageBox
+
+        record = controller.store.create_meeting(title="评审")
+        controller.store.end_meeting(record.id)
+        controller.store.save_notes(
+            record.id, template_id="general", model="m", json_payload="", markdown="AI 版", duration_ms=1,
+        )
+        assert controller.save_user_markdown(record.id, "手工确认版")
+        controller.store.save_notes(
+            record.id, template_id="general", model="m", json_payload="", markdown="新 AI 版", duration_ms=1,
+        )
+        controller.store.flush()
+        page.show_meeting(record.id)
+        page._toggle_edit()
+        page._notes_edit.setPlainText("刚补的结论：客户确认改到周一。")
+        assert page._editing_notes and page._restore_user_action.isEnabled()
+        chosen = {"accept": False}
+
+        def fake_exec(box):
+            box._clicked_override = next(
+                button for button in box.buttons()
+                if ("放弃" in button.text()) == chosen["accept"]
+            )
+            return 0
+
+        monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+        monkeypatch.setattr(
+            QMessageBox, "clickedButton",
+            lambda box: getattr(box, "_clicked_override", box.defaultButton()),
+        )
+        page._restore_user_backup()
+        assert page._editing_notes
+        assert page._notes_edit.toPlainText() == "刚补的结论：客户确认改到周一。"
+        assert controller.store.get_notes(record.id).markdown == "新 AI 版"
+        chosen["accept"] = True
+        page._restore_user_backup()
+        assert not page._editing_notes
+        assert controller.store.get_notes(record.id).markdown == "手工确认版"
+        assert "刚补的结论" not in controller.store.get_notes(record.id).markdown
+
+    def test_failed_generation_is_visible_after_leaving_the_meeting(self, page, controller, history):
+        record = controller.store.create_meeting(title="周五评审")
+        history.enqueue(_row(record.id, 0, "整理清单", speaker_id=1, started_at=record.started_at))
+        controller.store.end_meeting(record.id)
+        other = controller.store.create_meeting(title="另一场")
+        history.enqueue(_row(other.id, 0, "另一场内容", speaker_id=1, started_at=other.started_at))
+        controller.store.end_meeting(other.id)
+        controller.store.flush()
+        page.show_meeting(other.id)
+        controller._record_failure(record.id, "纪要生成失败: HTTP 401；请检查接口密钥", transient=False)
+        controller.store.flush()
+        page.refresh()
+        assert "纪要生成失败" in page._minutes_markers()[record.id]
+        assert page._status_label.text() == "" or not page._status_label.isVisible() or "401" not in page._status_label.text()
+        page.show_meeting(record.id)
+        assert "401" in page._status_label.text()
+        assert "纪要生成失败：纪要生成失败" not in page._status_label.text()
+        assert "生成失败" in page._notes_state.text() and "401" in page._notes_state.text()
+        assert page._generate_btn.isEnabled()
+
+    def test_plain_import_success_does_not_promise_timestamp_links(self, page, controller):
+        record = controller.import_transcript("团队确认周五复核。\n\n小周整理清单。", title="导入的纯文字会议")
+        assert record is not None
+        page.show_meeting(record.id)
+        page._on_generation_finished(record.id)
+        assert "时间戳" not in page._status_label.text()
+        assert "文字稿" in page._status_label.text()
+
+    def test_empty_transcript_disables_generate(self, page, controller):
+        record = controller.store.create_meeting(title="空白会议", source="microphone")
+        controller.store.end_meeting(record.id, ended_at=record.started_at + 500)
+        controller.store.flush()
+        page.show_meeting(record.id)
+        page._tab_notes.click()
+        assert page._generate_btn.text() == "生成纪要"
+        assert not page._generate_btn.isEnabled()
+        assert "文字稿为空" in page._generate_btn.toolTip()
+
+    def test_not_yet_generated_state_opens_the_minutes_tab(self, page, controller):
+        from PyQt6.QtCore import QEvent, QPointF, Qt
+        from PyQt6.QtGui import QMouseEvent
+
+        record = controller.store.create_meeting(title="还没纪要")
+        history_text = "有一段文字所以会停在文字稿。"
+        from sayink.history_store import SegmentRecord
+
+        controller._history.enqueue(SegmentRecord(
+            record.id, 0, record.started_at, raw_text=history_text, trigger_mode="meeting",
+            captured_at=record.started_at,
+        ))
+        controller.store.end_meeting(record.id, ended_at=record.started_at + 1000)
+        controller.store.flush()
+        page.show_meeting(record.id)
+        page._tab_transcript.click()
+        assert page._content_stack.currentIndex() == 1
+        assert "尚未生成纪要" in page._notes_state.text()
+        event = QMouseEvent(
+            QEvent.Type.MouseButtonPress, QPointF(2, 2), Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        assert page.eventFilter(page._notes_state, event)
+        assert page._tab_notes.isChecked()
+
+    def test_short_auto_generate_explains_the_skip_and_the_start(self, page, controller, config, history):
+        from sayink.meeting_session import AUTO_MIN_TRANSCRIPT_CHARS, MeetingOptions
+
+        config.set("llm.api_url", "http://localhost:11434/v1")
+        config.set("llm.model_name", "qwen2.5")
+        config.set("meeting.auto_generate", True)
+        short = controller.begin(MeetingOptions(title="短会"), _caps())
+        history.enqueue(_row(short.id, 0, "太短", speaker_id=1, started_at=short.started_at))
+        history.flush(timeout=2.0)
+        controller.finalize()
+        _pump(50)
+        assert controller.transcript_char_count(short.id) < AUTO_MIN_TRANSCRIPT_CHARS
+        assert f"不足 {AUTO_MIN_TRANSCRIPT_CHARS} 字" in page._status_label.text()
+        assert controller.queued_generation(short.id) is None
+
+        long_text = "这一段是足够长的会议内容，用来触发会后自动生成纪要。" * 12
+        long = controller.begin(MeetingOptions(title="长会"), _caps())
+        history.enqueue(_row(long.id, 0, long_text, speaker_id=1, started_at=long.started_at))
+        history.flush(timeout=2.0)
+        controller.finalize()
+        _pump(80)
+        status = page._status_label.text()
+        assert "已按默认模板开始生成纪要" in status or "正在生成纪要" in status
+
+    def test_interrupted_meeting_with_text_offers_backfill(self, page, controller, tmp_path):
+        import json
+
+        record = controller.store.create_meeting(title="异常退出前的周会", source="microphone")
+        from sayink.history_store import SegmentRecord
+
+        controller._history.enqueue(SegmentRecord(
+            record.id, 0, record.started_at, raw_text="已经写下的一句。", trigger_mode="meeting",
+            captured_at=record.started_at,
+        ))
+        controller._history.flush(timeout=2.0)
+        journal = tmp_path / "journal"
+        journal.mkdir()
+        (journal / "session.json").write_text(json.dumps({
+            "meeting_id": record.id, "complete": False, "samples": 16000,
+        }), encoding="utf-8")
+        (journal / "audio.f32").write_bytes(b"\x00\x00\x00\x00" * 100)
+        controller.store.end_meeting(record.id, ended_at=record.started_at + 6000, status="interrupted", audio_path=str(journal))
+        controller.store.flush()
+        page.show()
+        page.show_meeting(record.id)
+        _pump(50)
+        assert not page._tail_recover_bar.isHidden()
+        assert "补回" in page._tail_recover_label.text()
+        assert page._tail_recover_btn.isEnabled()
 
     def test_restore_previous_swaps_versions(self, page, controller):
         record = controller.store.create_meeting(title="评审")

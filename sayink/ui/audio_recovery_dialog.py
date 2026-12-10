@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
 
 from sayink.asr_correction import apply_glossary_variants
 from sayink.atomic_io import atomic_write_text
-from sayink.audio_recovery import recordings, delete_recording
+from sayink.audio_recovery import recordings, delete_recording, recovery_list_state
 from sayink.audio_utils import TARGET_SAMPLE_RATE
 from sayink.speech_recognizer import (
     decode_asr_slice,
@@ -493,7 +493,7 @@ class AudioRecoveryDialog(QDialog):
                 stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item.metadata.get("started_at", 0)))
             except (OSError, OverflowError, ValueError, TypeError):
                 stamp = "未知时间"
-            state = "已结束" if item.metadata.get("complete") else "异常中断 / 缓存失败"
+            state = recovery_list_state(item.metadata)
             matched = self._matched_meeting_for(item)
             suffix = f" · 原会议：{matched.display_title}" if matched is not None else ""
             self.items.addItem(f"{stamp} · {item.seconds / 60:.1f} 分钟 · {state}{suffix}")

@@ -2284,7 +2284,8 @@ class App(QObject):
             if self._meeting_user_paused:
                 return
             self._meeting_capture_pending = False
-            self._meeting.pause(f"采集中断：{self._friendly_error(error_msg)}")
+            self._capture_open_error = self._meeting_capture_pause_detail(error_msg)
+            self._meeting.pause(self._capture_open_error)
             self._sound.play_error()
             self._floating.show_meeting_paused(self._meeting.paused_detail)
             return
@@ -4380,13 +4381,20 @@ class App(QObject):
         if not self._meeting_active() or self._meeting_user_paused or self._recorder.is_continuous:
             return
         self._set_boundary_context_for_model(self._meeting.capabilities.model_id)
+        self._capture_open_error = ""
         self._recorder.start_continuous()
         if not self._recorder.is_continuous:
-            self._meeting.pause("音频设备打开失败 · 请检查设备后在会议页「继续采集」")
+            specific = str(getattr(self, "_capture_open_error", "") or "").strip()
+            self._capture_open_error = ""
+            if specific:
+                if self._meeting.paused_detail != specific:
+                    self._meeting.pause(specific)
+            else:
+                self._meeting.pause("音频设备打开失败 · 请检查设备后在会议页「继续采集」")
             self._floating.show_meeting_paused(self._meeting.paused_detail)
+            tray_text = specific or "会议采集无法开启，请检查音频设备设置。"
             self._tray.showMessage(
-                "SayInk", "会议采集无法开启，请检查音频设备设置。",
-                QSystemTrayIcon.MessageIcon.Warning, 6000,
+                "SayInk", tray_text, QSystemTrayIcon.MessageIcon.Warning, 6000,
             )
             return
         set_paused = getattr(self._recorder, "set_paused", None)
@@ -4615,14 +4623,35 @@ class App(QObject):
                 "SayInk", message, QSystemTrayIcon.MessageIcon.Information, 5000
             )
 
-    def _on_minutes_failed(self, meeting_id: str, message: str) -> None:
-        log.warning("纪要生成失败: %s", message)
+    def _minutes_failure_is_on_screen(self, meeting_id: str) -> bool:
         main = self._main
         if main is None or not main.isVisible():
-            job = self._meeting.queued_generation(meeting_id)
-            text = (f"纪要自动生成失败：{message.rstrip('。')}。可到「会议」页重试。" if job is not None and job.automatic
-                    else f"会议内容处理失败：{message}")
-            self._tray.showMessage("SayInk", text, QSystemTrayIcon.MessageIcon.Warning, 8000)
+            return False
+        panel = getattr(main, "meeting_panel", None)
+        if panel is None:
+            return False
+        if getattr(panel, "_batch_mode", False):
+            return True
+        return str(getattr(panel, "current_meeting_id", "") or "") == meeting_id
+
+    def _meeting_capture_pause_detail(self, error_msg: str) -> str:
+        raw = str(error_msg or "").strip()
+        # The recorder already names a privacy failure. The generic 「音频设备」
+        # hint would replace that sentence because it also contains those words.
+        if "系统隐私" in raw or raw.startswith("无法访问音频设备"):
+            friendly = raw
+        else:
+            friendly = self._friendly_error(raw)
+        return " · ".join(part.strip() for part in str(friendly).splitlines() if part.strip())
+
+    def _on_minutes_failed(self, meeting_id: str, message: str) -> None:
+        log.warning("纪要生成失败: %s", message)
+        if self._minutes_failure_is_on_screen(meeting_id):
+            return
+        job = self._meeting.queued_generation(meeting_id)
+        text = (f"纪要自动生成失败：{message.rstrip('。')}。可到「会议」页重试。" if job is not None and job.automatic
+                else f"会议内容处理失败：{message}")
+        self._tray.showMessage("SayInk", text, QSystemTrayIcon.MessageIcon.Warning, 8000)
 
     # ── Settings ──────────────────────────────────────
 
