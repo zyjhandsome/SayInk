@@ -10,7 +10,6 @@ from collections import deque
 from contextlib import closing
 from dataclasses import dataclass, replace
 import inspect
-import logging
 from pathlib import Path
 import time
 from typing import Callable, Iterator
