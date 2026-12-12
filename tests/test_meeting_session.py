@@ -1673,6 +1673,35 @@ class TestMeetingPageAuxDownload:
         page._update_card_notes()
         assert not page._card_dl_btn.isVisibleTo(page)
 
+    def test_start_card_explains_mixed_speaker_separation(self, page, monkeypatch):
+        monkeypatch.setattr("sayink.ui.meeting_page.missing_aux_models", list)
+        page._opt_source.setCurrentIndex(page._opt_source.findData("mixed"))
+        page._update_card_notes()
+        text = page._card_notes.text()
+        assert "自动区分发言人" in text
+        assert "麦克风" in text
+        assert "电脑" in text
+        assert "姓名需要核对" in text
+
+    def test_start_card_names_a_missing_speaker_model(self, page, monkeypatch):
+        monkeypatch.setattr(
+            "sayink.ui.meeting_page.missing_aux_models",
+            lambda: [{"id": "speaker-campplus", "name": "说话人嵌入 CAM++", "size_mb": 28}],
+        )
+        page._update_card_notes()
+        text = page._card_notes.text()
+        assert "不能按完整方式自动区分" in text
+        assert "姓名需要核对" not in text
+
+    def test_live_review_uses_the_meeting_recording_choice(self, page, controller, config):
+        from sayink.meeting_session import MeetingOptions, resolve_capabilities
+
+        options = MeetingOptions(title="本场录音", vad="energy", save_audio=True)
+        caps = resolve_capabilities(config, options, dictation_model_id="funasr-nano")
+        controller.begin(options, caps)
+        config.set("meeting.save_audio", False)
+        assert page._session_recording_saved() is True
+
     def test_live_view_offers_download_and_reports_result(self, page, controller, monkeypatch):
         missing = [{"id": "silero-vad", "name": "Silero VAD", "size_mb": 2}]
         monkeypatch.setattr("sayink.ui.meeting_page.missing_aux_models", lambda: missing)

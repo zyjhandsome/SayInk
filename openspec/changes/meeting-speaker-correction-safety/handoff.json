@@ -1,0 +1,112 @@
+{
+  "schema_version": "delivery-handoff/v1",
+  "family_version": "delivery-family/1.6",
+  "type": "delivery-handoff",
+  "handoff_id": "meeting-speaker-correction-safety-plan-tasks-20261212T161224-e6ca838d-ecad-481e-80b4-1fd61d4c8639",
+  "previous_handoff_id": "meeting-speaker-correction-safety-frame-spec-20261212T160253-1eae665e-ce8f-4a78-bbfe-a8964ccc8165",
+  "generated_at": "2026-12-12T16:12:24Z",
+  "stage": "delivery-plan-tasks",
+  "source_revision": {
+    "repo_head": "a4a73ad848d4b6b946455c3c1048b1c297ca5ebd",
+    "artifact_revision": "sha256:f827631a1a065c67e4eb682279a68282f055076be3da5dc851a4eac518b873ea",
+    "revision_algo": 2,
+    "state_observed_at": "2026-12-12T16:12:24Z"
+  },
+  "state_source": {
+    "kind": "openspec_change",
+    "label": "change #meeting-speaker-correction-safety",
+    "anchor": "openspec/changes/meeting-speaker-correction-safety"
+  },
+  "capability_snapshot": {
+    "memory": "ok",
+    "openspec": "initialized",
+    "superpowers": "loaded"
+  },
+  "capability_bindings": {
+    "openspec": {
+      "version": "2.2.0",
+      "schema": "spec-driven",
+      "operations": {
+        "initialize_repo": "openspec init",
+        "create_change": "openspec new change",
+        "inspect_change": "openspec status --change --json",
+        "continue_artifacts": "openspec instructions <artifact> --change --json",
+        "apply_tasks": null,
+        "validate_structure": "openspec validate --type change --json",
+        "verify_coherence": null,
+        "archive_change": "openspec archive"
+      }
+    },
+    "memory": {
+      "server": "user-codebase-memory-mcp",
+      "schema_version": null,
+      "resolved_tools": ["list_projects", "search_graph"]
+    },
+    "superpowers": {
+      "source": "superpowers",
+      "version": null,
+      "resolved_methods": ["writing-plans", "test-driven-development"]
+    },
+    "subagents": {
+      "max_concurrency": null,
+      "worktree_support": "unknown",
+      "independent_review": "available"
+    }
+  },
+  "presentation_capability": {
+    "mode": "markdown",
+    "source": "detected"
+  },
+  "gate_status": {
+    "status": "pass",
+    "summary": "实现闸门已批准：按六条任务实施。不改声纹参数，不改数据库表。",
+    "evidence": [
+      "openspec validate meeting-speaker-correction-safety --type change: valid true",
+      "validate_delivery_change.mjs: PASS",
+      "record-gate impl approved by 用户 bound to sha256:f827631a1a065c67e4eb682279a68282f055076be3da5dc851a4eac518b873ea"
+    ],
+    "approved_by": "用户",
+    "approved_at": "2026-12-12T16:16:00Z",
+    "binds_to_revision": "sha256:f827631a1a065c67e4eb682279a68282f055076be3da5dc851a4eac518b873ea",
+    "accepted_warning_ids": []
+  },
+  "evidence_mode": "full",
+  "next_skill": "delivery-execute-verify",
+  "next_action": null,
+  "required_inputs": [],
+  "stop_condition": "",
+  "stage_payload": {
+    "plan_tasks": ["任务 1", "任务 2", "任务 3", "任务 4", "任务 5", "任务 6"],
+    "plan_decisions": {
+      "agent_decided": ["D1 单提交按钮", "D2 撤销核对可见会议", "D3 合并传入确认姓名", "D4 仅具名音轨按 route 截断", "D5 会议包装导入重叠后处理", "D6 按能否回放切换待核对文案"],
+      "user_decided": ["规格范围：纠错写库、双轨补回、重叠提示、开始卡片和无录音文案"],
+      "returned_to_frame": [],
+      "remaining_blockers": []
+    },
+    "traceability": ["design.md 需求追溯表覆盖八条 Requirement"],
+    "readiness_result": {
+      "blockers": [],
+      "warnings": [],
+      "suggestions": ["任务 1、2、6 共用会议控制器，顺序执行"]
+    },
+    "validation_plan": ["python -m pytest tests/test_meeting_live_speakers.py tests/test_audit_meeting_data.py tests/test_opt_meeting_ui.py tests/test_media_import.py tests/test_meeting_reliability.py tests/test_meeting_session.py -q --tb=line"],
+    "quality_profiles": {
+      "functional": "required",
+      "visual": "not_required",
+      "accessibility": "not_required",
+      "performance": "not_required",
+      "compatibility": "required"
+    },
+    "visual_validation_plan": [],
+    "risk_gates": ["design", "tasks", "rollback", "security", "validation"],
+    "parallel_ownership": []
+  },
+  "presentation": {
+    "schema": "delivery-presentation/v1",
+    "from_task": "计划·就绪审查完成",
+    "to_task": "实施·按 tasks.md 执行（任务勾选属 Execute 阶段）",
+    "summary": "实现闸门已批准。从任务 1 开始，先写失败测试。",
+    "evidence": ["实现闸门已批准"],
+    "continue_prompt": "请使用 delivery-execute-verify"
+  }
+}

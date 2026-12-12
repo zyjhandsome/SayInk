@@ -119,6 +119,25 @@ def _drain_layout(view, seconds: float = 5.0) -> None:
         time.sleep(0.005)
 
 
+def test_review_without_a_recording_does_not_ask_for_replay():
+    line = TranscriptLine(1_000, 1, "重叠的一句话")
+    html = build_transcript_html(
+        [line], {1: "张三"}, links=True, sequences=[7], review_by_seq={7: "overlap"}, playable=False,
+    )
+    assert "请回听核对" not in html
+    assert "归属待核对" in html
+    assert "本场未保存录音" in html
+
+
+def test_review_with_audio_keeps_the_replay_link():
+    line = TranscriptLine(1_000, 1, "重叠的一句话")
+    html = build_transcript_html(
+        [line], {1: "张三"}, links=True, sequences=[7], review_by_seq={7: "overlap"}, playable=True,
+    )
+    assert "请回听核对" in html
+    assert "seek-ms:1000" in html
+
+
 def test_speaker_correction_retargets_action_links_without_rebuilding():
     lines = [
         TranscriptLine(i * 8000, (i % 2) + 1, "第一行内容\n第二行内容" if i == 3 else f"第{i}段发言")

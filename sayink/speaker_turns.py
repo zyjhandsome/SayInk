@@ -11,7 +11,7 @@ stable following voice. Recovered pieces cannot seed or update profiles.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import math
 import threading
@@ -75,6 +75,31 @@ class SpeakerTurn:
     embedding: np.ndarray
     learnable: bool
     review: str = ""
+
+
+def review_turns_for_overlap(detector, guard, clip, cancelled=None):
+    """Mark turns the activity guard finds overlapping.
+
+    A stable dominant voice can pass the turn detector without this check.
+    Failure keeps the words and blocks voice learning instead of dropping them.
+    """
+    turns = detector(clip, cancelled=cancelled)
+    if not turns or guard is None:
+        return turns
+    try:
+        evidence = guard.analyze(clip, cancelled=cancelled)
+    except InterruptedError:
+        raise
+    except Exception:
+        log.warning("未能核对发言重叠", exc_info=True)
+        return [replace(turn, learnable=False, review="unlearnable") for turn in turns]
+    overlaps = getattr(evidence, "overlaps", ()) or ()
+    return [
+        replace(turn, learnable=False, review="overlap")
+        if any(start < turn.stop and turn.start < stop for start, stop in overlaps)
+        else turn
+        for turn in turns
+    ]
 
 
 @dataclass(frozen=True)

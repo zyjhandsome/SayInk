@@ -119,11 +119,21 @@ def _segment_clock_ms(segment: SegmentRecord) -> int:
 
 
 def _route_caption(route: str) -> str:
-    return {"mic": "麦克风", "system": "电脑声音"}.get((route or "").strip(), "")
+    value = (route or "").strip().lower()
+    if value in {"mic", "microphone"}:
+        return "麦克风"
+    if value == "system":
+        return "电脑声音"
+    return ""
 
 
 def _speaker_heading(segment: SegmentRecord) -> str:
+    from sayink.minutes_prompts import review_note
+
     heading = f"说话人 {int(segment.speaker_id)}" if int(segment.speaker_id) > 0 else "说话人待确认"
+    note = review_note(str(getattr(segment, "speaker_review", "") or ""))
+    if note:
+        heading = f"{heading}{note}"
     route = _route_caption(segment.speaker_route)
     if route:
         return f"{heading} · {route}"
@@ -435,6 +445,7 @@ def _segment_to_export_dict(segment: SegmentRecord, *, prefer_raw: bool = False)
         "model": segment.model,
         "speaker_id": int(segment.speaker_id),
         "speaker_route": segment.speaker_route,
+        "speaker_review": str(getattr(segment, "speaker_review", "") or ""),
     }
 
 

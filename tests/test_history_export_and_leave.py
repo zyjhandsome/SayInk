@@ -147,6 +147,35 @@ def test_history_export_single_and_batch_builders_handle_speakers_and_suppressed
     assert suggest_batch_export_filename(now_ms=1_700_000_100_000).endswith(".md")
 
 
+def test_history_export_keeps_an_overlap_review_mark():
+    from sayink.ui.history_export import build_single_session_json
+
+    summary = SessionSummary(
+        session_id="sess:overlap",
+        created_at=1_700_000_000_000,
+        segment_count=1,
+        source="system",
+        target_app="",
+        preview="重叠",
+    )
+    segments = [
+        SegmentRecord(
+            "sess:overlap", 0, 1_700_000_001_000, "两个人同时说", "两个人同时说",
+            "system", 2000, "", "continuous", "funasr-nano",
+            speaker_id=1, speaker_route="system", speaker_review="overlap",
+        ),
+        SegmentRecord(
+            "sess:overlap", 1, 1_700_000_004_000, "下一位说清楚了", "下一位说清楚了",
+            "system", 1500, "", "continuous", "funasr-nano",
+            speaker_id=2, speaker_route="mic",
+        ),
+    ]
+    plain = history_export.build_single_session_plain(summary, segments)
+    assert "归属待核对" in plain
+    payload = build_single_session_json(summary, segments)
+    assert '"speaker_review": "overlap"' in payload
+
+
 def test_history_try_leave_closes_untouched_and_saves_valid_inline_edits(qapp):
     store = _FakeHistoryStore()
     window = HistoryWindow(store)

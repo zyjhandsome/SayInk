@@ -627,22 +627,112 @@ class AudioRecoveryDialog(QDialog):
         else:
             base_ms = int(meeting.started_at)
         existing = self.meeting_store.get_segments(meeting.id) if self.meeting_store is not None else []
-        if not existing:
+        route = self._incoming_route(item)
+        peers = [
+            segment for segment in existing
+            if self._normalize_route(getattr(segment, "speaker_route", "")) == route
+        ] if route else list(existing)
+        if not peers:
             return (base_ms, None, None, 0)
         starts = [
             int(s.captured_at) if int(s.captured_at or 0) > 0
             else max(0, int(s.created_at) - max(0, int(s.duration_ms or 0)))
-            for s in existing
+            for s in peers
         ]
         ends = [
             st + max(0, int(s.duration_ms or 0))
-            for st, s in zip(starts, existing, strict=True)
+            for st, s in zip(starts, peers, strict=True)
         ]
         last_start = max(starts)
         last_end = max(ends)
         cutoff_epoch = max(last_start + 1, last_end - 100)
         min_off = max(0, cutoff_epoch - base_ms)
         return (base_ms, last_start, last_end, min_off)
+
+    @staticmethod
+    def _normalize_route(route: str) -> str:
+        value = str(route or "").strip().lower()
+        if value in {"mic", "microphone"}:
+            return "mic"
+        if value == "system":
+            return "system"
+        return ""
+
+    def _incoming_route(self, item) -> str:
+        track = str(getattr(item, "track", "audio") or "audio")
+        return self._normalize_route(track)
+
+    @staticmethod
+    def _segment_bounds(segment, base_ms: int) -> tuple[int, int]:
+        start = (
+            int(segment.captured_at) if int(segment.captured_at or 0) > 0
+            else max(0, int(segment.created_at) - max(0, int(segment.duration_ms or 0)))
+        )
+        end = start + max(0, int(segment.duration_ms or 0))
+        return max(0, start - base_ms), max(0, end - base_ms)
+
+    @staticmethod
+    def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        ordered = sorted((int(start), int(end)) for start, end in intervals if int(end) > int(start))
+        if not ordered:
+            return []
+        merged = [list(ordered[0])]
+        for start, end in ordered[1:]:
+            if start <= merged[-1][1] + 100:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        return [(int(start), int(end)) for start, end in merged]
+
+    @classmethod
+    def _fully_covered(cls, start: int, end: int, covered: list[tuple[int, int]]) -> bool:
+        if end <= start:
+            return False
+        inner_start, inner_end = start + 100, end - 100
+        if inner_end <= inner_start:
+            midpoint = (start + end) // 2
+            return any(left <= midpoint <= right for left, right in covered)
+        cursor = inner_start
+        for left, right in covered:
+            if right < cursor:
+                continue
+            if left > cursor:
+                return False
+            cursor = max(cursor, right)
+            if cursor >= inner_end:
+                return True
+        return False
+
+    @staticmethod
+    def _text_key(text: str) -> str:
+        return " ".join(str(text or "").split())
+
+    def _slice_already_saved(self, start: int, end: int, text: str, route: str, segments, base_ms: int) -> bool:
+        same_route = [
+            segment for segment in segments
+            if self._normalize_route(getattr(segment, "speaker_route", "")) == route
+        ]
+        same_cover = self._merge_intervals([self._segment_bounds(segment, base_ms) for segment in same_route])
+        if route and self._fully_covered(start, end, same_cover):
+            return True
+        if not route:
+            any_cover = self._merge_intervals([self._segment_bounds(segment, base_ms) for segment in segments])
+            if self._fully_covered(start, end, any_cover):
+                return True
+        key = self._text_key(text)
+        if not key or not route:
+            return False
+        for segment in segments:
+            other = self._normalize_route(getattr(segment, "speaker_route", ""))
+            if other == route or (other and route):
+                continue
+            other_start, other_end = self._segment_bounds(segment, base_ms)
+            if other_end <= start + 100 or end <= other_start + 100:
+                continue
+            existing = getattr(segment, "raw_text", "") or getattr(segment, "polished_text", "")
+            if self._text_key(existing) == key:
+                return True
+        return False
 
     def _commit_backfill_segments(
         self,
@@ -657,23 +747,25 @@ class AudioRecoveryDialog(QDialog):
         if self.meeting_store.get_meeting(meeting.id) is None:
             self.status.setText("原会议已不存在，未改动本机恢复缓存。")
             return 0
-        _b, last_start, last_end, _m = self._backfill_cutoff(item, meeting)
+        _b, _last_start, _last_end, _m = self._backfill_cutoff(item, meeting)
+        existing = self.meeting_store.get_segments(meeting.id)
+        route = self._incoming_route(item)
         fresh: list[tuple[int, int, str]] = []
         for off_ms, dur_ms, text in decoded_segments:
             cleaned = str(text or "").strip()
             if not cleaned:
                 continue
-            cap_at = base_ms + max(0, int(off_ms))
-            if last_start is not None and not (cap_at > last_start and cap_at >= (last_end or 0) - 100):
+            start = max(0, int(off_ms))
+            end = start + max(1, int(dur_ms or 1))
+            if self._slice_already_saved(start, end, cleaned, route, existing, _b):
                 continue
-            fresh.append((max(0, int(off_ms)), max(1, int(dur_ms or 1)), cleaned))
+            fresh.append((start, max(1, int(dur_ms or 1)), cleaned))
         if not fresh:
             self.status.setText("没有新的未保存片段需要补回（原会议已包含最新内容）。")
             return 0
         existing = self.meeting_store.get_segments(meeting.id)
         next_seq = max((int(s.seq) for s in existing), default=0) + 1
-        track = str(getattr(item, "track", "audio") or "audio")
-        route = "system" if track == "system" else ("microphone" if track == "microphone" else "")
+        route = self._incoming_route(item)
         meta = getattr(item, "metadata", None) or {}
         model_name = str(meta.get("model_id") or getattr(meeting, "model_id", "") or "")
         source = str(getattr(meeting, "source", "") or "mixed")
@@ -692,9 +784,9 @@ class AudioRecoveryDialog(QDialog):
                     INSERT INTO history (
                       session_id, seq, created_at, raw_text, polished_text,
                       source, duration_ms, target_app, trigger_mode, model,
-                      speaker_id, speaker_route, captured_at, corrected_text, speaker_locked
+                      speaker_id, speaker_route, captured_at, corrected_text, speaker_locked, speaker_review
                     )
-                    SELECT ?, ?, ?, ?, ?, ?, ?, '', 'meeting', ?, 0, ?, ?, '', 0
+                    SELECT ?, ?, ?, ?, ?, ?, ?, '', 'meeting', ?, 0, ?, ?, '', 0, 'unlearnable'
                     WHERE NOT EXISTS (
                       SELECT 1 FROM history WHERE session_id = ? AND seq = ? AND trigger_mode = 'meeting'
                     )
@@ -725,7 +817,9 @@ class AudioRecoveryDialog(QDialog):
             self.status.setText("补回原会议失败：数据库写入未完成，请稍后重试。")
             return 0
         count = len(fresh)
-        self.status.setText(f"已将 {count} 段新识别内容补回「{meeting.display_title}」。")
+        self.status.setText(
+            f"已将 {count} 段新识别内容补回「{meeting.display_title}」。这些段落的人物仍需核对。"
+        )
         self.meeting_backfilled.emit(meeting.id, count)
         return count
 

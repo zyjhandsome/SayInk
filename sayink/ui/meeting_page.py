@@ -2062,6 +2062,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._start_btn.setStyleSheet(ss.BTN_ACCENT_SM)
 
     def _render_detail(self) -> None:
+        self._live_ui.sync_speaker_undo_buttons()
         importing = bool(getattr(self._ctrl, "importing_media", False))
         if importing and self._import_owns_detail:
             self._show_import_detail()
@@ -2506,6 +2507,14 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._export_actions["srt"].setEnabled(has_transcript and self._transcript_has_times)
         self._export_actions["all"].setEnabled(bool(self._detail_id))
 
+    def _session_recording_saved(self) -> bool:
+        """Whether this live meeting is keeping audio, not the setting changed later."""
+        options = getattr(self._ctrl, "options", None)
+        saved = getattr(options, "save_audio", None) if options is not None else None
+        if saved is not None:
+            return bool(saved)
+        return bool(self._config.get("meeting.save_audio", True))
+
     def _transcript_html(
         self, lines, names: dict[int, str], *, links: bool = False, highlight: int = -1, live: bool = False,
         show_speakers: bool = True, show_times: bool = True, label_unknown: bool = True, playable: bool = False,
@@ -2538,6 +2547,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             show_times=show_times,
             label_unknown=label_unknown,
             playable=playable,
+            saved_recording=self._session_recording_saved() if live else playable,
             review_by_seq=reviews,
         )
         rec = self._ctrl.current if live else (self._store.get_meeting(meeting_id) if meeting_id else None)
@@ -3688,9 +3698,15 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         else:
             self._speaker_name_drafts.pop(key, None)
 
-    def _confirm_speaker_merge(self, speaker_id: int, name: str) -> bool:
+    def _confirm_speaker_merge(self, speaker_id: int, name: str, *, meeting_id: str | None = None) -> bool:
         from sayink.ui.prompts import confirm_box
 
+        meeting_id = meeting_id or self._detail_id
+        moving = 0
+        if meeting_id:
+            moving = sum(
+                1 for segment in self._store.get_segments(meeting_id) if int(segment.speaker_id) == int(speaker_id)
+            )
         box, merge_btn = confirm_box(
             self,
             "合并说话人",
@@ -3698,7 +3714,10 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             accept="永久并入",
             cancel="取消",
             destructive=True,
-            informative_text=f"说话人{speaker_id}的全部发言会并入「{name}」，之后不能自动拆开。",
+            informative_text=(
+                f"说话人{speaker_id}的 {moving} 段发言会并入「{name}」，之后不能自动拆开。"
+                f"合并后的姓名是「{name}」。"
+            ),
         )
         with _quiet_tooltips(self):
             box.exec()
@@ -3725,12 +3744,14 @@ class MeetingPage(MeetingPageDelegates, QWidget):
                 if sid != speaker_id and (existing or "").strip() == name
             )
             if duplicate_sids:
-                if confirm_duplicate and not self._confirm_speaker_merge(speaker_id, name):
+                if confirm_duplicate and not self._confirm_speaker_merge(
+                    speaker_id, name, meeting_id=meeting_id,
+                ):
                     return False
                 target_sid = duplicate_sids[0]
                 merge_fn = getattr(self._ctrl, "merge_speakers", None)
                 if callable(merge_fn):
-                    merged = bool(merge_fn(meeting_id, speaker_id, target_sid))
+                    merged = bool(merge_fn(meeting_id, speaker_id, target_sid, confirmed_name=name))
                 else:
                     segments = [
                         s for s in self._store.get_segments(meeting_id)
@@ -3748,9 +3769,11 @@ class MeetingPage(MeetingPageDelegates, QWidget):
                 if not merged:
                     self._speaker_edit_status(meeting_id, "姓名尚未保存，请在整理完成后重试。")
                     return False
+                self._live_ui.invalidate_speaker_undo(meeting_id)
+                saved_name = self._ctrl.speaker_names(meeting_id).get(target_sid) or name
                 self._speaker_edit_status(
                     meeting_id,
-                    f"已将说话人{speaker_id}并入「{name}」",
+                    f"已将说话人{speaker_id}并入「{saved_name}」",
                     transient=True,
                 )
                 return True

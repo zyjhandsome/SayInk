@@ -1248,6 +1248,7 @@ class MeetingController(QObject):
                 self._frozen_elapsed_ms = 0
         self._last_drain_pending = self.pending_segment_count()
         self._set_state(MeetingState.DRAINING)
+        log.info("会议开始收尾，剩余 %d 段未识别", self._last_drain_pending)
         self._drain_timer.start()
         self._poll_drain()
 
@@ -1258,6 +1259,7 @@ class MeetingController(QObject):
         rem = self.pending_segment_count()
         if rem > 0:
             if rem != self._last_drain_pending:
+                log.info("会议收尾仍在进行，剩余 %d 段（上一轮 %d 段）", rem, self._last_drain_pending)
                 self._last_drain_pending = rem
                 self.state_changed.emit(MeetingState.DRAINING)
             return
@@ -2445,6 +2447,7 @@ class MeetingController(QObject):
         meeting_id: str,
         source_speaker_id: int | str,
         target_speaker_id: int | str,
+        confirmed_name: str | None = None,
     ) -> MeetingRecord | None:
         """Atomically merge ``source_speaker_id`` into ``target_speaker_id``."""
         src = coerce_speaker_id(source_speaker_id)
@@ -2466,8 +2469,11 @@ class MeetingController(QObject):
         old_src_label = src_row.label if src_row is not None else speaker_label(src)
         old_dst_label = dst_row.label if dst_row is not None else speaker_label(dst)
 
-        if dst_row is not None and (dst_row.display_name or dst_row.name_locked):
-            target_display: str | None = dst_row.display_name
+        confirmed = str(confirmed_name or "").strip()
+        if confirmed:
+            target_display: str | None = confirmed
+        elif dst_row is not None and (dst_row.display_name or dst_row.name_locked):
+            target_display = dst_row.display_name
         elif src_row is not None and src_row.display_name:
             target_display = src_row.display_name
         elif dst_row is not None and dst_row.suggested_name:
@@ -2717,7 +2723,9 @@ class MeetingController(QObject):
         self.meeting_changed.emit(meeting_id)
         return True
 
-    def confirm_segment_speaker_lock(self, meeting_id: str, seq: int) -> bool:
+    def confirm_segment_speaker_lock(
+        self, meeting_id: str, seq: int, expected_speaker_id: int | None = None,
+    ) -> bool:
         """Mark the current assignment as checked without changing the number or the minutes."""
         record = self._store.get_meeting(meeting_id)
         if record is None or record.status not in (STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED):
@@ -2729,9 +2737,13 @@ class MeetingController(QObject):
         segment = self._store.get_segment(meeting_id, seq)
         if segment is None or int(segment.speaker_id) <= 0:
             return False
+        if expected_speaker_id is not None and int(segment.speaker_id) != int(expected_speaker_id):
+            return False
         notes = self._store.get_notes(meeting_id)
         changed_before = bool(notes and notes.transcript_changed)
-        self._store.confirm_segment_speaker_lock(meeting_id, seq)
+        self._store.confirm_segment_speaker_lock(
+            meeting_id, seq, expected_speaker_id=expected_speaker_id,
+        )
         if not self._store.flush():
             return False
         saved = self._store.get_segment(meeting_id, seq)

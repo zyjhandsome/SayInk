@@ -131,6 +131,7 @@ class _SegmentContext:
     recognized_text: str | None = None
     speaker_vector: np.ndarray | None = None
     speaker_learnable: bool | None = None
+    speaker_review: str = ""
     utterance: UtteranceContext | None = None
 
 

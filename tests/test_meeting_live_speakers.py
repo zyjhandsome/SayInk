@@ -9,12 +9,12 @@ import pytest
 from PyQt6.QtCore import QEvent, QPointF, Qt, QUrl
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtTest import QSignalSpy
-from PyQt6.QtWidgets import QApplication, QDialog
+from PyQt6.QtWidgets import QApplication, QDialog, QPushButton
 
 from sayink.history_store import HistoryStore, SegmentRecord, _DDL
 from sayink.meeting_session import MeetingController, MeetingOptions, MeetingState, resolve_capabilities
 from sayink.meeting_store import MeetingStore
-from sayink.ui.meeting_page import MeetingPage, _SegmentSpeakerDialog, _SegmentTextDialog
+from sayink.ui.meeting_page import MeetingPage, PAGE_BROWSE, _SegmentSpeakerDialog, _SegmentTextDialog
 
 
 def _unit(*values):
@@ -596,6 +596,220 @@ def test_a_wrong_speaker_correction_can_be_cleared_confirmed_and_undone(live_mee
     page._undo_speaker_correction()
     back = controller.store.get_segment(record.id, 7)
     assert back.speaker_id == original.speaker_id and not back.speaker_locked
+
+
+def _commit_buttons(dialog):
+    return [button for button in dialog.findChildren(QPushButton) if button.text() != "取消"]
+
+
+def _choose_and_commit(dialog, speaker_id):
+    dialog.speaker_combo.setCurrentIndex(dialog.speaker_combo.findData(speaker_id))
+    commits = _commit_buttons(dialog)
+    assert len(commits) == 1
+    commits[0].click()
+
+
+def test_choosing_another_speaker_commits_that_speaker(live_meeting, monkeypatch):
+    page, controller, _history, record = live_meeting
+    page.show()
+    current = controller.store.get_segment(record.id, 7)
+    target = next(
+        s.speaker_id for s in controller.store.get_segments(record.id)
+        if s.speaker_id > 0 and s.speaker_id != current.speaker_id
+    )
+    controller.rename_speaker(record.id, target, "李四")
+    controller.store.write_segment_speaker_state(record.id, 7, current.speaker_id, False, "overlap")
+    assert controller.store.flush()
+
+    def choose_other(self):
+        _choose_and_commit(self, target)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(_SegmentSpeakerDialog, "exec", choose_other)
+    page._prompt_segment_speaker(7, meeting_id=record.id)
+    saved = controller.store.get_segment(record.id, 7)
+    assert saved.speaker_id == target
+    assert saved.speaker_locked
+    assert saved.speaker_review == ""
+    assert "李四" in page._live_speaker_feedback.text()
+
+
+def test_confirming_the_same_speaker_only_locks_it(live_meeting, monkeypatch):
+    page, controller, _history, record = live_meeting
+    page.show()
+    current = controller.store.get_segment(record.id, 7)
+    controller.rename_speaker(record.id, current.speaker_id, "张三")
+    controller.store.write_segment_speaker_state(record.id, 7, current.speaker_id, False, "overlap")
+    assert controller.store.flush()
+
+    def keep_current(self):
+        _choose_and_commit(self, current.speaker_id)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(_SegmentSpeakerDialog, "exec", keep_current)
+    page._prompt_segment_speaker(7, meeting_id=record.id)
+    saved = controller.store.get_segment(record.id, 7)
+    assert saved.speaker_id == current.speaker_id
+    assert saved.speaker_locked
+    assert saved.speaker_review == ""
+    assert "张三" in page._live_speaker_feedback.text()
+    assert "改为" not in page._live_speaker_feedback.text()
+
+
+def test_cancel_segment_speaker_dialog_writes_nothing(live_meeting, monkeypatch):
+    page, controller, _history, record = live_meeting
+    current = controller.store.get_segment(record.id, 7)
+    controller.store.write_segment_speaker_state(record.id, 7, current.speaker_id, False, "overlap")
+    assert controller.store.flush()
+
+    def cancel(self):
+        self.speaker_combo.setCurrentIndex(self.speaker_combo.findData(0))
+        self.reject()
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(_SegmentSpeakerDialog, "exec", cancel)
+    page._prompt_segment_speaker(7, meeting_id=record.id)
+    saved = controller.store.get_segment(record.id, 7)
+    assert saved.speaker_id == current.speaker_id
+    assert not saved.speaker_locked
+    assert saved.speaker_review == "overlap"
+
+
+def _lock_segment_for_undo(page, controller, record):
+    current = controller.store.get_segment(record.id, 7)
+    target = next(
+        s.speaker_id for s in controller.store.get_segments(record.id)
+        if s.speaker_id > 0 and s.speaker_id != current.speaker_id
+    )
+    assert controller.correct_segment_speaker(record.id, 7, target)
+    page._remember_speaker_undo(
+        record.id, 7, (current.speaker_id, bool(current.speaker_locked), str(current.speaker_review or "")),
+    )
+    return current, target
+
+
+def test_undo_from_another_meeting_leaves_the_original_unchanged(live_meeting):
+    page, controller, history, record = live_meeting
+    _current, target = _lock_segment_for_undo(page, controller, record)
+    other = controller.store.create_meeting(title="会议乙")
+    assert controller.store.flush()
+    history.enqueue(SegmentRecord(
+        other.id, 1, other.started_at, raw_text="乙的发言", speaker_id=1, trigger_mode="meeting",
+    ))
+    assert history.flush()
+    page._detail_id = other.id
+    page._stack.setCurrentIndex(PAGE_BROWSE)
+    page._undo_speaker_correction()
+    kept = controller.store.get_segment(record.id, 7)
+    assert kept.speaker_id == target and kept.speaker_locked
+    assert controller.store.get_segment(other.id, 1).raw_text == "乙的发言"
+
+
+def test_undo_after_returning_to_the_same_meeting_restores_the_segment(live_meeting):
+    page, controller, _history, record = live_meeting
+    current, target = _lock_segment_for_undo(page, controller, record)
+    page._detail_id = record.id
+    page._undo_speaker_correction()
+    restored = controller.store.get_segment(record.id, 7)
+    assert restored.speaker_id == current.speaker_id
+    assert bool(restored.speaker_locked) == bool(current.speaker_locked)
+    assert target != current.speaker_id
+
+
+def test_merge_stores_the_confirmed_name_not_the_source_manual_name(live_meeting, monkeypatch):
+    page, controller, _history, record = live_meeting
+    page.show()
+    controller.rename_speaker(record.id, 1, "主持人")
+    controller.store.set_speaker(record.id, 2, suggested_name="李四")
+    assert controller.store.flush()
+    moving = sum(1 for s in controller.store.get_segments(record.id) if int(s.speaker_id) == 1)
+    seen: dict[str, str] = {}
+
+    def confirm_and_record(parent, title, text, **kwargs):
+        from PyQt6.QtWidgets import QMessageBox
+
+        box = QMessageBox()
+        accept = box.addButton("永久并入", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        seen["info"] = kwargs.get("informative_text", "")
+        box.exec = lambda: QMessageBox.DialogCode.Accepted
+        box.clickedButton = lambda: accept
+        return box, accept
+
+    monkeypatch.setattr("sayink.ui.prompts.confirm_box", confirm_and_record)
+    assert page._rename_speaker(1, "李四", meeting_id=record.id, confirm_duplicate=True)
+    assert controller.speaker_names(record.id).get(2) == "李四"
+    assert "李四" in page._live_speaker_feedback.text()
+    assert "主持人" not in page._live_speaker_feedback.text()
+    assert "李四" in seen["info"]
+    assert str(moving) in seen["info"]
+
+
+def test_declining_a_speaker_merge_leaves_both_names(live_meeting, monkeypatch):
+    page, controller, _history, record = live_meeting
+    controller.rename_speaker(record.id, 1, "主持人")
+    controller.store.set_speaker(record.id, 2, suggested_name="李四")
+    assert controller.store.flush()
+    monkeypatch.setattr(page, "_confirm_speaker_merge", lambda *_args, **_kwargs: False)
+    assert page._rename_speaker(1, "李四", meeting_id=record.id, confirm_duplicate=True) is False
+    names = controller.speaker_names(record.id)
+    assert names.get(1) == "主持人"
+    assert names.get(2) == "李四"
+
+
+def test_confirm_does_not_lock_a_speaker_changed_while_the_dialog_is_open(live_meeting, monkeypatch):
+    page, controller, _history, record = live_meeting
+    page.show()
+    current = controller.store.get_segment(record.id, 7)
+    target = next(
+        segment.speaker_id for segment in controller.store.get_segments(record.id)
+        if segment.speaker_id > 0 and segment.speaker_id != current.speaker_id
+    )
+    controller.rename_speaker(record.id, current.speaker_id, "张三")
+    controller.rename_speaker(record.id, target, "李四")
+    controller.store.write_segment_speaker_state(record.id, 7, current.speaker_id, False, "overlap")
+    assert controller.store.flush()
+
+    def regroup_then_confirm(self):
+        self.speaker_combo.setCurrentIndex(self.speaker_combo.findData(current.speaker_id))
+        self._sync_commit_label()
+        assert "张三" in self.save_btn.text()
+        controller.store.write_segment_speaker_state(record.id, 7, target, False, "overlap")
+        assert controller.store.flush()
+        self.save_btn.click()
+        return self.result()
+
+    monkeypatch.setattr(_SegmentSpeakerDialog, "exec", regroup_then_confirm)
+    page._prompt_segment_speaker(7, meeting_id=record.id)
+    saved = controller.store.get_segment(record.id, 7)
+    assert saved.speaker_id == target
+    assert not saved.speaker_locked
+    assert saved.speaker_review == "overlap"
+    assert "已将这一段改为李四" not in page._live_speaker_feedback.text()
+
+
+def test_merge_invalidates_the_previous_segment_undo(live_meeting, monkeypatch):
+    page, controller, history, record = live_meeting
+    page.show()
+    history.enqueue(SegmentRecord(
+        record.id, 20, record.started_at + 20_000, raw_text="仍然是第一位",
+        speaker_id=1, trigger_mode="meeting", captured_at=record.started_at + 20_000,
+    ))
+    assert history.flush()
+    original = controller.store.get_segment(record.id, 2)
+    assert controller.correct_segment_speaker(record.id, 2, 2)
+    page._remember_speaker_undo(record.id, 2, (original.speaker_id, False, ""))
+    assert controller.rename_speaker(record.id, 1, "主持人") is not None
+    assert controller.rename_speaker(record.id, 2, "李四") is not None
+    monkeypatch.setattr(page, "_confirm_speaker_merge", lambda *_args, **_kwargs: True)
+    page._detail_id = ""
+    assert page._rename_speaker(1, "李四", meeting_id=record.id, confirm_duplicate=True)
+    page._detail_id = record.id
+    page._stack.setCurrentIndex(PAGE_BROWSE)
+    page._undo_speaker_correction()
+    kept = controller.store.get_segment(record.id, 2)
+    assert kept.speaker_id == 2
+    assert kept.speaker_locked
 
 
 def test_live_undo_restores_the_voice_for_subsequent_turns(live_meeting):

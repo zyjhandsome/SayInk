@@ -184,6 +184,36 @@ def _activity_state(embedder, requested: bool) -> str:
     return "未加载" if requested else "关"
 
 
+def meeting_overlap_analyzer(detector, guard):
+    """Apply the file-import overlap check to one captured utterance."""
+    from sayink.speaker_turns import review_turns_for_overlap
+
+    if guard is None:
+        return detector
+
+    def reviewed(clip, cancelled=None):
+        return review_turns_for_overlap(detector, guard, clip, cancelled=cancelled)
+
+    return reviewed
+
+
+def should_apply_overlap_review(trigger_mode: str) -> bool:
+    """Meeting and continuous captures share the import overlap check."""
+    return trigger_mode in (TRIGGER_MODE_MEETING, TRIGGER_MODE_CONTINUOUS)
+
+
+def speaker_review_for_segment(prior: str, *, learnable: bool) -> str:
+    """Keep an overlap mark even when the speaker number is still unknown."""
+    tokens: list[str] = []
+    for part in str(prior or "").split(","):
+        cleaned = part.strip()
+        if cleaned and cleaned not in tokens:
+            tokens.append(cleaned)
+    if not learnable and "overlap" not in tokens and "unlearnable" not in tokens:
+        tokens.append("unlearnable")
+    return ",".join(tokens)
+
+
 @dataclass(frozen=True)
 class _RewriteContext:
     target_hwnd: int
@@ -750,7 +780,7 @@ class App(QObject):
         self._sound = (
             m.sound
             if m is not None and m.sound is not None
-            else SoundManager(enabled=self._config.get("sound_enabled", True))
+            else SoundManager(enabled=self._config.get("sound_enabled", False))
         )
         self._history = (
             m.history
@@ -3041,6 +3071,10 @@ class App(QObject):
                 start_ms=context.captured_at,
                 route=self._turn_detector_route(context, route),
             )
+            if should_apply_overlap_review(context.trigger_mode):
+                analyzer = meeting_overlap_analyzer(
+                    analyzer, getattr(context.embed, "activity_guard", None),
+                )
             self._recognizer.transcribe_final(audio, retry_empty=True, turn_analyzer=analyzer)
         else:
             # All three modes use the same bounded empty-result retry. Hold
@@ -3104,7 +3138,9 @@ class App(QObject):
             turn_context = replace(
                 context, seq=context.seq + index,
                 captured_at=context.captured_at + turn.start * 1000 // TARGET_SAMPLE_RATE if context.captured_at else 0,
-                recognized_text=turn.text, speaker_vector=turn.embedding, speaker_learnable=turn.learnable,
+                recognized_text=turn.text, speaker_vector=turn.embedding,
+                speaker_learnable=turn.learnable,
+                speaker_review=str(getattr(turn, "review", "") or ""),
             )
             prepared.append(_QueuedSegment(audio[turn.start:turn.stop], turn_route, turn_context))
         self._segment_queue[0:0] = prepared[1:]
@@ -3560,6 +3596,10 @@ class App(QObject):
                 start_ms=context.captured_at,
                 route=self._turn_detector_route(context, segment.route),
             )
+            if should_apply_overlap_review(context.trigger_mode):
+                analyzer = meeting_overlap_analyzer(
+                    analyzer, getattr(context.embed, "activity_guard", None),
+                )
         segment.prefetch_attempted = True
         self._prefetch_segment = segment
 
@@ -3685,10 +3725,14 @@ class App(QObject):
                 embedding, stored_route, start_ms=start_ms, end_ms=end_ms,
                 sample_key=context.seq, learnable=learnable,
             )
-            review = "unlearnable" if speaker_id > 0 and not learnable else ""
+            review = speaker_review_for_segment(
+                str(getattr(context, "speaker_review", "") or ""), learnable=learnable,
+            )
         else:
             speaker_id = context.speakers.assign(embedding, stored_route, start_ms=start_ms, end_ms=end_ms)
-            review = ""
+            review = speaker_review_for_segment(
+                str(getattr(context, "speaker_review", "") or ""), learnable=True,
+            )
         return speaker_id, stored_route, review
 
     def _handle_paste_result(

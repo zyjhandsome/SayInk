@@ -207,6 +207,7 @@ class _SegmentSpeakerDialog(QDialog):
         for speaker_id, label in choices:
             self.speaker_combo.addItem(label, speaker_id)
         self.speaker_combo.setCurrentIndex(self.speaker_combo.findData(segment.speaker_id))
+        self.speaker_combo.currentIndexChanged.connect(self._sync_commit_label)
         lay.addWidget(self.speaker_combo)
         hint = QLabel(
             "更正这一段，人工更正会保留。清晰的声音会帮助判断后续发言；其他已有段落保持原归属。" if live else
@@ -224,24 +225,41 @@ class _SegmentSpeakerDialog(QDialog):
         cancel = QPushButton("取消")
         cancel.setStyleSheet(ss.BTN_GHOST_SM)
         cancel.clicked.connect(self.reject)
-        self.save_btn = QPushButton("应用更正")
+        self.save_btn = QPushButton("确认归属")
         self.save_btn.setStyleSheet(ss.BTN_PRIMARY)
+        self.save_btn.setDefault(True)
         self.save_btn.clicked.connect(self._save)
-        self.confirm_btn = QPushButton("确认归属")
-        self.confirm_btn.setStyleSheet(ss.BTN_GHOST_SM)
-        self.confirm_btn.setToolTip("编号不变，只把这一段标成已核对")
-        self.confirm_btn.clicked.connect(self._confirm_current)
-        self.confirm_btn.setEnabled(int(getattr(segment, "speaker_id", 0) or 0) > 0)
         buttons.addWidget(cancel)
-        buttons.addWidget(self.confirm_btn)
         buttons.addWidget(self.save_btn)
         lay.addLayout(buttons)
         self._current_speaker_id = int(getattr(segment, "speaker_id", 0) or 0)
+        self._sync_commit_label()
 
     @property
     def speaker_id(self) -> int | None:
         value = self.speaker_combo.currentData()
         return int(value) if value is not None else None
+
+    def _selection_name(self) -> str:
+        text = self.speaker_combo.currentText().strip()
+        if " · " in text:
+            return text.split(" · ", 1)[0].strip()
+        return text
+
+    def _sync_commit_label(self) -> None:
+        chosen = self.speaker_id
+        if self.speaker_combo.currentIndex() < 0:
+            label = "确认归属"
+        elif chosen == 0:
+            label = "恢复待确认"
+        elif chosen is None:
+            label = "新增说话人"
+        elif chosen == self._current_speaker_id:
+            label = f"确认归属为{self._selection_name()}"
+        else:
+            label = f"改为{self._selection_name()}"
+        self.save_btn.setText(label)
+        self.save_btn.setAccessibleName(label)
 
     def _save(self) -> None:
         if self.speaker_combo.currentIndex() < 0:
@@ -249,22 +267,19 @@ class _SegmentSpeakerDialog(QDialog):
             self.error.show()
             return
         chosen = self.speaker_id if self.speaker_id is not None else -1
-        if chosen == self._current_speaker_id:
+        if chosen == self._current_speaker_id and self._current_speaker_id > 0:
+            if self._confirm_speaker is None:
+                self.accept()
+                return
+            result = self._confirm_speaker(self._current_speaker_id)
+            if result is not True:
+                self.error.setText(str(result or "确认尚未保存，请重试。"))
+                self.error.show()
+                return
             self.accept()
             return
         if self._save_speaker is not None and not self._save_speaker(self.speaker_id):
             self.error.setText("更正尚未保存，选择已保留。请重试；会议已结束或正在整理时，请关闭后重新选择。")
-            self.error.show()
-            return
-        self.accept()
-
-    def _confirm_current(self) -> None:
-        if self._current_speaker_id <= 0:
-            self.error.setText("这一段还没有发言人，请先选择或恢复待确认。")
-            self.error.show()
-            return
-        if self._confirm_speaker is not None and not self._confirm_speaker():
-            self.error.setText("确认尚未保存，请重试。")
             self.error.show()
             return
         self.accept()

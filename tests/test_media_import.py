@@ -1016,3 +1016,50 @@ def test_retry_dialog_keeps_the_previous_import_options(tmp_path, qapp):
         assert request[2]["started_at"] == 1_700_000_000_000
     finally:
         dialog.deleteLater()
+
+
+def test_overlap_review_matches_for_meeting_and_import():
+    from types import SimpleNamespace
+
+    from sayink.app import meeting_overlap_analyzer
+    from sayink.speaker_turns import SpeakerTurn
+
+    class Detector:
+        def __call__(self, clip, cancelled=None):
+            return [SpeakerTurn(0, len(clip), np.zeros(1, dtype=np.float32), True)]
+
+    class OverlapGuard:
+        def analyze(self, clip, cancelled=None):
+            return SimpleNamespace(overlaps=[(10, 40)])
+
+    class ClearGuard:
+        def analyze(self, clip, cancelled=None):
+            return SimpleNamespace(overlaps=[])
+
+    class BrokenGuard:
+        def analyze(self, clip, cancelled=None):
+            raise RuntimeError("guard failed")
+
+    clip = np.zeros(80, dtype=np.float32)
+    overlapped = meeting_overlap_analyzer(Detector(), OverlapGuard())(clip)
+    assert overlapped[0].review == "overlap"
+    assert overlapped[0].learnable is False
+    clear = meeting_overlap_analyzer(Detector(), ClearGuard())(clip)
+    assert clear[0].review == ""
+    assert clear[0].learnable is True
+    failed = meeting_overlap_analyzer(Detector(), BrokenGuard())(clip)
+    assert failed[0].review == "unlearnable"
+    assert failed[0].learnable is False
+
+
+def test_overlap_review_is_kept_for_continuous_and_unknown_speakers():
+    from sayink.app import should_apply_overlap_review, speaker_review_for_segment
+    from sayink.config import TRIGGER_MODE_CONTINUOUS, TRIGGER_MODE_HOTKEY, TRIGGER_MODE_MEETING
+
+    assert should_apply_overlap_review(TRIGGER_MODE_MEETING)
+    assert should_apply_overlap_review(TRIGGER_MODE_CONTINUOUS)
+    assert not should_apply_overlap_review(TRIGGER_MODE_HOTKEY)
+    assert speaker_review_for_segment("overlap", learnable=False) == "overlap"
+    assert speaker_review_for_segment("", learnable=False) == "unlearnable"
+    assert speaker_review_for_segment("overlap", learnable=True) == "overlap"
+

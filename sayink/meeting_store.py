@@ -1579,16 +1579,28 @@ class MeetingStore:
 
         self._write(_update)
 
-    def confirm_segment_speaker_lock(self, meeting_id: str, seq: int) -> None:
-        """Lock the current speaker without renumbering or marking the minutes stale."""
+    def confirm_segment_speaker_lock(
+        self, meeting_id: str, seq: int, expected_speaker_id: int | None = None,
+    ) -> None:
+        """Lock the current speaker without renumbering or marking the minutes stale.
+
+        When ``expected_speaker_id`` is set, a concurrent regroup that already
+        changed the row does not get locked.
+        """
         def _update(conn: sqlite3.Connection) -> None:
-            conn.execute(
+            sql = (
                 "UPDATE history SET speaker_locked = 1, speaker_review = '' "
                 "WHERE session_id = ? AND seq = ? AND trigger_mode = ? AND speaker_id > 0 "
-                "AND EXISTS (SELECT 1 FROM meetings WHERE id = ? AND status IN (?, ?, ?))",
-                (meeting_id, int(seq), MEETING_TRIGGER_MODE,
-                 meeting_id, STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED),
+                "AND EXISTS (SELECT 1 FROM meetings WHERE id = ? AND status IN (?, ?, ?))"
             )
+            params: list = [
+                meeting_id, int(seq), MEETING_TRIGGER_MODE,
+                meeting_id, STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED,
+            ]
+            if expected_speaker_id is not None:
+                sql += " AND speaker_id = ?"
+                params.append(int(expected_speaker_id))
+            conn.execute(sql, params)
 
         self._write(_update)
 

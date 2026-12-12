@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 import time
 import zipfile
 
 import numpy as np
+import pytest
 from PyQt6.QtWidgets import QCheckBox, QFileDialog, QMessageBox
 
 from sayink.config import Config
@@ -800,4 +802,126 @@ def test_meeting_8b_audio_recovery_backfill_appends_only_tail_to_interrupted_mee
             dialog.close()
             ctrl2.shutdown()
     finally:
+        history.close()
+
+
+@pytest.mark.parametrize("first_track", ["system", "microphone"])
+def test_mixed_track_backfill_keeps_both_tracks_in_either_order(qapp, tmp_path: Path, first_track: str):
+    cfg, history, store, ctrl, _reqs, _pending = _make_env(tmp_path)
+    recovery_root = tmp_path / "audio-recovery"
+    recovery_root.mkdir()
+    try:
+        rec = ctrl.begin(MeetingOptions(title="双轨补回"), _caps())
+        mid = rec.id
+        t0 = rec.started_at
+        ctrl.shutdown()
+        ctrl2 = MeetingController(cfg, history, pending_segments=lambda: 0)
+        ctrl2.mark_interrupted()
+        jdir = recovery_root / mid
+        jdir.mkdir()
+        (jdir / "audio.f32").write_bytes((np.ones(1600, dtype="<f4") * 0.2).tobytes())
+        (jdir / "microphone.f32").write_bytes((np.ones(1600, dtype="<f4") * 0.2).tobytes())
+        (jdir / "system.f32").write_bytes((np.ones(1600, dtype="<f4") * 0.2).tobytes())
+        (jdir / "session.json").write_text(
+            json.dumps({"meeting_id": mid, "started_at": t0 / 1000.0, "sample_rate": 16000, "complete": False}),
+            encoding="utf-8",
+        )
+        dialog = AudioRecoveryDialog(
+            recovery_root, recognizer=object(), meeting_store=ctrl2.store, history_store=history,
+        )
+        try:
+            selected = dialog._selected()
+            system_item = replace(selected, track="system")
+            mic_item = replace(selected, track="microphone")
+            system_lines = [(1_000, 4_200, "电脑声里的张三")]
+            mic_lines = [(1_000, 4_200, "麦克风里的王明")]
+
+            def backfill(first, first_lines, second, second_lines):
+                assert dialog.append_recovered_segments(first_lines, item=first) == 1
+                assert dialog.append_recovered_segments(second_lines, item=second) == 1
+                assert "已包含" not in dialog.status.text()
+                assert "核对" in dialog.status.text()
+                texts = {s.raw_text for s in ctrl2.store.get_segments(mid)}
+                assert texts == {"电脑声里的张三", "麦克风里的王明"}
+                assert {s.speaker_id for s in ctrl2.store.get_segments(mid)} == {0}
+                assert dialog.append_recovered_segments(first_lines, item=first) == 0
+                assert "已包含" in dialog.status.text()
+
+            if first_track == "system":
+                backfill(system_item, system_lines, mic_item, mic_lines)
+            else:
+                backfill(mic_item, mic_lines, system_item, system_lines)
+        finally:
+            dialog.close()
+            ctrl2.shutdown()
+    finally:
+        history.close()
+
+
+def _recovery_dialog(tmp_path: Path, title: str):
+    cfg, history, _store, ctrl, _reqs, _pending = _make_env(tmp_path)
+    recovery_root = tmp_path / "audio-recovery"
+    recovery_root.mkdir()
+    rec = ctrl.begin(MeetingOptions(title=title), _caps())
+    ctrl.shutdown()
+    ctrl2 = MeetingController(cfg, history, pending_segments=lambda: 0)
+    ctrl2.mark_interrupted()
+    jdir = recovery_root / rec.id
+    jdir.mkdir()
+    for name in ("audio.f32", "microphone.f32", "system.f32"):
+        (jdir / name).write_bytes((np.ones(1600, dtype="<f4") * 0.2).tobytes())
+    (jdir / "session.json").write_text(
+        json.dumps({
+            "meeting_id": rec.id,
+            "started_at": rec.started_at / 1000.0,
+            "sample_rate": 16000,
+            "complete": False,
+        }),
+        encoding="utf-8",
+    )
+    dialog = AudioRecoveryDialog(
+        recovery_root, recognizer=object(), meeting_store=ctrl2.store, history_store=history,
+    )
+    return history, ctrl2, dialog, rec
+
+
+def test_backfill_treats_live_mic_route_as_the_microphone_track(qapp, tmp_path: Path):
+    history, ctrl, dialog, rec = _recovery_dialog(tmp_path, "麦克风标识")
+    try:
+        saved = replace(
+            _make_segment(rec.id, 1, "已经听写的麦克风", captured_at=rec.started_at + 1_000, duration_ms=4_200),
+            speaker_route="mic",
+        )
+        _insert_segment_sync(history, ctrl.store, saved)
+        item = replace(dialog._selected(), track="microphone")
+        assert dialog.append_recovered_segments([(1_000, 4_200, "再补一次")], item=item) == 0
+        assert "已包含" in dialog.status.text()
+        assert [segment.raw_text for segment in ctrl.store.get_segments(rec.id)] == ["已经听写的麦克风"]
+    finally:
+        dialog.close()
+        ctrl.shutdown()
+        history.close()
+
+
+def test_backfill_keeps_a_gap_and_a_tail_that_is_only_partly_covered(qapp, tmp_path: Path):
+    history, ctrl, dialog, rec = _recovery_dialog(tmp_path, "区间覆盖")
+    try:
+        _insert_segment_sync(history, ctrl.store, replace(
+            _make_segment(rec.id, 1, "开头", captured_at=rec.started_at, duration_ms=1_000),
+            speaker_route="mic",
+        ))
+        _insert_segment_sync(history, ctrl.store, replace(
+            _make_segment(rec.id, 2, "结尾", captured_at=rec.started_at + 8_000, duration_ms=2_000),
+            speaker_route="mic",
+        ))
+        item = replace(dialog._selected(), track="microphone")
+        assert dialog.append_recovered_segments([(2_400, 3_200, "中间没保存")], item=item) == 1
+        assert dialog.append_recovered_segments([(4_500, 3_800, "只盖住一部分")], item=item) == 1
+        assert "已包含" not in dialog.status.text()
+        texts = [segment.raw_text for segment in ctrl.store.get_segments(rec.id)]
+        assert "中间没保存" in texts
+        assert "只盖住一部分" in texts
+    finally:
+        dialog.close()
+        ctrl.shutdown()
         history.close()

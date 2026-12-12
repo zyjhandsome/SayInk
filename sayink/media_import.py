@@ -499,23 +499,11 @@ def _chunk_analyzer(embedder, session, chunk):
             return detector
 
         def reviewed(clip, cancelled=None):
-            turns = detector(clip, cancelled=cancelled)
-            if not turns:
-                return turns
+            from sayink.speaker_turns import review_turns_for_overlap
+
             # A stable dominant voice can mask a second speaker without ever
             # triggering the turn detector's on-demand activity check.
-            try:
-                evidence = guard.analyze(clip, cancelled=cancelled)
-            except InterruptedError:
-                raise
-            except Exception:
-                logging.getLogger("SayInk").warning("导入时未能核对发言重叠", exc_info=True)
-                return [replace(turn, learnable=False, review="unlearnable") for turn in turns]
-            return [
-                replace(turn, learnable=False, review="overlap")
-                if any(a < turn.stop and turn.start < b for a, b in evidence.overlaps)
-                else turn for turn in turns
-            ]
+            return review_turns_for_overlap(detector, guard, clip, cancelled=cancelled)
 
         return reviewed
 
