@@ -1,4 +1,5 @@
 """Inspect, export or re-transcribe opt-in local recording journals."""
+import hashlib
 from pathlib import Path
 from dataclasses import replace
 import time
@@ -47,6 +48,7 @@ class RecoveryWorker(QThread):
         decode_lock=None,
         recognizer_getter=None,
         min_offset_ms: int = 0,
+        covered: tuple[tuple[int, int], ...] = (),
     ):
         super().__init__()
         self.recording = recording
@@ -59,6 +61,9 @@ class RecoveryWorker(QThread):
         self.decode_lock = decode_lock
         self.recognizer_getter = recognizer_getter
         self.min_offset_ms = max(0, int(min_offset_ms or 0))
+        self.covered = covered
+        self.skipped = 0
+        self.attempted = 0
         self.cancelled = False
         self._active_quiet = False
         self._last_pct = -1
@@ -125,6 +130,10 @@ class RecoveryWorker(QThread):
             self.failed.emit(str(exc))
 
     def _decode(self, audio, *, offset_ms: int = 0, duration_ms: int = 0):
+        if self.covered and AudioRecoveryDialog._fully_covered(offset_ms, offset_ms + duration_ms, self.covered):
+            self.skipped += 1
+            return
+        self.attempted += 1
         if self.decode_lock is not None:
             with self.decode_lock:
                 active = (
@@ -269,7 +278,7 @@ class AudioRecoveryDialog(QDialog):
         self.backfill_btn = QPushButton("补回原会议")
         self.backfill_btn.setAccessibleName("补回原会议")
         self.backfill_btn.setProperty("viBtn", "ghostSm")
-        self.backfill_btn.setToolTip("将上次已保存片段之后新识别出的内容追加回原会议记录")
+        self.backfill_btn.setToolTip("检查当前音轨，补回原会议缺失的段落。已有内容不会被覆盖。")
         self.backfill_btn.hide()
         self.export_btn = QPushButton("导出 WAV")
         self.export_btn.setProperty("viBtn", "ghostSm")
@@ -549,6 +558,8 @@ class AudioRecoveryDialog(QDialog):
 
     def _on_failed(self, message: str) -> None:
         self._worker_failed = True
+        self._decoded_key = None
+        self._decoded_partial = True
         self.status.setText(f"处理失败：{message}")
 
     def _on_segment_ready(self, offset_ms: int, duration_ms: int, text: str) -> None:
@@ -587,7 +598,10 @@ class AudioRecoveryDialog(QDialog):
             mid, item, base_ms = pending_target
             meeting = self.meeting_store.get_meeting(mid) if self.meeting_store is not None else None
             if meeting is not None:
-                self._commit_backfill_segments(item, meeting, base_ms, list(self._decoded_segments))
+                if not self._decoded_segments and worker.skipped and not worker.attempted:
+                    self.status.setText("原会议已包含当前音轨检测到的全部语音。")
+                    return
+                self._commit_backfill_segments(item, meeting, base_ms, list(self._decoded_segments), preview=True)
 
     def _export(self):
         if item := self._selected():
@@ -618,7 +632,8 @@ class AudioRecoveryDialog(QDialog):
                 )
             )
 
-    def _backfill_cutoff(self, item, meeting) -> tuple[int, int | None, int | None, int]:
+    @staticmethod
+    def _recording_start(item, meeting) -> int:
         meta = getattr(item, "metadata", None) or {}
         raw_ts = meta.get("started_at")
         if isinstance(raw_ts, (int, float)) and raw_ts > 0:
@@ -626,28 +641,19 @@ class AudioRecoveryDialog(QDialog):
             base_ms = rec_ms if abs(rec_ms - int(meeting.started_at)) > 5000 else int(meeting.started_at)
         else:
             base_ms = int(meeting.started_at)
-        existing = self.meeting_store.get_segments(meeting.id) if self.meeting_store is not None else []
-        route = self._incoming_route(item)
-        peers = [
-            segment for segment in existing
-            if self._normalize_route(getattr(segment, "speaker_route", "")) == route
-        ] if route else list(existing)
-        if not peers:
-            return (base_ms, None, None, 0)
-        starts = [
-            int(s.captured_at) if int(s.captured_at or 0) > 0
-            else max(0, int(s.created_at) - max(0, int(s.duration_ms or 0)))
-            for s in peers
-        ]
-        ends = [
-            st + max(0, int(s.duration_ms or 0))
-            for st, s in zip(starts, peers, strict=True)
-        ]
-        last_start = max(starts)
-        last_end = max(ends)
-        cutoff_epoch = max(last_start + 1, last_end - 100)
-        min_off = max(0, cutoff_epoch - base_ms)
-        return (base_ms, last_start, last_end, min_off)
+        return base_ms
+
+    @staticmethod
+    def _recording_key(item) -> str:
+        # The journal folder is shared by its tracks. Keep paths out of the history rows.
+        directory = getattr(item, "directory", getattr(item, "path", ""))
+        identity = f"{Path(directory).name}|{(item.metadata or {}).get('started_at', '')}"
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+    def _matching_segments(self, item, mid):
+        key = self._recording_key(item)
+        return [s for s in self.meeting_store.get_segments(mid)
+                if not s.recording_key or s.recording_key == key]
 
     @staticmethod
     def _normalize_route(route: str) -> str:
@@ -660,6 +666,9 @@ class AudioRecoveryDialog(QDialog):
 
     def _incoming_route(self, item) -> str:
         track = str(getattr(item, "track", "audio") or "audio")
+        if track == "audio":
+            source = (item.metadata or {}).get("source", "")
+            return self._normalize_route(source)
         return self._normalize_route(track)
 
     @staticmethod
@@ -713,14 +722,10 @@ class AudioRecoveryDialog(QDialog):
             if self._normalize_route(getattr(segment, "speaker_route", "")) == route
         ]
         same_cover = self._merge_intervals([self._segment_bounds(segment, base_ms) for segment in same_route])
-        if route and self._fully_covered(start, end, same_cover):
+        if self._fully_covered(start, end, same_cover):
             return True
-        if not route:
-            any_cover = self._merge_intervals([self._segment_bounds(segment, base_ms) for segment in segments])
-            if self._fully_covered(start, end, any_cover):
-                return True
         key = self._text_key(text)
-        if not key or not route:
+        if not key:
             return False
         for segment in segments:
             other = self._normalize_route(getattr(segment, "speaker_route", ""))
@@ -740,6 +745,8 @@ class AudioRecoveryDialog(QDialog):
         meeting,
         base_ms: int,
         decoded_segments: list[tuple[int, int, str]],
+        *,
+        preview: bool = False,
     ) -> int:
         if self.meeting_store is None or self.history_store is None:
             self.status.setText("当前未连接会议数据库，无法补回原会议。")
@@ -747,21 +754,49 @@ class AudioRecoveryDialog(QDialog):
         if self.meeting_store.get_meeting(meeting.id) is None:
             self.status.setText("原会议已不存在，未改动本机恢复缓存。")
             return 0
-        _b, _last_start, _last_end, _m = self._backfill_cutoff(item, meeting)
-        existing = self.meeting_store.get_segments(meeting.id)
+        existing = self._matching_segments(item, meeting.id)
+        if not decoded_segments:
+            self.status.setText("本次未识别出可补回的文字，请核对音轨或保留录音后重试。")
+            return 0
         route = self._incoming_route(item)
         fresh: list[tuple[int, int, str]] = []
-        for off_ms, dur_ms, text in decoded_segments:
+        conflicts = []
+        # Older one-file journals did not record a lane. Only those journals
+        # have a single timeline for both the original and recovered rows.
+        legacy = not route and not (item.metadata or {}).get("source") and len(item.available_tracks) == 1
+        if legacy:
+            existing = [replace(s, speaker_route="") for s in existing]
+        seen_intervals = set()
+        for off_ms, dur_ms, text in sorted(decoded_segments):
             cleaned = str(text or "").strip()
             if not cleaned:
                 continue
             start = max(0, int(off_ms))
             end = start + max(1, int(dur_ms or 1))
-            if self._slice_already_saved(start, end, cleaned, route, existing, _b):
+            if (start, end) in seen_intervals or self._slice_already_saved(
+                start, end, cleaned, route, existing, base_ms,
+            ):
                 continue
+            seen_intervals.add((start, end))
+            if preview:
+                for old in existing:
+                    other = self._normalize_route(old.speaker_route)
+                    if other != route and other and route:
+                        continue
+                    a, b = self._segment_bounds(old, base_ms)
+                    if min(end, b) - max(start, a) > 100:
+                        conflicts.append(f"{start / 1000:.1f} 秒  已有「{(old.corrected_text or old.raw_text)[:50]}」"
+                                         f"\n补回「{cleaned[:70]}」")
+                        break
             fresh.append((start, max(1, int(dur_ms or 1)), cleaned))
         if not fresh:
             self.status.setText("没有新的未保存片段需要补回（原会议已包含最新内容）。")
+            return 0
+        if conflicts and not confirm(
+            self, "核对可能重复的语音", f"{len(conflicts)} 段与现有内容部分重叠，补回后将保留两份。\n"
+            + "\n".join(conflicts[:4]), accept="保留并补回", destructive=False,
+        ):
+            self.status.setText("已取消补回，识别结果和录音仍保留。")
             return 0
         existing = self.meeting_store.get_segments(meeting.id)
         next_seq = max((int(s.seq) for s in existing), default=0) + 1
@@ -771,10 +806,19 @@ class AudioRecoveryDialog(QDialog):
         source = str(getattr(meeting, "source", "") or "mixed")
         rec_dir = str(getattr(item, "directory", getattr(item, "path", "")) or "")
         now_epoch_ms = int(time.time() * 1000)
-        tail_off, tail_dur, _ = fresh[-1]
-        new_end_ms = base_ms + tail_off + tail_dur
+        new_end_ms = base_ms + max(off + dur for off, dur, _ in fresh)
+        key = self._recording_key(item)
+        inserted = []
 
         def _write(conn) -> None:
+            current = conn.execute(
+                "SELECT status FROM meetings WHERE id = ?", (meeting.id,),
+            ).fetchone()
+            if not current or current[0] not in ("ended", "interrupted"):
+                return
+            if conn.execute("SELECT 1 FROM history WHERE session_id=? AND trigger_mode='meeting' AND seq>=?",
+                            (meeting.id, next_seq)).fetchone():
+                return
             for idx, (off_ms, dur_ms, text) in enumerate(fresh):
                 cap_at = base_ms + off_ms
                 created_at = max(cap_at + dur_ms, now_epoch_ms)
@@ -784,19 +828,20 @@ class AudioRecoveryDialog(QDialog):
                     INSERT INTO history (
                       session_id, seq, created_at, raw_text, polished_text,
                       source, duration_ms, target_app, trigger_mode, model,
-                      speaker_id, speaker_route, captured_at, corrected_text, speaker_locked, speaker_review
+                      speaker_id, speaker_route, captured_at, corrected_text, speaker_locked, speaker_review, recording_key
                     )
-                    SELECT ?, ?, ?, ?, ?, ?, ?, '', 'meeting', ?, 0, ?, ?, '', 0, 'unlearnable'
+                    SELECT ?, ?, ?, ?, ?, ?, ?, '', 'meeting', ?, 0, ?, ?, '', 0, 'unlearnable', ?
                     WHERE NOT EXISTS (
                       SELECT 1 FROM history WHERE session_id = ? AND seq = ? AND trigger_mode = 'meeting'
                     )
                     """,
                     (
                         meeting.id, seq, created_at, text, text,
-                        source, dur_ms, model_name, route, cap_at,
+                        source, dur_ms, model_name, route, cap_at, key,
                         meeting.id, seq,
                     ),
                 )
+                inserted.append(seq)
             conn.execute(
                 """
                 UPDATE meetings
@@ -816,7 +861,15 @@ class AudioRecoveryDialog(QDialog):
         if not flushed:
             self.status.setText("补回原会议失败：数据库写入未完成，请稍后重试。")
             return 0
-        count = len(fresh)
+        stored = {s.seq: s for s in self.meeting_store.get_segments(meeting.id)}
+        if len(inserted) != len(fresh) or any(
+            seq not in stored or stored[seq].recording_key != key or stored[seq].speaker_route != route
+            or stored[seq].raw_text != row[2] or stored[seq].speaker_review != "unlearnable"
+            for seq, row in zip(inserted, fresh, strict=True)
+        ):
+            self.status.setText("原会议已变化或仍在进行，未能确认补回结果。请保留录音并重新核对。")
+            return 0
+        count = len(inserted)
         self.status.setText(
             f"已将 {count} 段新识别内容补回「{meeting.display_title}」。这些段落的人物仍需核对。"
         )
@@ -834,18 +887,18 @@ class AudioRecoveryDialog(QDialog):
         meeting = self._matched_meeting_for(target_item)
         if target_item is None or meeting is None:
             return 0
-        base_ms, _ls, _le, _mo = self._backfill_cutoff(target_item, meeting)
+        base_ms = self._recording_start(target_item, meeting)
         return self._commit_backfill_segments(target_item, meeting, base_ms, list(recovered_segments))
 
     def backfill_selected_meeting(self) -> int:
-        """Backfill newly recovered tail segments after the last saved segment into the original meeting."""
+        """Recover missing intervals on the selected recording and track."""
         item = self._selected()
         meeting = self._matched_meeting_for(item)
         if item is None or meeting is None:
             return 0
-        base_ms, _ls, _le, min_off = self._backfill_cutoff(item, meeting)
+        base_ms = self._recording_start(item, meeting)
         if self._has_cached_segments_for_selected():
-            return self._commit_backfill_segments(item, meeting, base_ms, list(self._decoded_segments))
+            return self._commit_backfill_segments(item, meeting, base_ms, list(self._decoded_segments), preview=True)
         rec = self._current_recognizer()
         if rec is None:
             self.status.setText("模型尚未就绪，请等待识别模型加载后再补回原会议。")
@@ -853,7 +906,13 @@ class AudioRecoveryDialog(QDialog):
         self.output.clear()
         self._decoded_key = self._item_key(item)
         self._decoded_segments = []
+        self._decoded_partial = False
         self._pending_backfill_target = (meeting.id, item, base_ms)
+        route = self._incoming_route(item)
+        covered = self._merge_intervals([
+            self._segment_bounds(s, base_ms) for s in self._matching_segments(item, meeting.id)
+            if self._normalize_route(s.speaker_route) == route
+        ])
         self._start(
             RecoveryWorker(
                 item,
@@ -864,7 +923,7 @@ class AudioRecoveryDialog(QDialog):
                 glossary=self.glossary,
                 decode_lock=self.decode_lock,
                 recognizer_getter=self.recognizer_getter,
-                min_offset_ms=min_off,
+                covered=tuple(covered),
             )
         )
         return 0

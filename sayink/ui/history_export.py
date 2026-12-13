@@ -105,6 +105,8 @@ def _session_model(segments: list[SegmentRecord]) -> str:
 def history_shows_speakers(segments: list[SegmentRecord]) -> bool:
     """Label multiple voices, or uncertainty alongside an identified voice."""
     ids = {int(segment.speaker_id) for segment in segments if int(segment.speaker_id) > 0}
+    if any(segment.speaker_review for segment in segments):
+        return True
     return len(ids) >= 2 or bool(ids) and any(
         segment.trigger_mode == "continuous" and int(segment.speaker_id) == 0 for segment in segments
     )
@@ -144,7 +146,7 @@ def _labeled_text(segment: SegmentRecord, text: str, *, show_speakers: bool) -> 
     body = text.strip()
     if not body:
         return ""
-    if show_speakers:
+    if show_speakers or segment.speaker_review:
         return f"{_speaker_heading(segment)}\n{body}"
     return body
 

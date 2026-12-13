@@ -1135,7 +1135,7 @@ def test_correction_link_applies_only_the_selected_segment(meeting, monkeypatch)
     page._correct_speaker_btn.click()
     page._on_transcript_link(QUrl("segment:7"))
     assert [(s.seq, s.speaker_id) for s in controller.store.get_segments(record.id)] == [(2, 1), (7, 1), (9, 2)]
-    assert "已更正这一段" in page._status_label.text()
+    assert "已将这一段改为说话人1" in page._status_label.text()
     assert "需核对" in page._notes_state.text()
 
 
@@ -1868,18 +1868,18 @@ def test_speaker_merge_delegation_time_readback_and_atomic_export_guard(meeting,
     merge_calls: list[tuple[str, int, int]] = []
     merge_ok = False
 
-    def fake_merge(mid: str, from_sid: int, to_sid: int) -> bool:
-        merge_calls.append((mid, from_sid, to_sid))
+    def fake_merge(mid: str, from_sid: int, to_sid: int, confirmed_name: str | None = None) -> bool:
+        merge_calls.append((mid, from_sid, to_sid, confirmed_name))
         return merge_ok
 
     monkeypatch.setattr(controller, "merge_speakers", fake_merge, raising=False)
     page._rename_speaker(2, "林工")
-    assert merge_calls == [(record.id, 2, 1)]
+    assert merge_calls == [(record.id, 2, 1, "林工")]
     assert "姓名尚未保存" in page._status_label.text()
 
     merge_ok = True
     page._rename_speaker(2, "林工")
-    assert merge_calls == [(record.id, 2, 1), (record.id, 2, 1)]
+    assert merge_calls == [(record.id, 2, 1, "林工"), (record.id, 2, 1, "林工")]
     assert "并入「林工」" in page._status_label.text()
 
     # 2) _edit_meeting_time verifies DB readback before announcing success
@@ -1919,4 +1919,196 @@ def test_speaker_merge_delegation_time_readback_and_atomic_export_guard(meeting,
     page._export("notes")
     assert target.read_text(encoding="utf-8") == "do-not-truncate"
     assert alerts and alerts[0][0] == "导出失败" and "file locked" in alerts[0][1]
+
+
+def test_same_display_name_can_stay_on_two_groups(meeting, monkeypatch):
+    page, controller, _history, record = meeting
+    assert page._rename_speaker(1, "林工")
+    calls: list[str] = []
+
+    def confirm(*_args, **_kwargs):
+        calls.append("distinguish")
+        return "distinguish"
+
+    monkeypatch.setattr(page, "_confirm_speaker_merge", confirm)
+    renamed = page._rename_speaker(2, "林工", confirm_duplicate=True)
+    assert calls == ["distinguish"]
+    names = controller.speaker_names(record.id)
+    rows = [(row.speaker_id, row.display_name, row.suggested_name, row.name_locked) for row in controller.store.get_speakers(record.id)]
+    assert renamed, (names, rows, page._status_label.text())
+    assert names[1] == "林工"
+    assert names[2] == "林工（说话人2）"
+    assert {int(segment.speaker_id) for segment in controller.store.get_segments(record.id)} == {1, 2}
+
+
+def test_merge_dialog_offers_keeping_both_groups(meeting, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    page, controller, _history, record = meeting
+    assert page._rename_speaker(1, "林工")
+    seen: list[str] = []
+
+    def exec_box(box):
+        seen.extend(button.text() for button in box.buttons())
+        next(button for button in box.buttons() if button.text() == "取消").click()
+        return 0
+
+    monkeypatch.setattr(QMessageBox, "exec", exec_box)
+    assert page._rename_speaker(2, "林工", confirm_duplicate=True) is False
+    assert "保留两组并区分" in seen
+    assert {int(segment.speaker_id) for segment in controller.store.get_segments(record.id)} == {1, 2}
+
+
+@pytest.mark.parametrize(("choice", "consent", "expected"), [
+    ("取消", True, []),
+    ("跳过手写稿", True, ["plain"]),
+    ("确认替换并重新生成", False, []),
+    ("确认替换并重新生成", True, ["plain", "edited"]),
+])
+def test_stale_batch_regeneration_confirms_before_dispatch(meeting, monkeypatch, choice, consent, expected):
+    from PyQt6.QtWidgets import QMessageBox
+
+    page, controller, _history, record = meeting
+    store = controller.store
+    edited = store.create_meeting(title="手写稿评审")
+    store.end_meeting(edited.id, ended_at=edited.started_at + 5_000)
+    store.save_notes(edited.id, template_id="general", model="m", json_payload="", markdown="旧版", duration_ms=1)
+    store.save_user_markdown(edited.id, "手动改过的正文")
+    assert store.flush()
+    assert controller.save_segment_text(record.id, 2, "采用方案 B")
+    store.set_transcript_changed(edited.id, True)
+    assert store.flush()
+    dialogs = []
+    requests = []
+    jobs = []
+
+    def exec_box(box):
+        dialogs.append(box.informativeText())
+        label = "重新生成" if len(dialogs) == 1 else choice
+        next(button for button in box.buttons() if button.text() == label).click()
+        return 0
+
+    def confirm(template_id, *, batch):
+        assert not jobs
+        requests.append((template_id, batch))
+        return consent, False
+
+    def generate(mid, *, template_id, include_user_notes=None):
+        jobs.append(("plain" if mid == record.id else "edited", template_id, include_user_notes))
+        return True
+
+    monkeypatch.setattr(QMessageBox, "exec", exec_box)
+    monkeypatch.setattr(page, "_ask_remote_minutes", confirm)
+    monkeypatch.setattr(controller, "generate", generate)
+    assert not page._confirm_stale_batch_delivery([record.id, edited.id])
+    assert len(dialogs) == 2 and "手写稿评审" in dialogs[1] and record.display_title not in dialogs[1]
+    assert requests == ([] if choice == "取消" else [("general", True)])
+    assert jobs == [(label, "general", False) for label in expected]
+    assert page._drafts.user_markdown_backups.get(edited.id) == ("手动改过的正文" if "edited" in expected else None)
+    assert store.get_notes(edited.id).markdown == "手动改过的正文"
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_mixed_batch_checks_the_remote_notes_choice_before_any_job(meeting, monkeypatch, allow):
+    from PyQt6.QtWidgets import QMessageBox
+    from sayink import meeting_session
+
+    page, controller, _history, record = meeting
+    store = controller.store
+    refine = store.create_meeting(title="精整")
+    store.end_meeting(refine.id, ended_at=refine.started_at + 5_000)
+    store.save_notes(refine.id, template_id="refine", model="m", json_payload="", markdown="旧版", duration_ms=1)
+    store.set_transcript_changed(refine.id, True)
+    store.set_transcript_changed(record.id, True)
+    assert store.flush()
+    monkeypatch.setattr(meeting_session, "minutes_settings", lambda _config: ("https://minutes.example.invalid/v1", "k", "m"))
+    prompts = []
+    submitted = []
+
+    def choose(box):
+        assert not submitted
+        prompts.append(box.text())
+        assert "minutes.example.invalid" in box.text() and "还没有纪要" not in box.text()
+        assert box.defaultButton().text() == "取消"
+        box.checkBox().setChecked(True)
+        label = "发送并生成" if allow else "取消"
+        next(button for button in box.buttons() if button.text() == label).click()
+        return 0
+
+    def generate(mid, *, template_id, include_user_notes):
+        submitted.append((mid, template_id, include_user_notes))
+        return True
+
+    monkeypatch.setattr(QMessageBox, "exec", choose)
+    monkeypatch.setattr(controller, "generate", generate)
+    page._regenerate_stale_batch({refine.id: refine.display_title, record.id: record.display_title})
+    assert len(prompts) == 1
+    assert submitted == ([(refine.id, "refine", False), (record.id, "general", True)] if allow else [])
+
+
+def test_select_all_copy_uses_the_whole_document_path(qapp):
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtGui import QKeyEvent, QTextCursor
+    from sayink.ui.meeting_views import _ReadingView
+
+    view = _ReadingView()
+    view.setPlainText("李明负责提交报价。")
+    copied: list[str] = []
+    view.copy_document_requested.connect(lambda: copied.append("document"))
+    cursor = view.textCursor()
+    cursor.select(QTextCursor.SelectionType.Document)
+    view.setTextCursor(cursor)
+    view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier))
+    assert copied == ["document"]
+    cursor = view.textCursor()
+    cursor.setPosition(0)
+    cursor.setPosition(2, QTextCursor.MoveMode.KeepAnchor)
+    view.setTextCursor(cursor)
+    view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier))
+    assert copied == ["document"]
+    view.deleteLater()
+
+
+def test_context_copy_checks_full_minutes_and_leaves_partial_selection_alone(meeting, monkeypatch):
+    page, controller, _history, record = meeting
+    assert controller.save_segment_text(record.id, 2, "采用方案 B")
+    page._render_detail()
+    page._tab_notes.click()
+    view = page._notes_view
+    clipboard = QApplication.clipboard()
+    clipboard.setText("保留剪贴板")
+    requests = []
+    monkeypatch.setattr(page, "_confirm_stale_minutes_delivery", lambda *, copying: requests.append(copying))
+
+    def copy_selection():
+        menu = view.createStandardContextMenu(QPoint(1, 1))
+        next(action for action in menu.actions() if action.objectName() == "edit-copy").trigger()
+        menu.deleteLater()
+
+    view.selectAll()
+    copy_selection()
+    assert requests == [True]
+    assert clipboard.text() == "保留剪贴板"
+    view.setTextCursor(view.document().find("采用方案"))
+    copy_selection()
+    assert requests == [True]
+    assert clipboard.text() == "采用方案"
+
+
+def test_first_generation_placeholder_does_not_ask_to_pick_a_template(meeting):
+    page, controller, _history, record = meeting
+    controller.store.save_notes(record.id, template_id="general", model="m", json_payload="", markdown="", duration_ms=1)
+    assert controller.store.flush()
+    controller._generating_for = record.id
+    page._render_detail()
+    assert "正在生成纪要" in page._notes_state.text()
+    assert not page._cancel_btn.isHidden() and page._cancel_btn.text() == "取消"
+    assert page._notes_stack.currentWidget() is page._notes_empty
+    assert "文字稿和姓名已保留" in page._notes_empty.text()
+    assert "正在生成纪要" not in page._notes_empty.text()
+    assert "选择模板" not in page._notes_empty.text()
+    hint = page._content_hint.text()
+    assert "位发言人" in hint
+    assert "正在生成纪要" not in hint and "继续生成纪要" not in hint
+    assert "核对发言人" not in hint and "纠正发言人" not in hint
 

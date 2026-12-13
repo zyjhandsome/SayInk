@@ -552,6 +552,8 @@ def export_selected_meetings(page) -> None:
     ids = page._selected_meeting_ids()
     if not ids:
         return
+    if not page._confirm_stale_batch_delivery(ids):
+        return
     default = mp.export_save_path(f"会议导出-{time.strftime('%Y%m%d')}.md")
     with mp.native_file_dialog(page):
         raw_path, selected = mp.QFileDialog.getSaveFileName(
@@ -585,9 +587,16 @@ def export_selected_meetings(page) -> None:
 
 def _notes_text_for_export(page, record) -> str:
     if record.id == page._detail_id:
-        return page._current_notes_text()
-    notes = page._store.get_notes(record.id)
-    return notes.markdown if notes is not None else ""
+        text = page._outgoing_notes_text()
+    else:
+        notes = page._store.get_notes(record.id)
+        text = notes.markdown if notes is not None else ""
+        banner = page._ctrl.stale_minutes_banner(record.id)
+        if banner and text.strip() and not text.lstrip().startswith("> 待核对：文字稿已更正"):
+            text = banner + text
+        if text.strip() and record.integrity_notice:
+            text = f"> 完整性提醒：{record.integrity_notice}\n\n" + text
+    return text
 
 
 def _markdown_for_record_export_scope(page, record, scope: str) -> str:
@@ -665,6 +674,8 @@ def export_single_meeting(page, scope: str = "all") -> None:
 
     if not page._flush_bound_title(sync=True) or not page._save_record_notes():
         return
+    if scope not in ("transcript", "srt") and not page._confirm_stale_minutes_delivery(copying=False):
+        return
     record = page._store.get_meeting(page._detail_id) if page._detail_id else None
     if record is None:
         return
@@ -722,11 +733,11 @@ def export_single_meeting(page, scope: str = "all") -> None:
             mp.atomic_write_text(path, text, encoding="utf-8")
         elif kind == "txt":
             if eff_scope == "notes":
-                text = page._current_notes_text()
+                text = page._outgoing_notes_text()
             elif eff_scope == "transcript":
                 text = page._ctrl.transcript_text(record.id)
             else:
-                notes = page._current_notes_text().rstrip()
+                notes = page._outgoing_notes_text().rstrip()
                 supplement = page._ctrl.supplements_markdown(record.id).strip()
                 chunks = [part for part in (notes, supplement, page._ctrl.transcript_text(record.id).rstrip()) if part]
                 text = "\n\n".join(chunks)
@@ -763,10 +774,10 @@ def confirm_remote_ai_consent(
     box.setIcon(mp.QMessageBox.Icon.Question)
     if batch:
         if is_refinement:
-            lead = f"所选会议里还没有整理结果的文字稿、说话人称呼与自定义词汇将发送到 {host}。"
+            lead = f"本批待整理会议的文字稿、说话人称呼与自定义词汇将发送到 {host}。"
         else:
             lead = (
-                f"所选会议里还没有纪要的完整文字稿、会议标题、参会人、议程、"
+                f"本批待处理会议的完整文字稿、会议标题、参会人、议程、"
                 f"时间标记、自定义词汇与说话人称呼将发送到 {host}。"
             )
     elif is_refinement:

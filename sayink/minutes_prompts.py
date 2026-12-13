@@ -284,6 +284,10 @@ def segment_offset_ms(segment: SegmentRecord, meeting_started_at: int) -> int | 
     return max(0, int(segment.created_at) - int(segment.duration_ms or 0) - int(meeting_started_at))
 
 
+def route_name(route: str) -> str:
+    return {"mic": "麦克风", "microphone": "麦克风", "system": "电脑声音"}.get(route, "来源不明")
+
+
 def review_note(review: str) -> str:
     """Plain-text cue kept in copy and export when a line still needs a check."""
     tokens = {part.strip() for part in str(review or "").split(",") if part.strip()}

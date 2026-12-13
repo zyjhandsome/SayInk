@@ -12,6 +12,7 @@ Design: docs/meeting-notes-design.md §5.2.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -34,6 +35,7 @@ from sayink.history_store import MEETING_TRIGGER_MODE, HistoryStore, SegmentReco
 from sayink.media_import import MEDIA_SOURCE
 from sayink.minutes_prompts import speaker_label
 from sayink.minutes_render import replace_names_in_markdown
+from sayink.meeting_split import TurnSplit, apply_split
 from sayink.transcript_import import (
     IMPORT_SOURCE,
     ImportedTranscript,
@@ -114,6 +116,15 @@ class MeetingRecord:
     deleted_at: int | None = None
     audio_path: str = ""
     created_at: int = 0
+    capture_notice: str = ""
+
+    @property
+    def integrity_notice(self) -> str:
+        if self.capture_notice:
+            return self.capture_notice
+        if self.status == STATUS_INTERRUPTED:
+            return "记录已中断，末尾内容可能不完整，请核对原音频或会议记录。"
+        return ""
 
     @property
     def duration_ms(self) -> int:
@@ -127,6 +138,93 @@ class MeetingRecord:
             return self.title.strip()
         # strftime formats stay ASCII: Windows encodes them with the ANSI code page.
         return _format_local_ms("%m-%d %H:%M", self.started_at) + " 会议"
+
+
+@dataclass(frozen=True)
+class MergeScope:
+    meeting_id: str
+    status: str
+    version: bytes
+    source: int
+    target: int
+    members: tuple[tuple[int, int, int, str], ...]
+    names: tuple[tuple[int, str, str, int], ...]
+
+    @classmethod
+    def read(cls, conn, meeting_id: str, source: int, target: int) -> "MergeScope":
+        members = conn.execute(
+            "SELECT seq, speaker_id, speaker_locked, speaker_review FROM history "
+            "WHERE session_id = ? AND trigger_mode = 'meeting' AND speaker_id IN (?, ?) ORDER BY seq",
+            (meeting_id, source, target),
+        )
+        names = conn.execute(
+            "SELECT speaker_id, display_name, suggested_name, name_locked FROM meeting_speakers "
+            "WHERE meeting_id = ? AND speaker_id IN (?, ?) ORDER BY speaker_id",
+            (meeting_id, source, target),
+        )
+        status = conn.execute("SELECT status FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
+        state = status[0] if status else ""
+        version = _merge_version(conn, meeting_id) if state != STATUS_LIVE else b""
+        return cls(meeting_id, state, version, source, target, tuple(map(tuple, members)), tuple(map(tuple, names)))
+
+
+def _merge_version(conn: sqlite3.Connection, mid: str) -> bytes:
+    """Fingerprint all inputs that undo could overwrite, including edits to individual turns."""
+    digest = hashlib.sha256()
+    for query in (
+        "SELECT status FROM meetings WHERE id = ?",
+        "SELECT * FROM history WHERE session_id = ? AND trigger_mode = 'meeting' ORDER BY seq",
+        "SELECT * FROM meeting_speakers WHERE meeting_id = ? ORDER BY speaker_id",
+        "SELECT * FROM meeting_notes WHERE meeting_id = ?",
+    ):
+        for row in conn.execute(query, (mid,)):
+            digest.update(repr(tuple(row)).encode("utf-8"))
+    return digest.digest()
+
+
+@dataclass(frozen=True)
+class MergeUndo:
+    scope: MergeScope
+    speakers: tuple[tuple, ...]
+    notes: tuple
+    after: bytes = b""
+
+    @classmethod
+    def capture(cls, conn: sqlite3.Connection, scope: MergeScope) -> "MergeUndo":
+        speakers = conn.execute(
+            "SELECT speaker_id, display_name, suggested_name, name_locked FROM meeting_speakers WHERE meeting_id = ?",
+            (scope.meeting_id,),
+        )
+        notes = conn.execute(
+            "SELECT json_payload, markdown, user_markdown, transcript_changed, previous_transcript_changed, "
+            "user_transcript_changed FROM meeting_notes WHERE meeting_id = ?", (scope.meeting_id,),
+        ).fetchone()
+        return cls(scope, tuple(map(tuple, speakers)), tuple(notes or ()))
+
+    def restore(self, conn: sqlite3.Connection) -> bool:
+        mid = self.scope.meeting_id
+        if not self.after or _merge_version(conn, mid) != self.after:
+            return False
+        conn.executemany(
+            "UPDATE history SET speaker_id = ?, speaker_locked = ? "
+            "WHERE session_id = ? AND trigger_mode = 'meeting' AND seq = ?",
+            [(sid, locked, mid, seq) for seq, sid, locked, _ in self.scope.members if sid == self.scope.source],
+        )
+        # Auto naming can change other suggestions too. The version guard covers the entire set.
+        conn.execute("DELETE FROM meeting_speakers WHERE meeting_id = ?", (mid,))
+        conn.executemany(
+            "INSERT INTO meeting_speakers (meeting_id, speaker_id, display_name, suggested_name, name_locked) "
+            "VALUES (?, ?, ?, ?, ?)", [(mid, *row) for row in self.speakers],
+        )
+        if self.notes:
+            conn.execute(
+                "UPDATE meeting_notes SET json_payload = ?, markdown = ?, user_markdown = ?, transcript_changed = ?, "
+                "previous_transcript_changed = ?, user_transcript_changed = ? WHERE meeting_id = ?",
+                (*self.notes, mid),
+            )
+        if _merge_version(conn, mid) != self.scope.version:
+            raise RuntimeError("撤销合并后的数据核对失败")
+        return True
 
 
 @dataclass(frozen=True)
@@ -452,6 +550,35 @@ def _cleanup_owned_meeting_audio(db_path: Path, meeting_id: str, source: str, au
     _cleanup_owned_meetings_audio(db_path, ((meeting_id, source, audio_path),))
 
 
+def _segment_display_text(segment: SegmentRecord) -> str:
+    return (segment.corrected_text or segment.polished_text or segment.raw_text or "").replace("\u200b", "").strip()
+
+
+def _attribution_rows(segments: list[SegmentRecord]) -> list[tuple[int, int, str, str]]:
+    rows: list[tuple[int, int, str, str]] = []
+    for segment in segments:
+        text = _segment_display_text(segment)
+        if not text:
+            continue
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        rows.append((int(segment.seq), int(segment.speaker_id), str(segment.speaker_review or ""), digest))
+    return sorted(rows)
+
+
+def snapshot_payload(segments: list[SegmentRecord], payload: str) -> str:
+    try:
+        data = json.loads(payload) if payload else {}
+    except (ValueError, TypeError):
+        data = {}
+    if not isinstance(data, dict):
+        return payload
+    data["_attribution_snapshot"] = [
+        {"seq": seq, "speaker_id": speaker_id, "review": review, "text_hash": text_hash}
+        for seq, speaker_id, review, text_hash in _attribution_rows(segments)
+    ]
+    return json.dumps(data, ensure_ascii=False)
+
+
 def _note_metadata(conn: sqlite3.Connection, meeting_id: str) -> dict[str, Any]:
     row = conn.execute(
         "SELECT " + ", ".join(_NOTE_METADATA_COLUMNS) + " FROM meeting_notes WHERE meeting_id = ?", (meeting_id,)
@@ -482,6 +609,7 @@ def _row_to_meeting(r: tuple) -> MeetingRecord:
         deleted_at=int(r[12]) if r[12] is not None else None,
         audio_path=(r[13] or "") if len(r) > 13 else "",
         created_at=raw_created if raw_created > 0 else started,
+        capture_notice=str(r[15] or "") if len(r) > 15 else "",
     )
 
 
@@ -1100,6 +1228,13 @@ class MeetingStore:
 
         return self._write(_end)
 
+    def set_capture_notice(self, meeting_id: str, notice: str) -> bool:
+        ticket = self._write(lambda conn: conn.execute(
+            "UPDATE meetings SET capture_notice = ? WHERE id = ? AND status != ?",
+            (notice, meeting_id, STATUS_DELETED),
+        ))
+        return self.flush_ticket(ticket)
+
     def mark_interrupted_meetings(self) -> None:
         """Startup: any meeting still ``live`` did not end cleanly."""
 
@@ -1332,6 +1467,14 @@ class MeetingStore:
 
         return self._write(_lock_many)
 
+    def merge_scope(self, meeting_id: str, source: int, target: int) -> MergeScope | None:
+        return self._history.read(lambda db: MergeScope.read(db, meeting_id, source, target), default=None)
+
+    def undo_merge(self, undo: MergeUndo) -> bool:
+        restored = []
+        ticket = self._write(lambda conn: restored.append(undo.restore(conn)))
+        return self.flush_ticket(ticket, timeout=5.0) and restored == [True]
+
     def merge_speakers(
         self,
         meeting_id: str,
@@ -1344,6 +1487,8 @@ class MeetingStore:
         notes_json_payload: str | None = None,
         notes_user_markdown: str | None = None,
         notes_mode: str = "auto",
+        expected_scope: MergeScope | None = None,
+        undo_out: list[MergeUndo] | None = None,
     ) -> bool:
         """Atomically merge ``source_speaker_id`` into ``target_speaker_id`` in one transaction."""
         src = coerce_speaker_id(source_speaker_id)
@@ -1354,6 +1499,9 @@ class MeetingStore:
         applied: list[bool] = []
 
         def _merge(conn: sqlite3.Connection) -> None:
+            if expected_scope is not None and MergeScope.read(conn, meeting_id, src, dst) != expected_scope:
+                applied.append(False)
+                return
             m_row = conn.execute(
                 "SELECT status FROM meetings WHERE id = ?",
                 (meeting_id,),
@@ -1362,6 +1510,10 @@ class MeetingStore:
                 applied.append(False)
                 return
 
+            undo = None
+            if undo_out is not None and m_row[0] != STATUS_LIVE:
+                scope = expected_scope or MergeScope.read(conn, meeting_id, src, dst)
+                undo = MergeUndo.capture(conn, scope)
             existing_rows = {
                 int(r[0]): (str(r[1] or ""), str(r[2] or ""), bool(r[3]))
                 for r in conn.execute(
@@ -1522,6 +1674,8 @@ class MeetingStore:
                         (next_json, next_md, next_user_md, meeting_id),
                     )
 
+            if undo is not None and undo_out is not None:
+                undo_out.append(replace(undo, after=_merge_version(conn, meeting_id)))
             applied.append(True)
 
         ticket = self._write(_merge)
@@ -1604,6 +1758,17 @@ class MeetingStore:
 
         self._write(_update)
 
+    def write_split(self, split: TurnSplit, *, undo: bool = False) -> bool:
+        applied = []
+        ticket = self._write(lambda conn: applied.append(apply_split(conn, split, undo=undo)))
+        if not self.flush_ticket(ticket) or not applied or not applied[0]:
+            return False
+        mid = split.original.session_id
+        return (
+            self.get_segment(mid, split.left.seq) == (split.original if undo else split.left)
+            and self.get_segment(mid, split.right.seq) == (None if undo else split.right)
+        )
+
     def write_segment_speaker_state(
         self,
         meeting_id: str,
@@ -1611,10 +1776,14 @@ class MeetingStore:
         speaker_id: int,
         locked: bool,
         review: str = "",
+        *,
+        expected: SegmentRecord | None = None,
     ) -> None:
         """Restore a segment's speaker fields after the user undoes a correction."""
         def _update(conn: sqlite3.Connection) -> None:
-            conn.execute(
+            if expected is not None and self._read_segment(conn, meeting_id, seq) != expected:
+                return
+            changed = conn.execute(
                 "UPDATE history SET speaker_id = ?, speaker_locked = ?, speaker_review = ? "
                 "WHERE session_id = ? AND seq = ? AND trigger_mode = ? "
                 "AND EXISTS (SELECT 1 FROM meetings WHERE id = ? AND status IN (?, ?, ?))",
@@ -1622,6 +1791,13 @@ class MeetingStore:
                  meeting_id, int(seq), MEETING_TRIGGER_MODE,
                  meeting_id, STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED),
             )
+            if changed.rowcount:
+                # The current notes may have been replaced since the correction.
+                # Only a matching snapshot can prove this undo restores them.
+                conn.execute(
+                    "UPDATE meeting_notes SET transcript_changed = 1 WHERE meeting_id = ? AND markdown != ''",
+                    (meeting_id,),
+                )
 
         self._write(_update)
 
@@ -1651,6 +1827,25 @@ class MeetingStore:
                     "WHERE meeting_id = ?",
                     (meeting_id,),
                 )
+
+        self._write(_update)
+
+    def set_transcript_changed(self, meeting_id: str, changed: bool) -> None:
+        """Set whether the current minutes still match the transcript they were built from."""
+        def _update(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE meeting_notes SET transcript_changed = ? WHERE meeting_id = ?",
+                (1 if changed else 0, meeting_id),
+            )
+
+        self._write(_update)
+
+    def replace_notes_payload(self, meeting_id: str, json_payload: str) -> None:
+        def _update(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE meeting_notes SET json_payload = ? WHERE meeting_id = ?",
+                (json_payload, meeting_id),
+            )
 
         self._write(_update)
 
@@ -1903,7 +2098,9 @@ class MeetingStore:
 
         self._write(_swap)
 
-    def save_user_markdown(self, meeting_id: str, markdown: str, *, keep_backup: bool = False) -> None:
+    def save_user_markdown(
+        self, meeting_id: str, markdown: str, *, keep_backup: bool = False,
+    ) -> None:
         """The user edited the rendered notes; keep the edit, mark it as such,
         and back up an unbacked-up initial AI draft before overwriting it."""
 
@@ -1937,7 +2134,21 @@ class MeetingStore:
                 row[0] or "", row[1] or "", bool(row[2]), int(row[3] or 0)
             )
             current_meta = _note_metadata(conn, meeting_id)
-            user_meta = json.dumps({**current_meta, "user_edited": 1}, ensure_ascii=False)
+            user_version = {**current_meta, "user_edited": 1}
+            # Freeze the attribution of the hand edit in the SAME transaction.
+            # Never reuse the generated version's baseline after editing its text.
+            payload = current_meta.get("json_payload") or ""
+            updated = None
+            if not keep_backup and "_attribution_snapshot" in payload:
+                rows = conn.execute(
+                    "SELECT session_id, seq, created_at, raw_text, polished_text, source, duration_ms, "
+                    "target_app, trigger_mode, model, speaker_id, speaker_route, captured_at, corrected_text, "
+                    "speaker_locked, speaker_review FROM history WHERE session_id=? AND trigger_mode='meeting'",
+                    (meeting_id,),
+                )
+                updated = snapshot_payload([row_to_segment(row) for row in rows], payload)
+                user_version["json_payload"] = updated
+            user_meta = json.dumps(user_version, ensure_ascii=False)
             # Back up the text being replaced when previous is empty, and also
             # when the current text is already a hand edit (so a second edit can
             # still restore the previous hand version). An existing AI backup is
@@ -1989,6 +2200,9 @@ class MeetingStore:
                     """,
                     (markdown, kept_flag, markdown, user_meta, kept_flag, meeting_id),
                 )
+            if updated is not None:
+                conn.execute("UPDATE meeting_notes SET json_payload = ? WHERE meeting_id = ?",
+                             (updated, meeting_id))
 
         self._write(_update)
 
@@ -2137,7 +2351,7 @@ class MeetingStore:
         def _q(conn: sqlite3.Connection) -> list[MeetingRecord]:
             rows = conn.execute(
                 f"""
-                SELECT {_MEETING_COLUMNS} FROM meetings
+                SELECT {_MEETING_COLUMNS}, capture_notice FROM meetings
                 WHERE status != ?
                 ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
@@ -2180,7 +2394,7 @@ class MeetingStore:
         def _q(conn: sqlite3.Connection) -> list[MeetingRecord]:
             rows = conn.execute(
                 f"""
-                SELECT {_MEETING_COLUMNS} FROM meetings m
+                SELECT {_MEETING_COLUMNS}, capture_notice FROM meetings m
                 WHERE m.status != ?
                   AND (
                     m.title LIKE ? ESCAPE '\\' OR m.participants LIKE ? ESCAPE '\\' OR m.agenda LIKE ? ESCAPE '\\'
@@ -2224,7 +2438,7 @@ class MeetingStore:
     def get_meeting(self, meeting_id: str) -> MeetingRecord | None:
         def _q(conn: sqlite3.Connection) -> MeetingRecord | None:
             row = conn.execute(
-                f"SELECT {_MEETING_COLUMNS} FROM meetings WHERE id = ?", (meeting_id,)
+                f"SELECT {_MEETING_COLUMNS}, capture_notice FROM meetings WHERE id = ?", (meeting_id,)
             ).fetchone()
             return _row_to_meeting(row) if row else None
 
@@ -2237,34 +2451,41 @@ class MeetingStore:
                 SELECT session_id, seq, created_at, raw_text, polished_text,
                        source, duration_ms, target_app, trigger_mode, model,
                        speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
-                       speaker_review
+                       speaker_review, recording_key
                 FROM history
                 WHERE session_id = ? AND trigger_mode = ?
-                ORDER BY seq ASC
+                ORDER BY COALESCE(display_order, seq), seq
                 """,
                 (meeting_id, MEETING_TRIGGER_MODE),
             ).fetchall()
-            return [row_to_segment(r) for r in rows]
+            segments = [row_to_segment(r) for r in rows]
+            # A save time is not a speech timestamp. Keep legacy and imported
+            # paragraphs at their logical positions, sorting only timed turns.
+            timed = sorted((s for s in segments if s.captured_at > 0 and s.source != IMPORT_SOURCE),
+                           key=lambda s: s.captured_at)
+            ordered = iter(timed)
+            return [next(ordered) if s.captured_at > 0 and s.source != IMPORT_SOURCE else s for s in segments]
 
         return self._history.read(_q, default=[]) or []
 
-    def get_segment(self, meeting_id: str, seq: int) -> SegmentRecord | None:
-        def _q(conn: sqlite3.Connection) -> SegmentRecord | None:
-            row = conn.execute(
-                """
-                SELECT session_id, seq, created_at, raw_text, polished_text,
-                       source, duration_ms, target_app, trigger_mode, model,
-                       speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
-                       speaker_review
-                FROM history
-                WHERE session_id = ? AND seq = ? AND trigger_mode = ?
-                LIMIT 1
-                """,
-                (meeting_id, int(seq), MEETING_TRIGGER_MODE),
-            ).fetchone()
-            return row_to_segment(row) if row else None
+    @staticmethod
+    def _read_segment(conn: sqlite3.Connection, meeting_id: str, seq: int) -> SegmentRecord | None:
+        row = conn.execute(
+            """
+            SELECT session_id, seq, created_at, raw_text, polished_text,
+                   source, duration_ms, target_app, trigger_mode, model,
+                   speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
+                   speaker_review, recording_key
+            FROM history
+            WHERE session_id = ? AND seq = ? AND trigger_mode = ?
+            LIMIT 1
+            """,
+            (meeting_id, int(seq), MEETING_TRIGGER_MODE),
+        ).fetchone()
+        return row_to_segment(row) if row else None
 
-        return self._history.read(_q, default=None)
+    def get_segment(self, meeting_id: str, seq: int) -> SegmentRecord | None:
+        return self._history.read(lambda conn: self._read_segment(conn, meeting_id, seq), default=None)
 
     def speaker_has_segments(self, meeting_id: str, speaker_id: int) -> bool:
         def _q(conn: sqlite3.Connection) -> bool:

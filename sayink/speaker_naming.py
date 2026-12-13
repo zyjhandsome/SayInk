@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from typing import NamedTuple
 
 from sayink.minutes_prompts import TranscriptLine
 
@@ -34,13 +35,17 @@ _INTRO = re.compile(
     r"(?:我叫|我的名字(?:是|叫)|我是|我这边是)[\s：:]*"
     rf"(?P<name>{_NAME})(?=$|[，,。.!！；;、\s])"
 )
-_EN_INTRO = re.compile(r"(?:^|[,.!;\n])\s*(?:Hello[,! ]+|Hi[,! ]+)?My name is (?P<name>[A-Z][a-z]+(?:[ -][A-Z][a-z]+){0,2})(?=$|[,.!\s])")
+_EN_INTRO = re.compile(
+    r"(?:^|[,.!;\n])\s*(?i:(?:hello[,! ]+|hi[,! ]+)?my name is )"
+    r"(?P<name>[A-Za-z]{2,}(?:[ -](?:[A-Z][a-z]+|[A-Z]{2,})){0,2})(?=$|[,.!\s])"
+)
 _DENIAL = re.compile(rf"(?:我不叫|我不是)\s*(?P<name>{_NAME})(?=$|[，,。.!！；;、\s])")
 _WORD_UNSAFE = re.compile(
-    r"假设|假如|假定|如果|可能|也许|好像|比如|举例|扮演|台词|原话|转述|自称|"
+    r"假设|假如|假定|如果|可能|也许|好像|比如|举例|举个例子|例如|比如说|比方说|扮演|台词|原话|转述|自称|"
     r"他说|她说|他说过|她说过|不对|更正|纠正|对吧|是吧|对不对|是吗"
 )
 _PUNCT_UNSAFE = re.compile(r"[\"“”‘’「」『』《》？?]")
+_READ_ALOUD = re.compile(r"读一下.{0,16}介绍|代读")
 _REPORTED = re.compile(
     r"(?:说|说过|讲过|表示|提到|写着|写道|转告)[，,:：]"
     r"|(?:邮件|消息|信)里"
@@ -75,9 +80,29 @@ _ROLE_ENDINGS = (
 _NOT_PERSONAL_NAMES = frozenset({"司机", "房东", "黄牛", "路人", "全栈", "明白", "全职", "兼职", "正式"})
 
 
+_ASCII_NON_NAMES = frozenset(
+    name.casefold()
+    for name in (
+        "DeepSeek", "SayInk", "Windows", "Python", "Assistant", "Unknown", "None", "Null",
+        "not", "no", "never", "a", "an", "the", "on", "in", "at", "of", "to", "for", "with",
+        "by", "as", "this", "that", "it", "what", "where", "how", "who", "my", "your", "his",
+        "her", "our", "their", "written", "listed", "printed", "spelled", "spelt", "missing",
+        "redacted", "confidential", "private", "secret", "irrelevant", "important", "test", "also",
+        "actually", "just", "still", "only", "already", "usually", "now", "here", "there", "being",
+    )
+)
+
+
+def _display_en_name(name: str) -> str:
+    """ASR often changes the case of an English self-introduction. Keep mixed case as spoken."""
+    if name.isascii() and (name.islower() or name.isupper()):
+        return name.title()
+    return name
+
+
 def _plausible_name(name: str) -> bool:
     if name.isascii():
-        return name not in {"DeepSeek", "SayInk", "Windows", "Python", "Assistant", "Unknown", "None", "Null"}
+        return name.split()[0].casefold() not in _ASCII_NON_NAMES
     if _NON_NAMES.search(name) or name in _NOT_PERSONAL_NAMES or name.endswith(_ROLE_ENDINGS):
         return False
     if name.startswith(_COMPOUND_SURNAMES):
@@ -139,39 +164,189 @@ def _clause_is_reported(clause: str) -> bool:
     return bool(_REPORTED.search(clause) or _WORD_UNSAFE.search(clause))
 
 
-def _safe_introductions(text: str) -> set[str]:
-    """Names from self-introduction clauses that are not quoted, reported, or hedged.
+def _intro_names_in_clause(clause: str) -> set[str]:
+    names: set[str] = set()
+    for pattern in (_INTRO, _EN_INTRO):
+        for match in pattern.finditer(clause):
+            name = match.group("name")
+            if pattern is _EN_INTRO:
+                name = _display_en_name(name)
+            if _plausible_name(name):
+                names.add(name)
+    return names
 
-    A question or quotation in another clause does not discard the introduction.
-    The introduction clause itself, the clause before it, and a following hedge
-    or report still do.
+
+def _scan_introductions(text: str) -> tuple[set[str], set[str]]:
+    """Safe self-introductions, plus names seen only inside reported or example speech.
+
+    A short greeting between a read-aloud and a name stays inside that context
+    until the sentence ends. A question or quotation in another sentence does
+    not discard a later introduction.
     """
-    # A quoted passage or report can contain several comma-separated clauses.
-    # Keep quoted speech out even when an introduction is far from either quote.
     text = re.sub(r'“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)', " ", text)
     clauses = _split_clauses(text)
     found: set[str] = set()
+    rejected: set[str] = set()
     reported = False
     for index, clause in enumerate(clauses):
         if index and re.search(r"[。.!！；;？?\n]", clauses[index - 1][-1:]):
             reported = False
-        reported = reported or bool(_REPORTED.search(clause))
+        if _REPORTED.search(clause) or _READ_ALOUD.search(clause) or _clause_is_reported(clause):
+            reported = True
+        names = _intro_names_in_clause(clause)
         if reported or _PUNCT_UNSAFE.search(clause) or _clause_is_reported(clause):
+            rejected.update(names)
             continue
-        names = {
-            match.group("name")
-            for pattern in (_INTRO, _EN_INTRO)
-            for match in pattern.finditer(clause)
-            if _plausible_name(match.group("name"))
-        }
         if not names:
             continue
         previous = clauses[index - 1] if index else ""
         following = clauses[index + 1] if index + 1 < len(clauses) else ""
-        if _clause_is_reported(previous) or _REPORTED.search(previous) or _clause_is_reported(following):
+        if (_clause_is_reported(previous) or _REPORTED.search(previous) or _READ_ALOUD.search(previous)
+                or _clause_is_reported(following)):
+            rejected.update(names)
             continue
         found.update(names)
-    return found
+    rejected.difference_update(found)
+    return found, rejected
+
+
+def _safe_introductions(text: str) -> set[str]:
+    return _scan_introductions(text)[0]
+
+
+class SpeakerReview(NamedTuple):
+    groups: int
+    named: int
+    unnamed: int
+    pending_segments: int
+    conflicts: tuple[str, ...]
+
+
+def introduction_candidates(lines: Sequence[TranscriptLine]) -> dict[int, tuple[str, ...]]:
+    """Names heard inside reported or example speech. They are not applied until confirmed."""
+    found: dict[int, list[str]] = defaultdict(list)
+    for line in lines:
+        if int(line.speaker_id) <= 0:
+            continue
+        _safe, rejected = _scan_introductions(line.text)
+        for name in rejected:
+            bucket = found[int(line.speaker_id)]
+            if name not in bucket:
+                bucket.append(name)
+    return {sid: tuple(names) for sid, names in found.items()}
+
+
+def introduction_conflicts(
+    lines: Sequence[TranscriptLine], names: Mapping[int, str] | None = None,
+) -> tuple[str, ...]:
+    """Names claimed by more than one voice group. Those groups stay numbered."""
+    owners: dict[str, set[int]] = defaultdict(set)
+    for line in lines:
+        if int(line.speaker_id) <= 0 or {"overlap", "unlearnable"}.intersection(str(line.review or "").split(",")):
+            continue
+        for name in _safe_introductions(line.text):
+            owners[name.casefold()].add(int(line.speaker_id))
+    labels = {}
+    for line in lines:
+        for name in _safe_introductions(line.text):
+            labels.setdefault(name.casefold(), name)
+    stored = {int(sid): str(label or "").strip() for sid, label in (names or {}).items()}
+    unresolved = []
+    for key, sids in sorted(owners.items()):
+        if len(sids) <= 1:
+            continue
+        assigned = [stored.get(sid, "") for sid in sids]
+        if assigned and all(assigned) and len(set(assigned)) == len(assigned):
+            continue
+        unresolved.append(labels[key])
+    return tuple(unresolved)
+
+
+def summarize_speakers(lines: Sequence[TranscriptLine], names: Mapping[int, str] | None = None) -> SpeakerReview:
+    labels = {int(sid): str(name).strip() for sid, name in (names or {}).items() if str(name or "").strip()}
+    groups = {int(line.speaker_id) for line in lines if int(line.speaker_id) > 0}
+    named = {sid for sid in groups if labels.get(sid)}
+    pending = sum(
+        1 for line in lines
+        if {"overlap", "unlearnable"}.intersection(str(getattr(line, "review", "") or "").split(","))
+    )
+    return SpeakerReview(
+        groups=len(groups),
+        named=len(named),
+        unnamed=len(groups - named),
+        pending_segments=pending,
+        conflicts=introduction_conflicts(lines, labels),
+    )
+
+
+def format_speaker_review(review: SpeakerReview, *, offer_generate: bool = True) -> str:
+    if review.groups <= 0 and review.pending_segments <= 0:
+        return ""
+    text = (
+        f"本次会议共识别到 {review.groups} 位发言人。"
+        f"已识别姓名 {review.named} 人 · 待命名 {review.unnamed} 人 · 归属待核对 {review.pending_segments} 段。"
+    )
+    if offer_generate:
+        text += "可点「核对发言人」查看文字稿，或点「纠正发言人」改一句。也可以点「继续生成纪要」。"
+    if review.conflicts:
+        joined = "、".join(f"「{name}」" for name in review.conflicts)
+        text += f"{joined}在多组自报中出现，已保留各自编号。"
+    return text
+
+
+def affected_speaker_name_changes(before: Mapping[int, str], after: Mapping[int, str]) -> str:
+    parts: list[str] = []
+    for sid in sorted(set(before) | set(after)):
+        old = str(before.get(sid) or "").strip()
+        new = str(after.get(sid) or "").strip()
+        if old == new:
+            continue
+        parts.append(f"说话人{sid}由「{old or '编号'}」变为「{new or '编号'}」")
+    if not parts:
+        return ""
+    return "受影响的组：" + "；".join(parts) + "。"
+
+
+def speaker_intro_conflict(lines: Sequence[TranscriptLine], speaker_id: int, current_name: str) -> str:
+    """The self-reported name when it disagrees with the name the user locked."""
+    current = (current_name or "").strip()
+    if not current:
+        return ""
+    base = current.split("（", 1)[0].strip()
+    if base and base != current:
+        current_names = {current, base}
+    else:
+        current_names = {current}
+    introduced: set[str] = set()
+    for line in lines:
+        if int(line.speaker_id) != int(speaker_id):
+            continue
+        if {"overlap", "unlearnable"}.intersection(str(getattr(line, "review", "") or "").split(",")):
+            continue
+        introduced.update(_safe_introductions(line.text))
+    if len(introduced) != 1:
+        return ""
+    name = next(iter(introduced))
+    return "" if name in current_names else name
+
+
+def contains_naming_evidence(text: str) -> bool:
+    """Only introductions, denials and spelled or repeated names can change an inferred name."""
+    if _DENIAL.search(text) or _safe_introductions(text):
+        return True
+    for part in _CLAUSES.split(text):
+        clause = part.strip()
+        if (_SPELLING.fullmatch(clause) or _SHORT_SPELLING.fullmatch(clause)
+                or (_BARE_NAME.fullmatch(clause) and _plausible_name(clause))):
+            return True
+    return False
+
+
+def introduction_replaced(before: str, after: str) -> bool:
+    """True when an edit changes the self-reported name rather than ordinary wording."""
+    old = _safe_introductions(before or "")
+    new = _safe_introductions(after or "")
+    return bool(old and new and old != new)
 
 
 def infer_speaker_names(

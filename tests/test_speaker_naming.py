@@ -10,7 +10,7 @@ from sayink.history_store import HistoryStore, SegmentRecord
 from sayink.meeting_session import MeetingController, MeetingOptions, resolve_capabilities
 from sayink.meeting_store import MeetingStore
 from sayink.minutes_generator import MinutesResult
-from sayink.minutes_prompts import BUILTIN_TEMPLATES, TranscriptLine, get_template
+from sayink.minutes_prompts import BUILTIN_TEMPLATES, TranscriptLine, get_template, transcript_lines
 from sayink.minutes_render import render_markdown
 from sayink.speaker_naming import infer_speaker_names
 from sayink.ui.meeting_page import MeetingPage
@@ -33,9 +33,191 @@ def _lines(*pairs):
     ("我是刚刚是那个小明在讲话，我是赵一淳。", "赵一淳"),
     ("我是张三。大家能听到吗？", "张三"),
     ("大家好，我是张三。大家能听到吗？", "张三"),
+    ("我做个自我介绍，我叫张三。", "张三"),
 ])
 def test_explicit_self_introduction(text, name):
     assert infer_speaker_names(_lines((2, text), (1, "请开始"))) == {2: name}
+
+
+def test_overlap_quote_cannot_stay_a_certain_action_owner():
+    transcript = "\n".join([
+        "[00:00:00] 李明：我叫李明。",
+        "[00:00:06] 王芳：我叫王芳。",
+        "[00:00:12] 李明（归属待核对）：我负责提交报价。",
+    ])
+    payload = {
+        "summary": "李明负责提交报价。",
+        "action_items": [{"task": "提交报价", "owner": "说话人1", "due": "未提及", "ts": "00:00:12"}],
+    }
+    markdown = render_markdown(
+        payload, template=get_template("general"), duration_ms=12_000,
+        transcript_text=transcript, speaker_names={1: "李明", 2: "王芳"},
+    )
+    assert "- [ ] 提交报价 — @待确认 · 未提及 [00:00:12]" in markdown
+
+
+def test_clear_assignment_keeps_a_certain_action_owner():
+    transcript = "[00:00:18] 王芳：报价由李明负责提交。"
+    payload = {
+        "action_items": [{"task": "提交报价", "owner": "李明", "due": "未提及", "ts": "00:00:18"}],
+    }
+    markdown = render_markdown(
+        payload, template=get_template("general"), duration_ms=20_000,
+        transcript_text=transcript, speaker_names={1: "李明", 2: "王芳"},
+    )
+    assert "- [ ] 提交报价 — @李明 · 未提及 [00:00:18]" in markdown
+
+
+def test_speaker_review_counts_groups_names_and_pending_lines():
+    from sayink.speaker_naming import format_speaker_review, summarize_speakers
+
+    lines = [
+        TranscriptLine(0, 1, "我叫张三。"),
+        TranscriptLine(1000, 2, "我叫王芳。"),
+        TranscriptLine(2000, 3, "还没说名字。"),
+        TranscriptLine(3000, 1, "这句重叠。", review="overlap"),
+        TranscriptLine(4000, 3, "这句也待核对。", review="unlearnable"),
+    ]
+    summary = summarize_speakers(lines, {1: "张三", 2: "王芳"})
+    assert (summary.groups, summary.named, summary.unnamed, summary.pending_segments) == (3, 2, 1, 2)
+    text = format_speaker_review(summary)
+    assert "3 位发言人" in text and "已识别姓名 2 人" in text
+    assert "待命名 1 人" in text and "归属待核对 2 段" in text
+
+
+def test_same_introduction_is_explained_as_a_conflict():
+    from sayink.speaker_naming import introduction_conflicts
+
+    lines = _lines((1, "我叫李明。"), (2, "我叫李明。"))
+    assert introduction_conflicts(lines) == ("李明",)
+
+
+def test_failed_name_refresh_after_a_text_edit_is_visible(naming, monkeypatch):
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (2, "我叫王芳。")])
+    assert controller.auto_name_speakers(record.id)
+    monkeypatch.setattr(controller, "auto_name_speakers", lambda *_args, **_kwargs: False)
+    assert controller.save_segment_text(record.id, 0, "我叫李铭。")
+    assert record.id in controller.speaker_name_save_failed
+    assert controller.speaker_names(record.id).get(1) == "李明"
+
+
+def test_failed_speaker_name_save_can_be_retried_without_minutes(naming, monkeypatch):
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (2, "我叫王芳。")])
+    monkeypatch.setattr(controller, "auto_name_speakers", lambda *_args, **_kwargs: False)
+    assert controller.retry_speaker_names(record.id) is False
+    assert record.id in controller.speaker_name_save_failed
+    monkeypatch.undo()
+    assert controller.retry_speaker_names(record.id) is True
+    assert record.id not in controller.speaker_name_save_failed
+    assert controller.speaker_names(record.id).get(1) == "李明"
+
+
+def test_lowercase_english_introduction_stops_at_the_name():
+    text = "my name is alice i will prepare the notes"
+    assert infer_speaker_names(_lines((2, text))) == {2: "Alice"}
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("MY NAME IS ALICE.", {2: "Alice"}),
+    ("my name is deepseek.", {}),
+    ("我读一下他的自我介绍，大家好，我叫张三。", {}),
+    ("举个例子，大家好，我叫张三。", {}),
+    ("例如，我叫张三。", {}),
+    ("我做个自我介绍，大家好，我叫张三。", {1: "张三"}),
+])
+def test_reported_greeting_and_english_case_boundaries(text, expected):
+    speaker = 1 if "张三" in text or "自我介绍" in text else 2
+    if text.startswith("我做个"):
+        speaker = 1
+    assert infer_speaker_names(_lines((speaker, text))) == expected
+
+
+def test_filtered_introduction_stays_a_candidate_until_confirmed():
+    from sayink.speaker_naming import introduction_candidates
+
+    lines = _lines((1, "我读一下他的自我介绍，大家好，我叫张三。"))
+    assert infer_speaker_names(lines) == {}
+    assert introduction_candidates(lines)[1] == ("张三",)
+
+
+def test_distinguished_same_name_is_not_still_an_unresolved_conflict():
+    from sayink.speaker_naming import introduction_conflicts, speaker_intro_conflict
+
+    lines = _lines((1, "我叫李明。"), (2, "我叫李明。"))
+    assert introduction_conflicts(lines) == ("李明",)
+    names = {1: "李明", 2: "李明（说话人2）"}
+    assert introduction_conflicts(lines, names) == ()
+    assert speaker_intro_conflict(lines, 2, "李明（说话人2）") == ""
+
+
+@pytest.mark.parametrize(("statement", "owner", "confirmed"), [
+    ("这次不是由李明负责提交报价。", "李明", False),
+    ("这次并非李明负责提交报价。", "李明", False),
+    ("李明负责收集材料，王芳负责提交报价。", "李明", False),
+    ("李明负责收集材料，王芳负责提交报价。", "王芳", True),
+    ("请李明确认一下谁来提交报价。", "李明", False),
+    ("请李明提醒王芳提交报价。", "李明", False),
+    ("提交报价请李明确认人选。", "李明", False),
+    ("李明负责提交报价吗", "李明", False),
+    ("提交报价由李明负责。", "李明", True),
+    ("报价由李明负责提交。大家同意吗？", "李明", True),
+    ("请李明提交报价。", "李明", True),
+    ("请李明在周五前提交报价。", "李明", True),
+    ("我负责提交报价。", "王芳", True),
+    ("提交报价交给李明。", "李明", True),
+])
+def test_only_an_affirmative_clause_linking_the_owner_and_task_confirms_it(statement, owner, confirmed):
+    payload = {
+        "summary": f"{owner}负责提交报价。",
+        "action_items": [{"task": "提交报价", "owner": owner, "ts": "00:00:12"}],
+    }
+    markdown = render_markdown(
+        payload, template=get_template("general"), duration_ms=20_000,
+        transcript_text=f"[00:00:12] 李明（归属待核对）：我负责提交报价。\n[00:00:18] 王芳：{statement}",
+        speaker_names={1: "李明", 2: "王芳"},
+    )
+    expected = owner if confirmed else "待确认"
+    assert f"提交报价 — @{expected} · 未提及 [00:00:12]" in markdown
+    assert ("（归属待核对）" in markdown) is not confirmed
+
+
+def test_summary_marks_the_disputed_task_even_when_the_model_names_two_different_people():
+    payload = {
+        "summary": "说话人1负责提交报价。",
+        "action_items": [{"task": "提交报价", "owner": "说话人2", "ts": "00:00:12"}],
+    }
+    markdown = render_markdown(
+        payload, template=get_template("general"), duration_ms=20_000,
+        transcript_text="[00:00:12] 李明（归属已调整）：我负责提交报价。",
+        speaker_names={1: "李明", 2: "王芳"},
+    )
+    assert "@待确认" in markdown
+    assert "李明负责提交报价。（归属待核对）" in markdown
+
+
+def test_negation_and_questions_do_not_clear_an_uncertain_owner():
+    base = "[00:00:12] 李明（归属待核对）：我负责提交报价。"
+    payload = {"action_items": [{"task": "提交报价", "owner": "李明", "due": "未提及", "ts": "00:00:12"}]}
+    for extra in ("[00:00:18] 李明：我不负责提交报价。", "[00:00:18] 李明：谁负责提交报价？"):
+        markdown = render_markdown(
+            payload, template=get_template("general"), duration_ms=20_000,
+            transcript_text=base + "\n" + extra, speaker_names={1: "李明"},
+        )
+        assert "- [ ] 提交报价 — @待确认 · 未提及 [00:00:12]" in markdown
+    clear = render_markdown(
+        payload, template=get_template("general"), duration_ms=20_000,
+        transcript_text=base + "\n[00:00:18] 王芳：报价由李明负责提交。",
+        speaker_names={1: "李明", 2: "王芳"},
+    )
+    assert "- [ ] 提交报价 — @李明 · 未提及 [00:00:12]" in clear
+    mismatch = render_markdown(
+        {"action_items": [{"task": "提交报价", "owner": "王芳", "due": "未提及", "ts": "00:00:12"}]},
+        template=get_template("general"), duration_ms=20_000,
+        transcript_text=base, speaker_names={1: "李明", 2: "王芳"},
+    )
+    assert "- [ ] 提交报价 — @待确认 · 未提及 [00:00:12]" in mismatch
 
 
 @pytest.mark.parametrize("text", [
@@ -55,6 +237,8 @@ def test_explicit_self_introduction(text, name):
     "据李四说，我是王五。",
     "Her email wrote: My name is Alice.",
     "I'm ready.", "My name is Assistant.", "我叫DeepSeek。",
+    "我读一下他的自我介绍，我叫张三。",
+    "举个例子，我叫张三。",
 ])
 def test_mentions_quotes_roles_and_uncertainty_do_not_name_a_speaker(text):
     assert infer_speaker_names(_lines((1, text))) == {}
@@ -154,6 +338,156 @@ def _meeting(controller, history, *, template_id="general", edited=False, raw=No
         controller.store.save_user_markdown(record.id, "手写补充：说话人1负责。说话人2审核。说话人3补充。说话人11另有安排。")
     assert controller.store.flush()
     return record
+
+
+def test_stale_copy_can_review_first_or_mark_the_delivered_text(naming, config, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (2, "我叫王芳。"), (1, "我负责提交报价。")])
+    assert controller.record_attribution_snapshot(record.id)
+    quote = next(seg for seg in controller.store.get_segments(record.id) if "提交报价" in seg.raw_text)
+    assert controller.correct_segment_speaker(record.id, quote.seq, 2)
+    page = MeetingPage(config, controller)
+    page.show_meeting(record.id)
+    copied: list[str] = []
+    monkeypatch.setattr("sayink.ui.meeting_page.copy_text", lambda text: copied.append(text) or True)
+
+    def choose(label):
+        def _exec(box):
+            next(button for button in box.buttons() if button.text() == label).click()
+            return 0
+        return _exec
+
+    monkeypatch.setattr(QMessageBox, "exec", choose("先核对"))
+    page._copy_notes()
+    assert copied == []
+    assert page._tab_transcript.isChecked()
+
+    monkeypatch.setattr(QMessageBox, "exec", choose("仍复制并标明待核对"))
+    page._tab_notes.click()
+    page._copy_notes()
+    assert copied and "待核对" in copied[-1] and "00:00:06" in copied[-1]
+    page.deleteLater()
+
+
+def test_stale_minutes_export_is_marked_and_transcript_export_is_not(naming):
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (2, "我叫王芳。"), (1, "我负责提交报价。")])
+    assert controller.record_attribution_snapshot(record.id)
+    quote = next(seg for seg in controller.store.get_segments(record.id) if "提交报价" in seg.raw_text)
+    assert controller.correct_segment_speaker(record.id, quote.seq, 2)
+    exported = controller.export_markdown(record.id)
+    assert "待核对" in exported
+    assert "00:00:06" in exported
+    transcript = controller.export_transcript_markdown(record.id)
+    assert "待核对：文字稿已更正" not in transcript
+    assert "王芳：我负责提交报价" in transcript
+
+
+def test_saved_minutes_reapply_uncertain_owners_when_exported(naming):
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (1, "我负责提交报价。")])
+    quote = next(seg for seg in controller.store.get_segments(record.id) if "提交报价" in seg.raw_text)
+    controller.store.write_segment_speaker_state(record.id, quote.seq, 1, False, "overlap")
+    assert controller.store.flush()
+    payload = {
+        "summary": "李明负责提交报价。",
+        "action_items": [{"task": "提交报价", "owner": "李明", "due": "未提及", "ts": "00:00:12"}],
+    }
+    controller.store.save_notes(
+        record.id, template_id="general", model="local",
+        markdown="# 旧纪要\n\n## 待办\n- [ ] 提交报价 — @李明 · 未提及 [00:00:12]\n",
+        json_payload=json.dumps(payload, ensure_ascii=False), duration_ms=12,
+    )
+    assert controller.store.flush()
+    exported = controller.export_markdown(record.id)
+    assert "@待确认" in exported
+    assert "归属待核对" in exported
+
+
+def test_undo_without_a_snapshot_clears_the_only_speaker_change(naming):
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (2, "我叫王芳。"), (1, "我负责提交报价。")])
+    quote = next(seg for seg in controller.store.get_segments(record.id) if "提交报价" in seg.raw_text)
+    before = (int(quote.speaker_id), bool(quote.speaker_locked), str(quote.speaker_review or ""))
+    assert controller.correct_segment_speaker(record.id, quote.seq, 2)
+    assert controller.store.get_notes(record.id).transcript_changed
+    assert controller.revert_segment_speaker(record.id, quote.seq, *before, restore_fresh_minutes=True)
+    assert not controller.store.get_notes(record.id).transcript_changed
+
+
+@pytest.mark.parametrize("edited_seq", [1, 2])
+def test_legacy_undo_keeps_the_warning_if_text_also_changed(naming, edited_seq):
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (2, "我叫王芳。"), (1, "我负责提交报价。")])
+    quote = controller.store.get_segment(record.id, 2)
+    before = (int(quote.speaker_id), bool(quote.speaker_locked), str(quote.speaker_review or ""))
+    assert controller.correct_segment_speaker(record.id, 2, 2)
+    assert controller.save_segment_text(record.id, edited_seq, "我不负责提交报价。")
+    assert controller.revert_segment_speaker(record.id, 2, *before, restore_fresh_minutes=True)
+    assert controller.store.get_segment(record.id, edited_seq).corrected_text == "我不负责提交报价。"
+    assert controller.store.get_segment(record.id, 2).speaker_id == 1
+    assert controller.store.get_notes(record.id).transcript_changed
+    assert "待核对" in controller.stale_minutes_banner(record.id)
+
+
+def test_legacy_undo_cannot_clear_a_different_handwritten_version(naming):
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (2, "我叫王芳。"), (1, "我负责提交报价。")])
+    store = controller.store
+    store.save_user_markdown(record.id, "李明提交报价。")
+    assert store.flush()
+    assert controller.correct_segment_speaker(record.id, 2, 2)
+    store.save_user_markdown(record.id, "王芳提交报价。")
+    assert store.flush()
+    assert controller.revert_segment_speaker(record.id, 2, 1, False, restore_fresh_minutes=True)
+    assert store.get_notes(record.id).markdown == "王芳提交报价。"
+    assert store.get_notes(record.id).transcript_changed
+
+
+def test_restoring_the_only_speaker_change_clears_the_stale_minutes_flag(naming):
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (2, "我叫王芳。"), (1, "我负责提交报价。")])
+    assert controller.record_attribution_snapshot(record.id)
+    quote = next(seg for seg in controller.store.get_segments(record.id) if "提交报价" in seg.raw_text)
+    before = (int(quote.speaker_id), bool(quote.speaker_locked), str(quote.speaker_review or ""))
+    assert controller.correct_segment_speaker(record.id, quote.seq, 2)
+    assert controller.store.get_notes(record.id).transcript_changed
+    assert controller.revert_segment_speaker(record.id, quote.seq, *before)
+    assert not controller.store.get_notes(record.id).transcript_changed
+
+
+def test_saving_a_corrected_introduction_refreshes_an_unlocked_name(naming):
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (2, "我叫王芳。")])
+    assert controller.auto_name_speakers(record.id)
+    assert controller.speaker_names(record.id)[1] == "李明"
+    assert controller.save_segment_text(record.id, 0, "我叫李铭。")
+    assert controller.speaker_names(record.id).get(1) == "李铭"
+
+
+def test_locked_name_keeps_the_user_choice_and_reports_the_new_introduction(naming):
+    from sayink.speaker_naming import speaker_intro_conflict
+
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (2, "我叫王芳。")])
+    assert controller.auto_name_speakers(record.id)
+    assert controller.rename_speaker(record.id, 1, "李明") is not None
+    assert controller.save_segment_text(record.id, 0, "我叫李铭。")
+    assert controller.speaker_names(record.id).get(1) == "李明"
+    lines = transcript_lines(controller.store.get_segments(record.id), record.started_at, prefer_polished=False)
+    assert speaker_intro_conflict(lines, 1, "李明") == "李铭"
+
+
+def test_introduction_spelling_is_not_offered_as_a_glossary_term(naming, config):
+    controller, history = naming
+    record = _meeting(controller, history, raw=[(1, "我叫李明。"), (2, "我叫王芳。")])
+    assert controller.auto_name_speakers(record.id)
+    page = MeetingPage(config, controller)
+    assert page.apply_segment_correction(record.id, 0, "我叫李铭。")
+    assert page.pending_glossary_suggestion is None
+    page.deleteLater()
 
 
 @pytest.mark.parametrize("button_text,expected", [("确认姓名", "张三"), ("驳回并恢复编号", "")])

@@ -1390,3 +1390,12 @@ def test_custom_template_with_a_bad_sections_field_still_lists(sections):
 
     templates = list_templates([{"id": "broken", "name": "坏模板", "sections": sections}])
     assert any(item.id == "broken" for item in templates)
+
+
+def test_connection_loss_explains_that_the_transcript_is_saved():
+    from sayink.minutes_generator import user_failure_message
+
+    message = user_failure_message("纪要生成", httpx.RemoteProtocolError("Server disconnected"))
+    assert "纪要服务连接中断" in message
+    assert "文字稿和姓名已保存" in message
+    assert "Server disconnected" not in message

@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS history (
   captured_at   INTEGER NOT NULL DEFAULT 0,
   corrected_text TEXT NOT NULL DEFAULT '',
   speaker_review TEXT NOT NULL DEFAULT '',
+  recording_key TEXT NOT NULL DEFAULT '',
+  display_order INTEGER,
   speaker_locked INTEGER NOT NULL DEFAULT 0
 );
 DROP INDEX IF EXISTS idx_history_session;
@@ -62,6 +64,7 @@ CREATE TABLE IF NOT EXISTS meetings (
   status        TEXT NOT NULL DEFAULT 'live',
   deleted_at    INTEGER,
   audio_path    TEXT NOT NULL DEFAULT '',
+  capture_notice TEXT NOT NULL DEFAULT '',
   created_at    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_started ON meetings(started_at);
@@ -139,6 +142,10 @@ def _ensure_speaker_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE history ADD COLUMN corrected_text TEXT NOT NULL DEFAULT ''")
     if "speaker_locked" not in present:
         conn.execute("ALTER TABLE history ADD COLUMN speaker_locked INTEGER NOT NULL DEFAULT 0")
+    if "display_order" not in present:
+        conn.execute("ALTER TABLE history ADD COLUMN display_order INTEGER")
+    if "recording_key" not in present:
+        conn.execute("ALTER TABLE history ADD COLUMN recording_key TEXT NOT NULL DEFAULT ''")
     if "speaker_review" not in present:
         conn.execute("ALTER TABLE history ADD COLUMN speaker_review TEXT NOT NULL DEFAULT ''")
 
@@ -147,6 +154,8 @@ def _ensure_meeting_note_columns(conn: sqlite3.Connection) -> None:
     meeting_columns = {row[1] for row in conn.execute("PRAGMA table_info(meetings)")}
     if meeting_columns and "audio_path" not in meeting_columns:
         conn.execute("ALTER TABLE meetings ADD COLUMN audio_path TEXT NOT NULL DEFAULT ''")
+    if meeting_columns and "capture_notice" not in meeting_columns:
+        conn.execute("ALTER TABLE meetings ADD COLUMN capture_notice TEXT NOT NULL DEFAULT ''")
     if meeting_columns and "created_at" not in meeting_columns:
         conn.execute("ALTER TABLE meetings ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
     if meeting_columns:
@@ -255,6 +264,7 @@ class SegmentRecord:
     speaker_locked: bool = False
     # Comma-separated review tokens: adjusted, overlap, unlearnable.
     speaker_review: str = ""
+    recording_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -286,6 +296,7 @@ def row_to_segment(r: tuple) -> SegmentRecord:
         corrected_text=(r[13] or "") if len(r) > 13 else "",
         speaker_locked=bool(r[14]) if len(r) > 14 else False,
         speaker_review=(r[15] or "") if len(r) > 15 else "",
+        recording_key=(r[16] or "") if len(r) > 16 else "",
     )
 
 
@@ -1131,7 +1142,7 @@ class HistoryStore:
                     SELECT session_id, seq, created_at, raw_text, polished_text,
                            source, duration_ms, target_app, trigger_mode, model,
                            speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
-                           speaker_review
+                           speaker_review, recording_key
                     FROM history
                     WHERE session_id = ?
                     ORDER BY seq ASC
@@ -1426,6 +1437,7 @@ class HistoryStore:
         *,
         deduplicate_session_seq: bool = False,
     ) -> None:
+        started = time.monotonic()
         values = (
             record.session_id,
             record.seq,
@@ -1443,6 +1455,7 @@ class HistoryStore:
             record.corrected_text,
             int(record.speaker_locked),
             record.speaker_review or "",
+            record.recording_key or "",
         )
         if deduplicate_session_seq and record.session_id and record.seq is not None:
             conn.execute(
@@ -1451,9 +1464,9 @@ class HistoryStore:
                   session_id, seq, created_at, raw_text, polished_text,
                   source, duration_ms, target_app, trigger_mode, model,
                   speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
-                  speaker_review
+                  speaker_review, recording_key
                 )
-                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 WHERE NOT EXISTS (
                   SELECT 1 FROM history WHERE session_id = ? AND seq = ?
                 )
@@ -1467,12 +1480,14 @@ class HistoryStore:
                   session_id, seq, created_at, raw_text, polished_text,
                   source, duration_ms, target_app, trigger_mode, model,
                   speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
-                  speaker_review
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  speaker_review, recording_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 values,
             )
         conn.commit()
+        if record.trigger_mode == MEETING_TRIGGER_MODE:
+            logger.info("会议段 %s 写入事务完成，用时 %.0fms", record.seq, (time.monotonic() - started) * 1000)
 
     def _cleanup_session_recovery_audio(self, session_ids: list[str]) -> None:
         ids = list(dict.fromkeys(str(s or "").strip() for s in session_ids if s))

@@ -197,6 +197,128 @@ def flag_unverified(
     return text
 
 
+_TRANSCRIPT_REVIEW_LINE = re.compile(
+    r"^(?:\[(?P<ts>\d{2}:\d{2}:\d{2})\]\s*)?(?P<speaker>[^：\n]+?)：(?P<text>.*)$"
+)
+_REVIEW_MARK = re.compile(r"（(?:归属待核对|归属已调整)(?:，(?:归属待核对|归属已调整))*）")
+
+
+def _transcript_review_lines(transcript_text: str) -> list[tuple[str, str, str, bool]]:
+    rows: list[tuple[str, str, str, bool]] = []
+    for raw in (transcript_text or "").splitlines():
+        match = _TRANSCRIPT_REVIEW_LINE.match(raw.strip())
+        if match is None:
+            continue
+        speaker = match.group("speaker").strip()
+        uncertain = "归属待核对" in speaker or "归属已调整" in speaker
+        rows.append((
+            match.group("ts") or "",
+            _REVIEW_MARK.sub("", speaker).strip(),
+            match.group("text").strip(),
+            uncertain,
+        ))
+    return rows
+
+
+_ASSIGNMENT_CLAUSE = re.compile(r"[^，,；;。.!！?？]+[?？]?")
+_ASSIGNMENT_TIME = re.compile(r"^在?(?:今天|明天|后天|(?:本|下)?周[一二三四五六日天]|本周|下周)(?:之?前)?")
+_ASSIGNMENT_DOUBT = re.compile(
+    r"[?？]|[吗么呢]$|谁|哪位|是否|能否|可否|要不要|有没有|不是|并非|并没|没有|无需|别让|"
+    r"不(?:再|用|必|能|要|该|会|应|由|让|请|交给|负责)|没负责|可能|假如|如果|要是|假设|除非|"
+    r"禁止|拒绝|取消|撤销|否认|原定|之前|原来|曾经|举例|比如|提议|考虑|打算|建议|暂缓|并不|不能"
+)
+
+
+def _task_in_line(task: str, text: str) -> bool:
+    compact_task = re.sub(r"\s+", "", task or "")
+    compact_text = re.sub(r"\s+", "", text or "")
+    return len(compact_task) >= 2 and compact_task in compact_text
+
+
+def _task_mentioned(task: str, text: str) -> bool:
+    if _task_in_line(task, text):
+        return True
+    compact_task = re.sub(r"\s+", "", task or "")
+    compact_text = re.sub(r"\s+", "", text or "")
+    if len(compact_task) < 4:
+        return False
+    midpoint = len(compact_task) // 2
+    left, right = compact_task[:midpoint], compact_task[midpoint:]
+    return len(left) >= 2 and len(right) >= 2 and left in compact_text and right in compact_text
+
+
+def _line_clearly_assigns(owner: str, task: str, speaker: str, text: str) -> bool:
+    """Only a direct commitment to this task can resolve a disputed source."""
+    task = re.sub(r"\s+", "", task)
+    if len(task) < 2:
+        return False
+    name = re.escape(re.sub(r"\s+", "", owner))
+    actor = rf"(?:{name}|我)" if owner == speaker else name
+    assignment = re.compile(
+        rf"由?{actor}(?:来)?负责|(?:请|交给|分配给|指派给){name}(?:来)?(?:负责)?"
+    )
+    # A leading condition or trailing request for agreement governs the whole sentence.
+    compact = re.sub(r"\s+", "", text)
+    if re.search(r"如果|假如|除非|要是|假设|只是例子|改由|改为|取消|撤销|[“”「」『』\"]|行不行|可以吗", compact):
+        return False
+    for clause in _ASSIGNMENT_CLAUSE.findall(compact):
+        if _ASSIGNMENT_DOUBT.search(clause):
+            continue
+        for match in assignment.finditer(clause):
+            before, after = clause[:match.start()], clause[match.end():]
+            action = _ASSIGNMENT_TIME.sub("", after)
+            if action.startswith(task) and not action[len(task):].startswith(("的", "样本", "示例", "模板", "人选")):
+                return True
+            if before.endswith(task) and after in ("", "处理", "完成", "跟进"):
+                return True
+            # 报价由李明负责提交 → 提交报价. Never join words across clauses
+            # or skip an intervening action such as 请李明确认谁来提交报价.
+            if after and task.startswith(after) and before.endswith(task[len(after):]):
+                return True
+    return False
+
+
+def _owner_needs_confirmation(owner: str, task: str, timestamp: str, transcript_text: str) -> bool:
+    """A named owner is not certain when no separate sentence clearly assigns the task."""
+    clean = (owner or "").strip()
+    if clean.endswith(UNVERIFIED_MARK):
+        clean = clean[: -len(UNVERIFIED_MARK)].strip()
+    if not clean or clean in _GENERIC_OWNER_PLACEHOLDERS:
+        return False
+    lines = _transcript_review_lines(transcript_text)
+    cited = [row for row in lines if timestamp and row[0] == timestamp]
+    disputed = any(row[3] for row in cited) if cited else any(
+        row[3] and _task_mentioned(task, row[2]) for row in lines
+    )
+    if not disputed:
+        return False
+    # A later revocation or reassignment invalidates an earlier commitment.
+    for _ts, speaker, text, uncertain in reversed(lines):
+        if not _task_mentioned(task, text):
+            continue
+        if not uncertain and _line_clearly_assigns(clean, task, speaker, text):
+            return False
+        if re.search(r"改由|改为|取消|撤销|不再|不用|不负责|另行安排|换人|交给|负责", text):
+            return True
+    return True
+
+
+def _summary_mentions_unconfirmed_owner(summary, payload, transcript_text, fix) -> bool:
+    for item in _as_list(payload.get("action_items")):
+        if not isinstance(item, dict):
+            continue
+        raw_owner = _as_text(item.get("owner")).lstrip("@").strip()
+        if not raw_owner:
+            continue
+        owner = fix(raw_owner)
+        task = _as_text(item.get("task"))
+        if (owner in summary or _task_mentioned(task, summary)) and _owner_needs_confirmation(
+            owner, task, _as_text(item.get("ts")).strip(), transcript_text,
+        ):
+            return True
+    return False
+
+
 def _flag_unverified_owner(
     owner: str,
     *,
@@ -412,7 +534,6 @@ def _render_action_items_section(
         task = _as_text(item.get("task"))
         if not task:
             continue
-        task = flag_unverified(task, transcript_text, _normalized_transcript=normalized_transcript)
         raw_owner = _as_text(item.get("owner")).lstrip("@").strip()
         owner = fix(raw_owner) if raw_owner else "未指定"
         if raw_owner:
@@ -422,6 +543,10 @@ def _render_action_items_section(
                 meta_lines=meta_lines,
                 transcript_text=transcript_text,
             )
+        source_ts = _as_text(item.get("ts")).strip()
+        if _owner_needs_confirmation(owner, task, source_ts, transcript_text):
+            owner = "待确认"
+        task = flag_unverified(task, transcript_text, _normalized_transcript=normalized_transcript)
         due = _as_text(item.get("due")) or "未提及"
         if due != "未提及":
             due = flag_unverified(due, transcript_text, _normalized_transcript=normalized_transcript)
@@ -496,7 +621,11 @@ def _render_section(
         return apply_speaker_names(text, names)
 
     if key == SECTION_SUMMARY:
-        return fix(_as_text(payload.get("summary")))
+        text = fix(_as_text(payload.get("summary")))
+        if text and _summary_mentions_unconfirmed_owner(text, payload, transcript_text, fix):
+            if "归属待核对" not in text:
+                text += "（归属待核对）"
+        return text
     if key == SECTION_TOPICS:
         return _render_topics_section(payload, duration_ms, fix)
     if key in (SECTION_DECISIONS, SECTION_OPEN_QUESTIONS):

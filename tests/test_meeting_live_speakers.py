@@ -98,6 +98,11 @@ def test_live_details_explain_hidden_metadata_without_allowing_text_edits(live_m
     page._on_live_transcript_link(QUrl("live-details:7"))
     assert shown == ["修改详情"]
     assert controller.state is MeetingState.LIVE
+    # Drain pending window teardown and layout work before timing this signal.
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+    assert page._live_feedback_timer.isActive()
+    assert not page._live_speaker_feedback.isHidden()
     expired = QSignalSpy(page._live_feedback_timer.timeout)
     page._live_feedback_timer.start(1)
     assert expired.wait(1000)
@@ -743,6 +748,26 @@ def test_merge_stores_the_confirmed_name_not_the_source_manual_name(live_meeting
     assert "主持人" not in page._live_speaker_feedback.text()
     assert "李四" in seen["info"]
     assert str(moving) in seen["info"]
+
+
+def test_new_live_turn_before_confirmation_requires_a_new_merge_preview(live_meeting, monkeypatch):
+    page, controller, history, record = live_meeting
+    assert controller.rename_speaker(record.id, 1, "主持人") is not None
+    assert controller.rename_speaker(record.id, 2, "李四") is not None
+
+    def confirm_after_new_speech(*args, **kwargs):
+        history.enqueue(SegmentRecord(
+            record.id, 19, record.started_at + 19000, raw_text="补充一句", speaker_id=1, trigger_mode="meeting",
+        ))
+        assert history.flush()
+        return "merge"
+
+    monkeypatch.setattr(page, "_confirm_speaker_merge", confirm_after_new_speech)
+    assert not page._rename_speaker(1, "李四", meeting_id=record.id, confirm_duplicate=True)
+    assert controller.speaker_names(record.id)[1] == "主持人"
+    latest = controller.store.get_segment(record.id, 19)
+    assert latest.speaker_id == 1 and not latest.speaker_locked
+    assert "合并未执行" in page._live_speaker_feedback.text()
 
 
 def test_declining_a_speaker_merge_leaves_both_names(live_meeting, monkeypatch):

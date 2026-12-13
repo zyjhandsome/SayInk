@@ -794,6 +794,7 @@ class App(QObject):
                 self._config,
                 self._history,
                 pending_segments=self._pending_segment_count,
+                drain_stage=self._meeting_drain_stage,
                 parent=self,
             )
         )
@@ -1180,6 +1181,13 @@ class App(QObject):
                 6000,
             )
 
+    def _meeting_drain_stage(self) -> str:
+        if self._output_pipeline().busy:
+            return "写入转写结果"
+        if self._safe_attr("_is_transcribing", False):
+            return "识别语音"
+        return "等待识别模型" if not self._recognizer.is_ready else "等待处理排队语音"
+
     def _pending_segment_count(self) -> int:
         in_flight = bool(self._safe_attr("_is_transcribing", False)) or self._output_pipeline().busy
         return len(self._safe_attr("_segment_queue") or ()) + (1 if in_flight else 0)
@@ -1259,12 +1267,14 @@ class App(QObject):
         self._segment_queue[:] = kept
         log.warning("%s，丢弃 %d 段未识别的会议语音", reason, dropped_count)
         detail = (
-            f"语音模型未就绪，会议末尾 {dropped_count} 段语音未能识别。"
+            f"{reason}，会议末尾 {dropped_count} 段语音未能识别。"
             "若本场保存了会议录音，可在会议页回放核对。"
         )
         self._unrecognized_meeting_notice = detail
         meeting = self._meeting_or_none()
         if meeting is not None:
+            if meeting.current_id and reason != "已跳过剩余未识别语音":
+                meeting.store.set_capture_notice(meeting.current_id, detail)
             meeting.notice.emit("会议语音未识别", detail)
         tray = self._safe_attr("_tray")
         show = getattr(tray, "showMessage", None)
@@ -3055,6 +3065,10 @@ class App(QObject):
             self._hold_duration_ms += pending_rec.duration_ms
         self._is_transcribing = True
         self._transcribing_segment = _QueuedSegment(audio=audio, route=route, context=context)
+        self._segment_started_at = time.monotonic()
+        if context is not None and context.trigger_mode == TRIGGER_MODE_MEETING:
+            log.info("会议段 %s 开始%s，排队 %d 项", context.seq,
+                     "整理识别结果" if context.recognized_text is not None else "识别语音", len(self._segment_queue))
         self._tray.set_activity_tooltip("recognizing")
         if self._continuous_user_stopped:
             self._floating.show_continuous_stopped("正在处理剩余内容 · 正在识别")
@@ -3101,6 +3115,9 @@ class App(QObject):
                 return
         elif context.trigger_mode != TRIGGER_MODE_CONTINUOUS:
             return
+        if context.trigger_mode == TRIGGER_MODE_MEETING:
+            log.info("会议段 %s 分段和识别完成，用时 %.0fms，输出 %d 段", context.seq,
+                     (time.monotonic() - self._safe_attr("_segment_started_at", time.monotonic())) * 1000, len(turns))
         # Continuous dictation can already have restarted while this older
         # capture finishes. Its frozen context retains the original session
         # and matcher; only its own unsaved queue entries are renumbered.
@@ -3327,6 +3344,11 @@ class App(QObject):
 
         self._is_transcribing = False
         finished_segment = self._transcribing_segment
+        if finished_segment and self._meeting_active():
+            seq = getattr(getattr(finished_segment, "context", None), "seq", "-")
+            log.info("会议段 %s 处理完成，耗时 %.0fms，排队 %d 项", seq,
+                     (time.monotonic() - self._safe_attr("_segment_started_at", time.monotonic())) * 1000,
+                     len(self._segment_queue))
         self._transcribing_segment = None
         if self._defer_hold_output(continuous):
             if self._recognizer.is_loading:
@@ -4558,7 +4580,18 @@ class App(QObject):
         """Drop unrecognized meeting audio after a long drain and finish the meeting."""
         if not self._meeting_active() or self._meeting.state is not MeetingState.DRAINING:
             return
+        pending = self._pending_segment_count()
+        if not pending:
+            self._meeting._poll_drain()
+            return
+        notice = f"结束时跳过了 {pending} 项待处理语音，文字稿可能不完整。"
+        if not self._meeting.store.set_capture_notice(self._meeting.current_id, notice):
+            self._meeting.notice.emit("未能记录跳过状态", "暂未跳过，正在继续等待，请检查本地存储。")
+            return
         self._drop_unrecognized_meeting_audio("已跳过剩余未识别语音")
+        self._unrecognized_meeting_notice = notice
+        self._pending_turn_context = None
+        self._pending_turn_audio = None
         cancel = getattr(self._recognizer, "cancel_current", None)
         if callable(cancel):
             cancel()

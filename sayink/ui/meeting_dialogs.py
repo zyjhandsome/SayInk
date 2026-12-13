@@ -298,6 +298,8 @@ class _SegmentTextDialog(QDialog):
         parent=None,
         details: str = "",
         read_only: bool = False,
+        split_at=None,
+        split_choices=(),
     ):
         super().__init__(parent)
         from sayink.ui import design_tokens as tok
@@ -375,6 +377,18 @@ class _SegmentTextDialog(QDialog):
         self.restore_btn.setToolTip("将本段恢复为修改前的文字，点击「保存修改」后生效")
         self.restore_btn.clicked.connect(self._restore_original)
         buttons.addWidget(self.restore_btn)
+        self.did_split = False
+        self._split_at = split_at
+        if split_at is not None and not read_only:
+            self._split_choices = split_choices
+            self._initial_speaker = segment.speaker_id
+            self.split_btn = QPushButton("在光标处拆分")
+            self.split_btn.setStyleSheet(ss.BTN_GHOST_SM)
+            self.split_btn.clicked.connect(self._choose_split)
+            self.editor.cursorPositionChanged.connect(self._sync_split)
+            self.editor.textChanged.connect(self._sync_split)
+            self._sync_split()
+            buttons.addWidget(self.split_btn)
         buttons.addStretch(1)
         lay.insertLayout(lay.indexOf(self.original_view), buttons)
         buttons = QHBoxLayout()
@@ -409,6 +423,68 @@ class _SegmentTextDialog(QDialog):
                 self._save()
                 return True
         return super().eventFilter(obj, event)
+
+    def _cursor_cut(self) -> int:
+        # QTextCursor positions are UTF-16 offsets. Count the selected Python
+        # characters so an emoji before the cursor cannot move the boundary.
+        cursor = self.editor.textCursor()
+        if cursor.hasSelection():
+            return 0
+        cursor.setPosition(0, QTextCursor.MoveMode.KeepAnchor)
+        return len(cursor.selectedText())
+
+    def _sync_split(self) -> None:
+        cut = self._cursor_cut()
+        text = self.editor.toPlainText()
+        valid = text == self._initial and bool(text[:cut].strip() and text[cut:].strip())
+        self.split_btn.setEnabled(valid)
+        self.split_btn.setToolTip("将光标放在两位发言人之间。已修改的文字需先保存。" if not valid
+                                  else "为前后两段分别指定发言人")
+
+    def _choose_split(self) -> None:
+        cut = self._cursor_cut()
+        if not self.split_btn.isEnabled() or not cut:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("拆分并指定发言人")
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("根据字数估算分界时间。无法确认时可保留待确认。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        combos = []
+        for i, text in enumerate((self._initial[:cut], self._initial[cut:])):
+            title = "前半段" if not i else "后半段"
+            preview = QPlainTextEdit(text.strip())
+            preview.setReadOnly(True)
+            preview.setAccessibleName(title)
+            preview.setMaximumHeight(94)
+            layout.addWidget(preview)
+            combo = QComboBox()
+            combo.setAccessibleName(title + "发言人")
+            for sid, label in self._split_choices:
+                combo.addItem("待确认" if sid == 0 else label, sid)
+            combo.setCurrentIndex(combo.findData(self._initial_speaker if not i else 0))
+            layout.addWidget(combo)
+            combos.append(combo)
+        actions = QHBoxLayout()
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(dialog.reject)
+        submit = QPushButton("确认拆分")
+        submit.setDefault(True)
+        submit.clicked.connect(dialog.accept)
+        actions.addStretch()
+        actions.addWidget(cancel)
+        actions.addWidget(submit)
+        layout.addLayout(actions)
+        dialog.resize(min(self.width(), 480), 380)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if self._split_at(cut, combos[0].currentData(), combos[1].currentData()):
+            self.did_split = True
+            self.accept()
+        else:
+            self.error.setText("未能确认拆分结果，请关闭后核对当前段落和发言人。")
+            self.error.show()
 
     def _restore_original(self) -> None:
         """One undoable edit, so Ctrl+Z brings back what was just replaced."""

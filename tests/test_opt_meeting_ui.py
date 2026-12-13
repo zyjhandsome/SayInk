@@ -638,6 +638,30 @@ def test_meeting_6_sidebar_start_context_landing_tab_and_zero_segment_empty_stat
 # ── Deliverable 7: MeetingState.DRAINING amber dot & screen-reader label ─
 
 
+def test_stalled_drain_refreshes_skip_button_even_if_count_never_changes(qapp, tmp_path, monkeypatch):
+    cfg, history, _store, ctrl, _reqs, pending = _make_env(tmp_path)
+    ui = MeetingPage(cfg, ctrl)
+    try:
+        ctrl.begin(MeetingOptions(title="等待尾句"), _caps())
+        pending["n"] = 1
+        now = time.time()
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "time", lambda: now)
+            ctrl.request_end()
+            assert ui._skip_drain_btn.isHidden()
+            clock.setattr(time, "time", lambda: now + 31)
+            ctrl._poll_drain()
+            qapp.processEvents()
+            assert not ui._skip_drain_btn.isHidden()
+            assert ctrl.drain_idle_seconds() >= 30
+        pending["n"] = 0
+        ctrl.finalize()
+    finally:
+        ui.close()
+        ctrl.shutdown()
+        history.close()
+
+
 def test_meeting_7_draining_amber_dot_and_accessible_name_with_remaining_count(
     qapp, tmp_path: Path
 ):
@@ -883,6 +907,45 @@ def _recovery_dialog(tmp_path: Path, title: str):
         recovery_root, recognizer=object(), meeting_store=ctrl2.store, history_store=history,
     )
     return history, ctrl2, dialog, rec
+
+
+@pytest.mark.parametrize("first", ["system", "microphone"])
+def test_backfill_button_checks_whole_timeline_per_track(qapp, tmp_path, monkeypatch, first):
+    from sayink.ui import audio_recovery_dialog as recovery
+
+    history, ctrl, dialog, rec = _recovery_dialog(tmp_path, "双轨断点")
+    calls = []
+
+    def decode(_recognizer, audio, **kwargs):
+        calls.append(len(audio))
+        return "两条音轨有同样的文字"
+
+    def run(worker):
+        worker._decode(np.ones(16000), offset_ms=0, duration_ms=1000)
+        worker._decode(np.ones(16000), offset_ms=5000, duration_ms=1000)
+
+    monkeypatch.setattr(recovery, "decode_asr_slice", decode)
+    monkeypatch.setattr(recovery.RecoveryWorker, "run", run)
+    other = "system" if first == "microphone" else "microphone"
+    try:
+        for track, count in [(first, 2), (other, 4), (first, 4)]:
+            dialog.track.setCurrentIndex(dialog.track.findData(track))
+            dialog.backfill_btn.click()
+            deadline = time.monotonic() + 10
+            while dialog.worker is not None and time.monotonic() < deadline:
+                qapp.processEvents()
+                time.sleep(.005)
+            assert dialog.worker is None
+            rows = ctrl.store.get_segments(rec.id)
+            assert len(rows) == count, dialog.status.text()
+            assert all(row.speaker_review and not row.speaker_locked for row in rows)
+        assert [row.speaker_route for row in rows].count("mic") == 2
+        assert [row.speaker_route for row in rows].count("system") == 2
+        assert len(calls) == 4 and "已包含" in dialog.status.text()
+    finally:
+        dialog.close()
+        ctrl.shutdown()
+        history.close()
 
 
 def test_backfill_treats_live_mic_route_as_the_microphone_track(qapp, tmp_path: Path):

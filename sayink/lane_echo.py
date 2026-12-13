@@ -154,6 +154,38 @@ class DuplicateLaneSuppressor:
                 return ("fir", anchor_lag, weights, bias)
         return None
 
+    def _digital_bleed(self, microphone):
+        """Match a delayed digital copy before the longer acoustic probe has warmed up."""
+        size = len(microphone)
+        if size < 64 or len(self._system) <= size:
+            return microphone
+        target = microphone.astype(np.float64)
+        target -= target.mean()
+        energy = float(target @ target)
+        if energy < size * 1e-10:
+            return microphone
+        # Negative time before capture is silent. Only a near-exact copy qualifies.
+        reference = self._system[-size - self.MAX_DELAY:].astype(np.float64)
+        if len(reference) < size + self.MAX_DELAY:
+            reference = np.pad(reference, (size + self.MAX_DELAY - len(reference), 0))
+        sums = np.r_[0., np.cumsum(reference)]
+        squares = np.r_[0., np.cumsum(reference * reference)]
+        variance = squares[size:] - squares[:-size] - (sums[size:] - sums[:-size]) ** 2 / size
+        n = 1 << (len(reference) + size - 2).bit_length()
+        convolution = np.fft.irfft(np.fft.rfft(reference, n) * np.fft.rfft(target[::-1], n), n)
+        dots = convolution[size - 1:len(reference)]
+        best = int(np.argmax(dots ** 2 / np.maximum(variance, 1e-18)))
+        if variance[best] <= 0 or dots[best] ** 2 < .9999 * energy * variance[best]:
+            return microphone
+        gain = dots[best] / variance[best]
+        if not .02 <= abs(gain) <= 4:
+            return microphone
+        residual = microphone - gain * reference[best:best + size]
+        if float(residual @ residual) > energy * .0001:
+            return microphone
+        self.suppressed_samples += size
+        return residual.astype(np.float32)
+
     def _process_block(self, microphone, system):
         if len(microphone) == 0:
             return microphone
@@ -161,7 +193,7 @@ class DuplicateLaneSuppressor:
         self._sys_len = self._append_ring(self._sys_buf, self._sys_len, system)
         estimate = self._estimate()
         if estimate is None:
-            return microphone
+            return self._digital_bleed(microphone)
         if estimate[0] == "single":
             _, lag, gain = estimate
             stop = len(self._system) - lag
@@ -170,7 +202,7 @@ class DuplicateLaneSuppressor:
             # Recheck the newest audio: a local speaker can enter after a long
             # stretch of echo. Historical correlation must not approve this block.
             if fit is None or abs(fit[0]) < self.MIN_CORRELATION or abs(fit[1] - gain) > 0.15 * abs(gain):
-                return microphone
+                return self._digital_bleed(microphone)
             self.suppressed_samples += len(microphone)
             return (microphone - gain * reference).astype(np.float32)
 

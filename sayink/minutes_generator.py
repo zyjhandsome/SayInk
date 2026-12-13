@@ -160,6 +160,30 @@ def request_fingerprint(request: MinutesRequest) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def user_failure_message(action: str, exc: BaseException) -> str:
+    """Chinese status for a failed minutes request. Network drops stay non-technical."""
+    import httpx
+
+    from sayink.llm.errors import http_status_message
+
+    if isinstance(exc, httpx.TimeoutException):
+        return f"{action}超时，已完成的分段可在重试时继续使用"
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in (400, 404):
+            hint = http_status_message(status) + "已完成的分段会保留。"
+            return f"{action}失败: {hint}"
+        hint = {
+            401: "请检查接口密钥",
+            403: "请检查模型访问权限",
+            429: "请检查限流、余额或配额",
+        }.get(status, "请稍后重试，已完成的分段会保留")
+        return f"{action}失败: HTTP {status}；{hint}"
+    if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)):
+        return f"{action}失败：纪要服务连接中断，文字稿和姓名已保存。请重试。"
+    return f"{action}失败: {redact_url_query_secrets(str(exc))}"
+
+
 def is_transient_failure(exc: BaseException) -> bool:
     """Network, timeout, overload and rate-limit failures: the same request
     may succeed later. Credentials, quota, budget and validation do not."""
@@ -776,31 +800,8 @@ class MinutesWorker(QThread):
                 action, self.task_id, self._stage.split(" · ")[0], type(exc).__name__, self.transient_failure,
                 self._requests_sent, self._steps_reused, self._merge_fallbacks, time.monotonic() - started,
             )
-            try:
-                import httpx
-                if isinstance(exc, httpx.TimeoutException):
-                    self.error.emit(f"{action}超时，已完成的分段可在重试时继续使用")
-                    return
-                if isinstance(exc, httpx.HTTPStatusError):
-                    status = exc.response.status_code
-                    if status in (400, 404):
-                        from sayink.llm.errors import http_status_message
-
-                        hint = http_status_message(status) + "已完成的分段会保留。"
-                    else:
-                        hint = {
-                            401: "请检查接口密钥",
-                            403: "请检查模型访问权限",
-                            429: "请检查限流、余额或配额",
-                        }.get(status, "请稍后重试，已完成的分段会保留")
-                    self.error.emit(f"{action}失败: HTTP {status}；{hint}" if status not in (400, 404)
-                                    else f"{action}失败: {hint}")
-                    return
-            except ImportError:
-                pass
-            safe_err = redact_url_query_secrets(str(exc))
-            log.error("纪要生成失败: %s", safe_err)
-            self.error.emit(f"{action}失败: {safe_err}")
+            log.error("纪要生成失败: %s", redact_url_query_secrets(str(exc)))
+            self.error.emit(user_failure_message(action, exc))
 
     async def _run_pipeline(self, httpx, started):
         req = self._req

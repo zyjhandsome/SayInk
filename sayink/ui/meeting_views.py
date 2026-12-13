@@ -272,9 +272,13 @@ def build_transcript_html(
     playable: bool = False,
     saved_recording: bool = False,
     review_by_seq: dict[int, str] | None = None,
+    show_routes: bool = False,
+    route_filter: str = "",
 ) -> str:
     """Build transcript HTML paragraphs for post-meeting or live views."""
     from sayink.ui import design_tokens as tok
+
+    from sayink.minutes_prompts import route_name
 
     parts: list[str] = []
     speaker_link = "live-speaker" if live else "speaker"
@@ -282,10 +286,16 @@ def build_transcript_html(
     auto_set = set(auto_names)
     previous_speaker = None
     for index, line in enumerate(lines):
+        if route_filter and route_filter != route_name(line.route):
+            continue
         label = (names.get(line.speaker_id) or f"说话人{line.speaker_id}") if line.speaker_id > 0 else "说话人待确认"
         color = speaker_color(line.speaker_id)
         source = _speaker_source(line.speaker_id, names, auto_set)
         speaker_tip = html.escape(source + "；点击为这一组发言命名", quote=True)
+        suggested = (
+            f" <span style='color:{tok.TEXT_DIM};font-size:{tok.TYPE_CAPTION}px'>建议名 · 待确认</span>"
+            if line.speaker_id in auto_set else ""
+        )
         head = f"<a name='seg{index}'></a>"
         if show_times:
             pos_str = _position_label(line.offset_ms)
@@ -297,6 +307,8 @@ def build_transcript_html(
                 )
             else:
                 head += f"<span style='color:{tok.TEXT_DIM}'>[{pos_str}]</span>"
+        if show_routes:
+            head += f" <span style='color:{tok.TEXT_DIM};font-size:{tok.TYPE_CAPTION}px'>〔{route_name(line.route)}〕</span>"
         if show_speakers and line.speaker_id <= 0 and label_unknown:
             head += f" <span style='color:{tok.TEXT_DIM}'>说话人待确认</span>"
         elif show_speakers and label and links and not live:
@@ -304,13 +316,13 @@ def build_transcript_html(
                 parts.append(
                     f"<p style='margin:10px 0 2px 0'><a href='{speaker_link}:{line.speaker_id}' "
                     f"title='{speaker_tip}' style='color:{color}; text-decoration:none'>"
-                    f"<b>{html.escape(label)}</b></a></p>"
+                    f"<b>{html.escape(label)}</b></a>{suggested}</p>"
                 )
         elif show_speakers and label:
             if live and links:
                 head += (
                     f" <a href='{speaker_link}:{line.speaker_id}' title='{speaker_tip}' "
-                    f"style='color:{color}; text-decoration:none'><b>{html.escape(label)}</b></a>"
+                    f"style='color:{color}; text-decoration:none'><b>{html.escape(label)}</b></a>{suggested}"
                 )
             else:
                 head += f" <b style='color:{color}'>{html.escape(label)}</b>"
@@ -341,6 +353,10 @@ def build_transcript_html(
                     f" <a href='{detail_link}:{seq}' title='查看姓名来源与归属更正' "
                     f"style='color:{tok.TEXT_DIM}; text-decoration:none'>修改详情</a>"
                 )
+            if not correcting and (live_editable if live else editable) and (review_by_seq or {}).get(seq):
+                direct = "live-review" if live else "review"
+                head += (f" <a href='{direct}:{seq}' title='核对或更正这一段的发言人' "
+                         f"style='color:{tok.ACCENT_TEXT}'>核对归属</a>")
             head += _review_badge_html(
                 (review_by_seq or {}).get(seq, ""),
                 seek_ms=max(0, int(line.offset_ms)) if playable and not live else None,
@@ -349,6 +365,8 @@ def build_transcript_html(
         text = _segment_body_html(line.text, correction)
         parts.append(f"<p style='margin:0 0 6px 0;{background}'>{head}&nbsp; {text}</p>")
         previous_speaker = line.speaker_id
+    if route_filter and not parts:
+        return "<p>当前来源没有发言，可切换为全部来源。</p>"
     return "".join(parts)
 
 
@@ -692,11 +710,38 @@ class _ReadingView(QTextBrowser):
             ))
         return mime
 
+    def _selection_covers_document(self) -> bool:
+        cursor = self.textCursor()
+        if not cursor.hasSelection():
+            return False
+        start = min(cursor.selectionStart(), cursor.selectionEnd())
+        end = max(cursor.selectionStart(), cursor.selectionEnd())
+        return start <= 0 and end >= max(0, self.document().characterCount() - 1)
+
+    def createStandardContextMenu(self, *args):
+        menu = super().createStandardContextMenu(*args)
+        if self.receivers(self.copy_document_requested) and self._selection_covers_document():
+            for action in menu.actions():
+                if action.objectName() == "edit-copy":
+                    # Replace Qt's direct clipboard write. An extra connection
+                    # would still copy the unmarked selection on cancellation.
+                    action.triggered.disconnect()
+                    action.triggered.connect(lambda: self.copy_document_requested.emit())
+                    break
+        return menu
+
+    def contextMenuEvent(self, event) -> None:
+        # QTextEdit builds its menu in C++ without calling the Python override.
+        menu = self.createStandardContextMenu(event.pos())
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.popup(event.globalPos())
+        event.accept()
+
     def keyPressEvent(self, event) -> None:
         if (
             event.matches(QKeySequence.StandardKey.Copy)
-            and not self.textCursor().hasSelection()
             and self.receivers(self.copy_document_requested)
+            and (not self.textCursor().hasSelection() or self._selection_covers_document())
         ):
             self.copy_document_requested.emit()
             event.accept()

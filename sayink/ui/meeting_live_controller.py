@@ -166,6 +166,8 @@ class MeetingLiveController:
         h._opt_participants = QLineEdit()
         h._opt_participants.setPlaceholderText("参会人（选填，逗号分隔）")
         h._opt_participants.setAccessibleName("参会人")
+        h._opt_participants.setToolTip("名单仅供纪要参考，不能验证发言人身份。")
+        h._opt_participants.textChanged.connect(lambda _text: self.update_card_notes())
         meta_row.addWidget(h._opt_participants, 1)
         lay.addLayout(meta_row)
 
@@ -586,6 +588,8 @@ class MeetingLiveController:
             notes.append("本场自动区分发言人；记录电脑播放声；姓名需要核对。")
         elif options.input_source == "microphone":
             notes.append("本场自动区分发言人；记录麦克风；姓名需要核对。")
+        if options.participants.strip():
+            notes.append("参会人名单仅供纪要参考，不能验证发言人身份。")
         if h._store.disabled:
             notes.insert(0, "历史数据库不可用：会议文字稿无法保存，现在无法开始会议。请重启应用或更换历史位置。")
         if not minutes_settings_complete(h._config):
@@ -907,6 +911,7 @@ class MeetingLiveController:
             h._skip_drain_btn.hide()
         elif state is MeetingState.DRAINING:
             h._live_silence_timer.stop()
+            self.clear_system_silent_warning()
             rem = self._draining_remaining_segments()
             status_text = (
                 f"已停止采集，正在整理文字稿（剩余 {rem} 段），请稍候…"
@@ -924,6 +929,11 @@ class MeetingLiveController:
             started = int(getattr(h._ctrl, "capture_stopped_wall_ms", 0) or 0)
             age_ms = max(0, int(time.time() * 1000) - started) if started else 0
             h._skip_drain_btn.setVisible(rem > 0 and age_ms >= 30_000)
+            if rem > 0 and age_ms >= 30_000:
+                stage = h._ctrl.drain_stage_label()
+                idle = h._ctrl.drain_idle_seconds()
+                recovery = "已保存的录音可用于核对。" if h._session_recording_saved() else "本场未保存录音，跳过后无法从录音补回。"
+                h._live_status.setText(f"正在{stage}（剩余 {rem} 项），已有 {idle} 秒未更新进度。{recovery}")
         else:
             h._live_remote_active_ts = time.monotonic()
             if self.live_captures_system_audio():
@@ -1233,7 +1243,8 @@ class MeetingLiveController:
         box.setWindowTitle("跳过剩余语音")
         box.setIcon(mp.QMessageBox.Icon.Warning)
         box.setText("跳过还没识别的语音并结束？")
-        box.setInformativeText("已经识别的文字会保留。队列里还没识别的语音不再处理。")
+        recovery = "可通过本场录音核对。" if h._session_recording_saved() else "本场未保存录音，跳过后无法从录音补回。"
+        box.setInformativeText("已经识别的文字会保留。未处理的语音将被跳过，文字稿会标明缺口。" + recovery)
         skip = box.addButton("跳过并结束", mp.QMessageBox.ButtonRole.DestructiveRole)
         back = box.addButton("继续等待", mp.QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(back)
@@ -1291,24 +1302,10 @@ class MeetingLiveController:
         if hasattr(h, "_live_undo_speaker_btn"):
             h._live_undo_speaker_btn.setVisible(bool(saved) and on_live and h._ctrl.current_id == meeting_id)
 
-    def remember_speaker_undo(self, meeting_id: str, seq: int, before: tuple) -> None:
+    def remember_speaker_undo(self, meeting_id: str, seq: int, before: tuple, *, changed_before: bool = True) -> None:
         h = self._host
         segment = h._store.get_segment(meeting_id, int(seq))
-        after = (
-            int(segment.speaker_id) if segment is not None else int(before[0]),
-            bool(segment.speaker_locked) if segment is not None else bool(before[1]),
-            str((segment.speaker_review if segment is not None else before[2]) or ""),
-        )
-        h._speaker_undo = (
-            meeting_id,
-            int(seq),
-            int(before[0]),
-            bool(before[1]),
-            str(before[2] or ""),
-            after[0],
-            after[1],
-            after[2],
-        )
+        h._speaker_undo = (meeting_id, int(seq), before, bool(changed_before), segment) if segment else None
         self.sync_speaker_undo_buttons()
 
     def undo_speaker_correction(self) -> None:
@@ -1316,24 +1313,22 @@ class MeetingLiveController:
         saved = h._speaker_undo
         if not saved:
             return
-        meeting_id, seq, speaker_id, locked, review, after_id, after_locked, after_review = saved
-        visible = self._visible_meeting_id()
-        if visible and visible != meeting_id:
+        meeting_id, seq, before, changed_before, expected = saved
+        speaker_id, locked, review = before
+        visible = self._visible_meeting_id() or h._ctrl.current_id
+        if visible != meeting_id:
             self.sync_speaker_undo_buttons()
             return
         segment = h._store.get_segment(meeting_id, seq)
-        current_review = str(segment.speaker_review or "") if segment is not None else None
-        if (
-            segment is None
-            or int(segment.speaker_id) != int(after_id)
-            or bool(segment.speaker_locked) != bool(after_locked)
-            or current_review != str(after_review or "")
-        ):
+        if segment != expected:
             h._speaker_undo = None
             self.sync_speaker_undo_buttons()
             h._speaker_edit_status(meeting_id, "这次更正已经变化，不能再撤销。")
             return
-        if not h._ctrl.revert_segment_speaker(meeting_id, seq, speaker_id, locked, review):
+        if not h._ctrl.revert_segment_speaker(
+            meeting_id, seq, speaker_id, locked, review, restore_fresh_minutes=not changed_before,
+            expected=segment,
+        ):
             h._speaker_edit_status(meeting_id, "撤销没有写回，请再试一次。")
             return
         h._speaker_undo = None
@@ -1355,6 +1350,7 @@ class MeetingLiveController:
         names = h._ctrl.speaker_names(record.id)
         choices = self._speaker_choices(record.id, raw_ids, names, live=live)
         before = (int(segment.speaker_id), bool(segment.speaker_locked), str(segment.speaker_review or ""))
+        before_names = dict(names)
         dialog = _SegmentSpeakerDialog(
             segment,
             choices,
@@ -1367,16 +1363,21 @@ class MeetingLiveController:
         )
         with _quiet_tooltips(h):
             accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        if not accepted:
-            return
-        saved = h._store.get_segment(record.id, seq)
+        if accepted:
+            self._show_speaker_result(record.id, seq, before, before_names, live=live)
+
+    def _show_speaker_result(
+        self, meeting_id: str, seq: int, before: tuple, before_names: dict, *, live: bool,
+    ) -> None:
+        h = self._host
+        saved = h._store.get_segment(meeting_id, seq)
         if saved is None or (
             int(saved.speaker_id) == before[0]
             and bool(saved.speaker_locked) == before[1]
             and str(saved.speaker_review or "") == before[2]
         ):
             return
-        names = h._ctrl.speaker_names(record.id)
+        names = h._ctrl.speaker_names(meeting_id)
         if int(saved.speaker_id) <= 0:
             message = "已恢复这一段为待确认。"
         else:
@@ -1387,7 +1388,13 @@ class MeetingLiveController:
                 message = f"已将这一段改为{name}。"
                 if not live:
                     message += "请核对纪要中的相关归属。"
-        h._speaker_edit_status(record.id, message, transient=True)
+        if not live:
+            from sayink.speaker_naming import affected_speaker_name_changes
+
+            changed = affected_speaker_name_changes(before_names, names)
+            if changed:
+                message = f"{message}{changed}"
+        h._speaker_edit_status(meeting_id, message, transient=True)
 
     def _segment_and_speaker_ids(self, meeting_id: str, seq: int) -> tuple:
         h = self._host
@@ -1415,11 +1422,16 @@ class MeetingLiveController:
         h = self._host
         if live and (h._ctrl.current_id != meeting_id or h._ctrl.state is MeetingState.DRAINING):
             return False
+        current = h._store.get_segment(meeting_id, seq)
+        if current is None or (current.speaker_id, current.speaker_locked, current.speaker_review) != before:
+            return False
         if speaker_id == before[0]:
             return True
+        notes = h._store.get_notes(meeting_id)
+        changed_before = bool(notes and notes.transcript_changed)
         ok = h._ctrl.correct_segment_speaker(meeting_id, seq, speaker_id)
         if ok:
-            self.remember_speaker_undo(meeting_id, seq, before)
+            self.remember_speaker_undo(meeting_id, seq, before, changed_before=changed_before)
         return bool(ok)
 
     def invalidate_speaker_undo(self, meeting_id: str) -> None:
@@ -1431,7 +1443,7 @@ class MeetingLiveController:
 
     def _confirm_segment_speaker(
         self, meeting_id: str, seq: int, before: tuple, *, live: bool, expected_speaker_id: int | None = None,
-    ):
+    ) -> bool | str:
         h = self._host
         if live and (h._ctrl.current_id != meeting_id or h._ctrl.state is MeetingState.DRAINING):
             return "确认尚未保存，请重试。"

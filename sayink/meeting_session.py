@@ -17,6 +17,7 @@ first, then automatic end-of-meeting jobs in order
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
 import ipaddress
 import logging
@@ -35,6 +36,7 @@ from PyQt6.QtCore import QEvent, QObject, QThread, QTimer, pyqtSignal
 from sayink.atomic_io import atomic_write_text
 from sayink.config import Config
 from sayink.history_store import MEETING_TRIGGER_MODE, HistoryStore, SegmentRecord
+from sayink.meeting_split import TurnSplit, prepare_split
 from sayink.meeting_store import (
     QUEUE_PRIORITY_AUTO,
     QUEUE_PRIORITY_USER,
@@ -44,8 +46,12 @@ from sayink.meeting_store import (
     MeetingNotes,
     MeetingRecord,
     MeetingStore,
+    MergeScope,
+    MergeUndo,
     QueuedGeneration,
+    _attribution_rows,
     _patch_merged_json_payload,
+    snapshot_payload,
     coerce_speaker_id,
     now_ms,
 )
@@ -59,6 +65,7 @@ from sayink.minutes_prompts import (
     find_template,
     format_timestamp,
     get_template,
+    segment_offset_ms,
     render_srt,
     render_transcript,
     speaker_label,
@@ -73,11 +80,51 @@ from sayink.recognition_settings import (
     audio_source,
     aux_model_path,
 )
+
+
+def _legacy_minutes_version(notes: MeetingNotes) -> tuple[int, bool, str]:
+    # Hand edits keep the original generation time. Automatically rendered
+    # Markdown can change on rename, so compare its source payload instead.
+    source = notes.markdown if notes.user_edited else notes.json_payload or notes.markdown
+    return notes.generated_at, notes.user_edited, hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class _LegacySpeakerUndo:
+    meeting_id: str
+    seq: int
+    version: tuple[int, bool, str]
+    rows: list[tuple[int, int, str, str]]
+
+
+def _snapshot_rows(payload: str) -> list[tuple[int, int, str, str]] | None:
+    try:
+        data = json.loads(payload) if payload else {}
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("_attribution_snapshot"), list):
+        return None
+    rows: list[tuple[int, int, str, str]] = []
+    for item in data["_attribution_snapshot"]:
+        if not isinstance(item, dict):
+            return None
+        try:
+            rows.append((
+                int(item.get("seq")),
+                int(item.get("speaker_id")),
+                str(item.get("review") or ""),
+                str(item.get("text_hash") or ""),
+            ))
+        except (TypeError, ValueError):
+            return None
+    return sorted(rows)
+
+
 from sayink.speaker_embedding import SpeakerEmbedder, make_embedder
 from sayink.meeting_speakers import MeetingSpeakerSession
 from sayink.speaker_clustering import bounded_final_assignments
 from sayink.speaker_session import SpeakerSession, recluster
-from sayink.speaker_naming import infer_speaker_names
+from sayink.speaker_naming import contains_naming_evidence, infer_speaker_names
 from sayink.speech_recognizer import (
     AUX_MODEL_SILERO_VAD,
     AUX_MODEL_SPEAKER,
@@ -441,6 +488,7 @@ def _segment_to_dict(seg: SegmentRecord) -> dict[str, Any]:
         "corrected_text": str(seg.corrected_text or ""),
         "speaker_locked": bool(seg.speaker_locked),
         "speaker_review": str(seg.speaker_review or ""),
+        "recording_key": str(seg.recording_key or ""),
     }
 
 
@@ -470,6 +518,7 @@ def _segment_from_dict(raw: dict[str, Any]) -> SegmentRecord | None:
         corrected_text=str(raw.get("corrected_text") or ""),
         speaker_locked=bool(raw.get("speaker_locked", False)),
         speaker_review=str(raw.get("speaker_review") or ""),
+        recording_key=str(raw.get("recording_key") or ""),
     )
 
 
@@ -728,6 +777,7 @@ class MeetingController(QObject):
         history: HistoryStore,
         *,
         pending_segments: Callable[[], int],
+        drain_stage: Callable[[], str] | None = None,
         parent: QObject | None = None,
     ):
         super().__init__(parent)
@@ -756,7 +806,16 @@ class MeetingController(QObject):
         self._asr_failures: dict[str, list[AsrFailureSpan]] = {}
         self._unrecovered_db_failures: dict[str, int] = {}
         self._exclude_user_notes_ids: set[str] = set()
+        self._speaker_name_save_failed: set[str] = set()
+        # Only the latest speaker correction can be undone. Legacy minutes
+        # lack a generation snapshot, so keep their clean baseline in memory.
+        self._legacy_speaker_undo: _LegacySpeakerUndo | None = None
+        self._last_split: TurnSplit | None = None
+        self._last_merge: MergeUndo | None = None
         self._last_drain_pending = -1
+        self._drain_stage = drain_stage
+        self._drain_progress_ms = 0
+        self._next_drain_update_ms = 0
         self._clock = QTimer(self)
         self._clock.setInterval(1000)
         self._clock.timeout.connect(self._tick)
@@ -1247,10 +1306,18 @@ class MeetingController(QObject):
             else:
                 self._frozen_elapsed_ms = 0
         self._last_drain_pending = self.pending_segment_count()
+        self._drain_progress_ms = now_wall
+        self._next_drain_update_ms = now_wall + 30_000
         self._set_state(MeetingState.DRAINING)
         log.info("会议开始收尾，剩余 %d 段未识别", self._last_drain_pending)
         self._drain_timer.start()
         self._poll_drain()
+
+    def drain_stage_label(self) -> str:
+        return self._drain_stage() if self._drain_stage else "整理文字稿"
+
+    def drain_idle_seconds(self) -> int:
+        return max(0, int(time.time() - self._drain_progress_ms / 1000))
 
     def _poll_drain(self) -> None:
         if self._state is not MeetingState.DRAINING:
@@ -1258,11 +1325,21 @@ class MeetingController(QObject):
             return
         rem = self.pending_segment_count()
         if rem > 0:
-            if rem != self._last_drain_pending:
-                log.info("会议收尾仍在进行，剩余 %d 段（上一轮 %d 段）", rem, self._last_drain_pending)
+            stamp = int(time.time() * 1000)
+            changed = rem != self._last_drain_pending
+            if changed or stamp >= self._next_drain_update_ms:
+                elapsed = stamp - self._capture_stopped_wall_ms
+                log.info("会议收尾 %dms，剩余 %d，上次 %d，距上次进展 %dms，阶段 %s",
+                         elapsed, rem, self._last_drain_pending, stamp - self._drain_progress_ms,
+                         self.drain_stage_label())
+                if changed:
+                    self._drain_progress_ms = stamp
+                if elapsed >= 30_000:
+                    self._next_drain_update_ms = stamp + 10_000
                 self._last_drain_pending = rem
                 self.state_changed.emit(MeetingState.DRAINING)
             return
+        log.info("会议收尾队列已清空，耗时 %dms", int(time.time() * 1000) - self._capture_stopped_wall_ms)
         self._last_drain_pending = 0
         self._drain_timer.stop()
         self.finalize()
@@ -2039,7 +2116,10 @@ class MeetingController(QObject):
         self._save_pending_sidecar()
         if recluster_changes or recluster_mapping or (has_custom_recluster and custom_reclustered is not False):
             segments = self._store.get_segments(meeting_id)
-        self.auto_name_speakers(meeting_id, _emit=False, record=stored_record, segments=segments)
+        self._remember_auto_name_result(
+            meeting_id,
+            self.auto_name_speakers(meeting_id, _emit=False, record=stored_record, segments=segments),
+        )
         if not self.has_unsaved_segments(meeting_id):
             self._enqueue_automatic(meeting_id, record=stored_record, segments=segments)
         integrity_msg = self.segment_integrity_banner_text(meeting_id, saved_segments=segments)
@@ -2110,7 +2190,10 @@ class MeetingController(QObject):
         self.last_retried_finalize_id = mid
         self._save_pending_sidecar()
         segments = self._store.get_segments(mid)
-        self.auto_name_speakers(mid, _emit=False, record=stored_record, segments=segments)
+        self._remember_auto_name_result(
+            mid,
+            self.auto_name_speakers(mid, _emit=False, record=stored_record, segments=segments),
+        )
         if pending.auto_enqueue and not self._shutting_down and not self.has_unsaved_segments(mid):
             self._enqueue_automatic(mid, record=stored_record, segments=segments)
         self.meeting_ended.emit(mid)
@@ -2448,6 +2531,7 @@ class MeetingController(QObject):
         source_speaker_id: int | str,
         target_speaker_id: int | str,
         confirmed_name: str | None = None,
+        expected_scope: MergeScope | None = None,
     ) -> MeetingRecord | None:
         """Atomically merge ``source_speaker_id`` into ``target_speaker_id``."""
         src = coerce_speaker_id(source_speaker_id)
@@ -2569,6 +2653,7 @@ class MeetingController(QObject):
                 if notes.user_edited:
                     notes_user_md = patched_md
 
+        undo: list[MergeUndo] = []
         ok = self._store.merge_speakers(
             meeting_id,
             src,
@@ -2579,11 +2664,16 @@ class MeetingController(QObject):
             notes_json_payload=notes_json,
             notes_user_markdown=notes_user_md,
             notes_mode=notes_mode,
+            expected_scope=expected_scope,
+            undo_out=undo,
         )
         if not ok:
             self.error.emit("说话人合并保存失败，请重试")
             return None
 
+        self._last_merge = undo[0] if undo else None
+        self._last_split = None
+        self._legacy_speaker_undo = None
         if live and isinstance(self._speakers, MeetingSpeakerSession):
             for seq in moved_seqs:
                 self._speakers.confirm(seq, dst)
@@ -2593,6 +2683,19 @@ class MeetingController(QObject):
             return None
         self.meeting_changed.emit(meeting_id)
         return updated
+
+    def can_undo_merge(self, mid: str) -> bool:
+        return bool(self._last_merge and self._last_merge.scope.meeting_id == mid)
+
+    def undo_merge(self, mid: str) -> bool:
+        undo = self._last_merge
+        if not undo or not self.can_undo_merge(mid) or mid == self._generating_for:
+            return False
+        if not self._store.undo_merge(undo):
+            return False
+        self._last_merge = None
+        self.meeting_changed.emit(mid)
+        return True
 
     def speaker_names(self, meeting_id: str) -> dict[int, str]:
         return {
@@ -2651,6 +2754,99 @@ class MeetingController(QObject):
             self.meeting_changed.emit(meeting_id)
         return True
 
+    @property
+    def speaker_name_save_failed(self) -> set[str]:
+        return self._speaker_name_save_failed
+
+    def _remember_auto_name_result(self, meeting_id: str, saved: bool) -> None:
+        if saved:
+            self._speaker_name_save_failed.discard(meeting_id)
+            return
+        self._speaker_name_save_failed.add(meeting_id)
+        self.notice.emit("姓名未保存", "文字稿已保存，姓名未保存。可在文字稿中点「重试保存姓名」。")
+
+    def retry_speaker_names(self, meeting_id: str) -> bool:
+        """Save automatic names again without generating minutes."""
+        saved = bool(self.auto_name_speakers(meeting_id))
+        if saved:
+            self._speaker_name_save_failed.discard(meeting_id)
+        else:
+            self._speaker_name_save_failed.add(meeting_id)
+        return saved
+
+    def record_attribution_snapshot(self, meeting_id: str) -> bool:
+        """Remember the transcript each current minutes version was generated from."""
+        notes = self._store.get_notes(meeting_id)
+        if notes is None:
+            return False
+        payload = self._payload_with_attribution_snapshot(meeting_id, notes.json_payload)
+        self._store.replace_notes_payload(meeting_id, payload)
+        if not self._store.flush():
+            return False
+        saved = self._store.get_notes(meeting_id)
+        return saved is not None and saved.json_payload == payload
+
+    def changed_attribution_times(self, meeting_id: str) -> list[str]:
+        """Clocks of segments that no longer match the minutes snapshot, when one exists."""
+        notes = self._store.get_notes(meeting_id)
+        record = self._store.get_meeting(meeting_id)
+        if notes is None or record is None:
+            return []
+        saved = _snapshot_rows(notes.json_payload)
+        if saved is None:
+            return []
+        current = {
+            row[0]: row for row in _attribution_rows(self._store.get_segments(meeting_id))
+        }
+        saved_by_seq = {row[0]: row for row in saved}
+        changed = [
+            seq for seq in sorted(set(saved_by_seq) | set(current))
+            if saved_by_seq.get(seq) != current.get(seq)
+        ]
+        if not changed:
+            return []
+        segments = {int(seg.seq): seg for seg in self._store.get_segments(meeting_id)}
+        clocks: list[str] = []
+        for seq in changed:
+            segment = segments.get(seq)
+            if segment is None:
+                continue
+            offset = segment_offset_ms(segment, record.started_at)
+            if offset is None:
+                continue
+            clocks.append(format_timestamp(offset))
+        return clocks
+
+    def stale_minutes_banner(self, meeting_id: str) -> str:
+        """Notice prepended when minutes leave the app after the transcript changed."""
+        notes = self._store.get_notes(meeting_id)
+        if notes is None or not notes.transcript_changed:
+            return ""
+        clocks = self.changed_attribution_times(meeting_id)
+        when = f"（{'、'.join(clocks)}）" if clocks else ""
+        return (
+            f"> 待核对：文字稿已更正{when}。下面的纪要仍可能沿用更正前的负责人，"
+            "外发前请核对或重新生成。\n\n"
+        )
+
+    def _payload_with_attribution_snapshot(self, meeting_id: str, payload: str) -> str:
+        return snapshot_payload(self._store.get_segments(meeting_id), payload)
+
+    def _reconcile_transcript_changed(self, meeting_id: str, *, undo_seq: int | None = None) -> None:
+        notes = self._store.get_notes(meeting_id)
+        if notes is None or not (notes.markdown or "").strip():
+            return
+        saved = _snapshot_rows(notes.json_payload)
+        undo = self._legacy_speaker_undo
+        if saved is None and undo and undo.seq == undo_seq and undo.meeting_id == meeting_id:
+            if undo.version == _legacy_minutes_version(notes):
+                saved = undo.rows
+        if saved is None:
+            return
+        current = _attribution_rows(self._store.get_segments(meeting_id))
+        self._store.set_transcript_changed(meeting_id, saved != current)
+        self._store.flush()
+
     def save_segment_text(self, meeting_id: str, seq: int, text: str | None) -> bool:
         """Edit one stored segment. Live and paused meetings can edit segments already written."""
         record = self._store.get_meeting(meeting_id)
@@ -2676,6 +2872,14 @@ class MeetingController(QObject):
         saved = self._store.get_segment(meeting_id, seq)
         if saved is None or saved.corrected_text != corrected:
             return False
+        if record.status != STATUS_LIVE and any(
+            contains_naming_evidence(row.corrected_text or row.raw_text or row.polished_text or "")
+            for row in (segment, saved)
+        ):
+            self._remember_auto_name_result(
+                meeting_id, self.auto_name_speakers(meeting_id, _emit=False),
+            )
+        self._reconcile_transcript_changed(meeting_id)
         self.meeting_changed.emit(meeting_id)
         return True
 
@@ -2694,6 +2898,11 @@ class MeetingController(QObject):
         used_ids = self._store.speaker_ids_in_segments(meeting_id) | {
             s.speaker_id for s in self._store.get_speakers(meeting_id)
         }
+        legacy_undo = None
+        notes = None if live else self._store.get_notes(meeting_id)
+        if notes and notes.markdown and not notes.transcript_changed and _snapshot_rows(notes.json_payload) is None:
+            baseline = _attribution_rows(self._store.get_segments(meeting_id))
+            legacy_undo = _LegacySpeakerUndo(meeting_id, seq, _legacy_minutes_version(notes), baseline)
         if speaker_id is None:
             minimum = max(used_ids, default=0) + 1
             speaker_id = self._speakers.reserve_speaker_id(minimum) if live and self._speakers else minimum
@@ -2702,11 +2911,13 @@ class MeetingController(QObject):
             if not self._store.flush():
                 return False
             saved = self._store.get_segment(meeting_id, seq)
-            if saved is None or saved.speaker_id != 0 or saved.speaker_locked:
+            if saved is None or saved.speaker_id != 0 or saved.speaker_locked or saved.speaker_review:
                 return False
+            self._legacy_speaker_undo = legacy_undo
             if live and isinstance(self._speakers, MeetingSpeakerSession):
                 self._speakers.release(seq)
             self.auto_name_speakers(meeting_id, _emit=False)
+            self._reconcile_transcript_changed(meeting_id)
             self.meeting_changed.emit(meeting_id)
             return True
         elif live and speaker_id not in used_ids:
@@ -2715,12 +2926,66 @@ class MeetingController(QObject):
         if not self._store.flush():
             return False
         saved = self._store.get_segment(meeting_id, seq)
-        if saved is None or saved.speaker_id != speaker_id or not saved.speaker_locked:
+        if saved is None or saved.speaker_id != speaker_id or not saved.speaker_locked or saved.speaker_review:
             return False
+        self._legacy_speaker_undo = legacy_undo
         if live and isinstance(self._speakers, MeetingSpeakerSession):
             self._speakers.confirm(seq, speaker_id)
         self.auto_name_speakers(meeting_id, _emit=False)
+        self._reconcile_transcript_changed(meeting_id)
         self.meeting_changed.emit(meeting_id)
+        return True
+
+    def split_segment(
+        self, segment: SegmentRecord, cut: int, first: int | None, second: int | None,
+    ) -> bool:
+        """Split an unchanged, completed turn. None allocates a new local speaker ID."""
+        mid = segment.session_id
+        if mid == self._generating_for or segment.trigger_mode != MEETING_TRIGGER_MODE:
+            return False
+        rows = self._store.get_segments(mid)
+        if segment not in rows:
+            return False
+        ids = {s.speaker_id for s in rows} | {s.speaker_id for s in self._store.get_speakers(mid)}
+        selected = []
+        for sid in (first, second):
+            if sid is None:
+                sid = max(ids | {0}) + 1
+                ids.add(sid)
+            elif sid != 0 and sid not in ids:
+                return False
+            selected.append(sid)
+        split = prepare_split(segment, cut, (selected[0], selected[1]), max(s.seq for s in rows) + 1)
+        if split is None:
+            return False
+        notes = self._store.get_notes(mid)
+        legacy = None
+        if notes and not notes.transcript_changed and _snapshot_rows(notes.json_payload) is None:
+            legacy = _LegacySpeakerUndo(mid, segment.seq, _legacy_minutes_version(notes), _attribution_rows(rows))
+        if not self._store.write_split(split):
+            return False
+        self._last_split = split
+        self._last_merge = None
+        self._legacy_speaker_undo = legacy
+        self._remember_auto_name_result(mid, self.auto_name_speakers(mid, _emit=False))
+        self._reconcile_transcript_changed(mid)
+        self.meeting_changed.emit(mid)
+        return True
+
+    def can_undo_split(self, mid: str) -> bool:
+        return bool(self._last_split and self._last_split.original.session_id == mid)
+
+    def undo_split(self, mid: str) -> bool:
+        split = self._last_split
+        if not split or not self.can_undo_split(mid) or mid == self._generating_for:
+            return False
+        if not self._store.write_split(split, undo=True):
+            return False
+        self._last_split = None
+        self._remember_auto_name_result(mid, self.auto_name_speakers(mid, _emit=False))
+        self._reconcile_transcript_changed(mid, undo_seq=split.original.seq)
+        self._legacy_speaker_undo = None
+        self.meeting_changed.emit(mid)
         return True
 
     def confirm_segment_speaker_lock(
@@ -2747,7 +3012,7 @@ class MeetingController(QObject):
         if not self._store.flush():
             return False
         saved = self._store.get_segment(meeting_id, seq)
-        if saved is None or not saved.speaker_locked or saved.speaker_id != segment.speaker_id:
+        if saved is None or not saved.speaker_locked or saved.speaker_id != segment.speaker_id or saved.speaker_review:
             return False
         notes_after = self._store.get_notes(meeting_id)
         if notes_after is not None and bool(notes_after.transcript_changed) != changed_before:
@@ -2762,6 +3027,9 @@ class MeetingController(QObject):
         speaker_id: int,
         locked: bool,
         review: str = "",
+        *,
+        restore_fresh_minutes: bool = False,
+        expected: SegmentRecord | None = None,
     ) -> bool:
         """Put one segment back to the speaker state from before the last correction."""
         record = self._store.get_meeting(meeting_id)
@@ -2770,11 +3038,12 @@ class MeetingController(QObject):
         live = record.status == STATUS_LIVE
         if live and (self.current_id != meeting_id or self._state is MeetingState.DRAINING):
             return False
-        self._store.write_segment_speaker_state(meeting_id, seq, speaker_id, locked, review)
+        self._store.write_segment_speaker_state(meeting_id, seq, speaker_id, locked, review, expected=expected)
         if not self._store.flush():
             return False
         saved = self._store.get_segment(meeting_id, seq)
-        if saved is None or saved.speaker_id != int(speaker_id) or bool(saved.speaker_locked) != bool(locked):
+        if (saved is None or saved.speaker_id != int(speaker_id) or bool(saved.speaker_locked) != bool(locked)
+                or saved.speaker_review != (review or "")):
             return False
         if live and isinstance(self._speakers, MeetingSpeakerSession):
             if int(speaker_id) > 0:
@@ -2782,6 +3051,8 @@ class MeetingController(QObject):
             elif int(speaker_id) <= 0:
                 self._speakers.release(seq)
         self.auto_name_speakers(meeting_id, _emit=False)
+        self._reconcile_transcript_changed(meeting_id, undo_seq=seq if restore_fresh_minutes else None)
+        self._legacy_speaker_undo = None
         self.meeting_changed.emit(meeting_id)
         return True
 
@@ -3299,7 +3570,11 @@ class MeetingController(QObject):
         raw_lines = transcript_lines(self._store.get_segments(meeting_id), record.started_at)
         show_speakers, show_times, label_unknown = self._transcript_flags(record, raw_lines)
         lines = self._merge_lines_with_asr_gaps(meeting_id, record.started_at, raw_lines)
+        from sayink.minutes_prompts import route_name
+
         rendered: list[str] = []
+        if record.integrity_notice:
+            rendered.append(f"【完整性提醒】{record.integrity_notice}")
         for line in lines:
             if line.route == "asr_gap":
                 rendered.append(line.text)
@@ -3310,7 +3585,7 @@ class MeetingController(QObject):
                         show_speakers=show_speakers,
                         show_times=show_times,
                         label_unknown=label_unknown,
-                    )
+                    ) + (f" 〔{route_name(line.route)}〕" if record.source == "mixed" else "")
                 )
         return "\n".join(rendered)
 
@@ -3324,9 +3599,12 @@ class MeetingController(QObject):
         self.srt_skip_note = f"有 {skipped} 段没有时间，已从字幕中跳过。" if skipped else ""
         if not show_times:
             return ""
-        return render_srt(
+        subtitles = render_srt(
             lines, self.speaker_names(meeting_id), show_speakers=show_speakers, label_unknown=label_unknown,
         )
+        if subtitles and record.integrity_notice:
+            subtitles = subtitles.rstrip() + "\n【完整性提醒】" + record.integrity_notice + "\n"
+        return subtitles
 
     def export_transcript_markdown(self, meeting_id: str) -> str:
         record = self._store.get_meeting(meeting_id)
@@ -3394,7 +3672,7 @@ class MeetingController(QObject):
         show_speakers, show_times, label_unknown = self._transcript_flags(record, lines)
         if not show_times:
             clear_timeline(payload)
-        return render_markdown(
+        rendered = render_markdown(
             payload,
             template=template,
             title_fallback=record.display_title,
@@ -3408,6 +3686,20 @@ class MeetingController(QObject):
             speaker_names=names,
             meta_lines=self._meeting_meta_lines(record),
         )
+        return rendered
+
+    def rendered_minutes_markdown(self, meeting_id: str) -> str | None:
+        """Re-apply owner rules to structured minutes. Hand-written minutes stay as stored."""
+        notes = self._store.get_notes(meeting_id)
+        if notes is None or notes.user_edited or not (notes.json_payload or "").strip():
+            return None
+        try:
+            payload = json.loads(notes.json_payload)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(payload, dict) or not payload.get("action_items"):
+            return None
+        return self._render_notes(meeting_id, notes)
 
     def save_user_markdown(self, meeting_id: str, markdown: str) -> bool:
         if meeting_id and meeting_id == self._generating_for:
@@ -3506,6 +3798,12 @@ class MeetingController(QObject):
 
     def _drop_deleted_meeting_memory(self, meeting_id: str) -> None:
         """Forget recovery sidecars only after the database row is gone."""
+        if self.can_undo_split(meeting_id):
+            self._last_split = None
+        if self.can_undo_merge(meeting_id):
+            self._last_merge = None
+        if self._legacy_speaker_undo and self._legacy_speaker_undo.meeting_id == meeting_id:
+            self._legacy_speaker_undo = None
         self._forced_auto_generate_ids.discard(meeting_id)
         self._exclude_user_notes_ids.discard(meeting_id)
         sidecar_changed = False
@@ -3601,8 +3899,14 @@ class MeetingController(QObject):
             return ""
         notes = self._store.get_notes(meeting_id)
         parts: list[str] = []
+        if not include_transcript and record.integrity_notice:
+            parts.append(f"> 完整性提醒：{record.integrity_notice}")
         if notes is not None and notes.markdown.strip():
-            parts.append(notes.markdown.rstrip())
+            body = self.rendered_minutes_markdown(meeting_id) or notes.markdown
+            banner = self.stale_minutes_banner(meeting_id)
+            if banner and not body.lstrip().startswith("> 待核对：文字稿已更正"):
+                parts.append(banner.rstrip())
+            parts.append(body.rstrip())
         else:
             parts.append(f"# {record.display_title}")
             parts.extend(f"- {line}" for line in self._meeting_meta_lines(record))
@@ -3893,7 +4197,9 @@ class MeetingController(QObject):
         )
         show_speakers, show_times, label_unknown = self._transcript_flags(record, spoken_lines)
         lines = self._merge_lines_with_asr_gaps(meeting_id, record.started_at, spoken_lines)
-        if not self.auto_name_speakers(meeting_id, record=record, segments=segments):
+        names_saved = self.auto_name_speakers(meeting_id, record=record, segments=segments)
+        self._remember_auto_name_result(meeting_id, names_saved)
+        if not names_saved:
             return "说话人名称保存失败，请重试"
         names = self.speaker_names(meeting_id)
         marks = [(m.offset_ms, m.note) for m in self._store.get_marks(meeting_id)]
@@ -4013,18 +4319,19 @@ class MeetingController(QObject):
         self.generation_preview_text = ""
         if not meeting_id:
             return
+        payload = self._payload_with_attribution_snapshot(meeting_id, result.json_payload)
         self._store.save_notes(
             meeting_id,
             template_id=result.template_id,
             model=result.model,
-            json_payload=result.json_payload,
+            json_payload=payload,
             markdown=result.markdown,
             duration_ms=result.duration_ms,
             chunked=result.chunked,
         )
         flushed = self._store.flush()
         saved = self._store.get_notes(meeting_id)
-        if not flushed or saved is None or saved.markdown != result.markdown or saved.json_payload != result.json_payload:
+        if not flushed or saved is None or saved.markdown != result.markdown or saved.json_payload != payload:
             log.warning(
                 "纪要保存校验失败 meeting=%s template=%s flushed=%s readback=%s",
                 meeting_id, result.template_id, flushed, "missing" if saved is None else "mismatch",
