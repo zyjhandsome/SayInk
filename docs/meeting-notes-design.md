@@ -344,7 +344,7 @@
 | `stt.vad` | `silero` | 旧设置保留兼容；运行时自动尝试 Silero，模型缺失或加载失败时退回 `energy`。转写用短停顿，会议用长停顿 |
 | `stt.glossary` | `[]` | 全局词表，每项 `{"term": "张鑫", "variants": ["张新", "章鑫"]}`；`variants` 供同音替换与提示词使用；对转写与会议都作为热词 |
 | `stt.language` | `auto` | 传给支持 `language` 的加载器；`auto` → `zh`（`effective_language`） |
-| `audio.separate_lanes` | `false` | 混合音源两路分别识别（转写与会议共用；CPU 开销更高） |
+| `audio.separate_lanes` | `false` | 普通转写的混合音源分轨识别内部配置，沿用已有值。会议采集到两路声音时自动分轨，不受此配置影响。 |
 | `meeting.input_source` | `mixed` | 开会默认来源（`mixed` / `microphone` / `system`，不随转写音源变化）；开始卡片可临时改 |
 | `meeting.model_id` | `""` | 会议识别模型；空则沿用 `stt.model_id`；开始卡片可临时改 |
 | `meeting.show_start_card` | `true` | 是否显示开始卡片 |

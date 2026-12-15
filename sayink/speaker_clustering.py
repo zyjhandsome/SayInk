@@ -29,6 +29,11 @@ DISTINCT_VOICE_SIMILARITY = 0.30
 # Minimum cosine similarity required to merge or fold observations across
 # distinct hardware capture routes ("mic" vs "system").
 CROSS_ROUTE_MIN_SIMILARITY = 0.80
+# A shared playback channel can make different voices sound closer than
+# the normal CAM++ cut. Require repeatable, much tighter groups inside it.
+LOOPBACK_COHESION = 0.86
+LOOPBACK_SEPARATION = 0.14
+LOOPBACK_CORROBORATION = 0.94
 # Safety bound matching MeetingController: above 600 keyed turns, cluster a
 # representative <=512-turn sample and project the rest onto its centroids.
 MAX_UNBOUNDED_TURNS = 600
@@ -299,6 +304,62 @@ def _cluster_centroid(vectors: np.ndarray, labels: np.ndarray, label: int) -> np
 
 def _nearest_reference(vector: np.ndarray, references: dict[int, np.ndarray]) -> tuple[float, int]:
     return max((float(vector @ reference), label) for label, reference in references.items())
+
+
+def _refine_loopback_clusters(
+    turns: list[TurnObservation],
+    vectors: np.ndarray,
+    labels: np.ndarray,
+    durations: np.ndarray,
+    manual: list[bool],
+    min_seconds: float,
+) -> set[int]:
+    """Split a broad playback cluster only on repeated independent evidence."""
+    refined: set[int] = set()
+    next_label = int(labels.max()) + 1
+    for label in np.unique(labels):
+        rows = np.flatnonzero(labels == label)
+        if len(rows) < 4 or any(manual[i] or turns[i].route == "mic" for i in rows):
+            continue
+        clear = np.array([i for i in rows if turns[i].learnable], dtype=int)
+        if len(clear) < 2 or durations[clear].sum() < 2 * min_seconds:
+            continue
+        local = vectors[clear]
+        fine = average_linkage_labels(local, 1.0 - LOOPBACK_COHESION)
+        groups = [clear[fine == k] for k in np.unique(fine)]
+        stable = []
+        for group in groups:
+            if durations[group].sum() < min_seconds:
+                continue
+            if len(group) == 1:
+                # Two near-identical long turns can corroborate a clear one.
+                # Only the clear sample contributes to the voice centroid.
+                matches = (durations[rows] >= min_seconds) & (
+                    vectors[rows] @ vectors[group[0]] >= LOOPBACK_CORROBORATION
+                )
+                if np.count_nonzero(matches) < 3:  # Includes the clear sample.
+                    continue
+            stable.append(group)
+        if not 2 <= len(stable) <= MAX_SPEAKERS:
+            continue
+        centers = np.stack([vectors[g].mean(axis=0) for g in stable])
+        centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+        # A change in prosody or one unusual sentence must not multiply
+        # identities. Each clear member must prefer its own group by a margin.
+        scores = vectors @ centers.T
+        if any(
+            np.any(scores[g, k] - np.delete(scores[g], k, axis=1).max(axis=1) < LOOPBACK_SEPARATION)
+            for k, g in enumerate(stable)
+        ):
+            continue
+        # Short and unlearnable rows can follow a group but cannot create one.
+        chosen = scores[rows].argmax(axis=1)
+        refined.add(int(label))
+        for k in range(1, len(stable)):
+            labels[rows[chosen == k]] = next_label
+            refined.add(next_label)
+            next_label += 1
+    return refined
 
 
 def _recurring_subsecond_labels(
@@ -602,6 +663,7 @@ def reassign_turns(
     min_seconds: float = MIN_CLUSTER_SECONDS,
     live: bool = False,
     recover_single_profile: bool = False,
+    loopback: bool = False,
 ) -> dict[int, int]:
     """Cluster every turn embedding and return ``{turn_key: speaker_id}``.
 
@@ -648,6 +710,9 @@ def reassign_turns(
     durations = np.array([t.duration_ms / 1000.0 for t in usable], dtype=np.float64)
 
     manual_rows = [t.key in locked or t.speaker_id in protected for t in usable]
+    refined = _refine_loopback_clusters(
+        usable, vectors, labels, durations, manual_rows, min_seconds,
+    ) if live and loopback else set()
     counts = {int(l): int(np.sum(labels == l)) for l in np.unique(labels)}
     seconds = {l: float(durations[labels == l].sum()) for l in counts}
     anchored = {int(labels[i]) for i in range(len(usable)) if manual_rows[i]}
@@ -662,6 +727,7 @@ def reassign_turns(
                 clear_seconds[int(label)] += float(duration)
         recurring = {label for label, count in clear_counts.items()
                      if count >= 2 and clear_seconds[label] >= min_seconds}
+        recurring.update(refined)
         if len(recurring) >= 2:
             anchored.update(recurring)
             if recover_single_profile:
@@ -748,6 +814,7 @@ def final_assignments(
         threshold=threshold,
         max_speakers=limit,
         recover_single_profile=live and not multi_voice_candidates,
+        loopback=bool(getattr(session, "loopback", False)),
         protected_ids=protected_ids,
         locked_keys=locked_keys,
         live=live,
@@ -763,11 +830,13 @@ class _SampledSpeakerView:
         confirmed: dict[int, int],
         speaker_count: int,
         peak_speaker_count: int = 0,
+        loopback: bool = False,
     ) -> None:
         self.turns = tuple(turns)
         self.confirmed = dict(confirmed)
         self.speaker_count = int(speaker_count)
         self.peak_speaker_count = int(peak_speaker_count)
+        self.loopback = loopback
 
 
 def _subsample_evenly(indices: list[int], limit: int) -> list[int]:
@@ -954,6 +1023,7 @@ def bounded_final_assignments(
             sampled_confirmed,
             int(getattr(session, "speaker_count", 0)),
             int(getattr(session, "peak_speaker_count", 0) or 0),
+            loopback=bool(getattr(session, "loopback", False)),
         ),
         threshold,
         protected_ids=protected,

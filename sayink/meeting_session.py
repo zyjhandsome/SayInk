@@ -78,6 +78,7 @@ from sayink.minutes_render import apply_speaker_names, clear_timeline, render_ma
 from sayink.recognition_settings import (
     ADVANCED_RECOGNITION_PATH,
     HOTWORDS_UNSUPPORTED_NOTE,
+    LOOPBACK_SPEAKER_SOURCES,
     RecognitionSettings,
     audio_source,
     aux_model_path,
@@ -1129,7 +1130,9 @@ class MeetingController(QObject):
             speaker_model_available=self._embedder.name == "campplus",
             speaker_load_failed=capabilities.speaker_model_available and self._embedder.name != "campplus",
         )
-        self._speakers = MeetingSpeakerSession.for_embedder(self._embedder)
+        self._speakers = MeetingSpeakerSession.for_embedder(
+            self._embedder, loopback=options.input_source in LOOPBACK_SPEAKER_SOURCES,
+        )
         record = self._store.create_meeting(
             title=options.title,
             participants=options.participants,
@@ -1505,7 +1508,7 @@ class MeetingController(QObject):
             threshold = embedder.cluster_threshold if embedder is not None else speakers.threshold
             assignments = _bounded_final_assignments(
                 speakers, threshold, protected_ids=protected, locked_keys=locked,
-                live=self._options is not None and self._options.input_source in ("system", "mixed"),
+                live=self._options is not None and self._options.input_source in LOOPBACK_SPEAKER_SOURCES,
             )
             current = {s.seq: s.speaker_id for s in segments}
             changed = {

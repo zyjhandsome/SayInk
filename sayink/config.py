@@ -82,7 +82,7 @@ DEFAULT_CONFIG = {
     "hotkey": DEFAULT_HOTKEY,
     "first_run_welcome_seen": True,
     "auto_start": False,
-    "sound_enabled": True,
+    "sound_enabled": False,
     "output": {
         "restore_clipboard": True,
         "mode": OUTPUT_MODE_PASTE,

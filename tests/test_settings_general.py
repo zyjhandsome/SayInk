@@ -785,9 +785,9 @@ class TestToggles:
     def test_sound_toggle_persists(self, settings_window, config):
         signals = []
         settings_window.sound_enabled_changed.connect(signals.append)
-        settings_window._sound_row.setChecked(False)
-        assert config.get("sound_enabled") is False
-        assert signals == [False]
+        settings_window._sound_row.setChecked(True)
+        assert config.get("sound_enabled") is True
+        assert signals == [True]
 
     def test_restore_clipboard_toggle_emits_runtime_update(self, settings_window, config):
         signals = []
@@ -1526,7 +1526,7 @@ class TestMeetingSettings:
         win.reload_settings()
         assert win._loading is False
         assert win._history_retention_days_spin.value() == 90
-        win._sound_row.setChecked(not config.get("sound_enabled", True))
+        win._sound_row.setChecked(not config.get("sound_enabled", False))
         assert config.get("sound_enabled") == win._sound_row.isChecked()
 
     def test_minutes_fields_persist(self, settings_window, config):

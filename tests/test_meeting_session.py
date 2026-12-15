@@ -1357,6 +1357,33 @@ class TestMeetingPage:
 
 
 class TestSpeakerSessionWiring:
+    def test_system_playback_corrects_merged_long_turns_live_and_on_disk(self, controller, history, monkeypatch):
+        from sayink.speaker_embedding import ModelEmbedder
+
+        monkeypatch.setattr("sayink.meeting_session.make_embedder", lambda *a, **kw: ModelEmbedder)
+        record = controller.begin(MeetingOptions(input_source="system"), _caps(speaker_model_available=True))
+        a = np.array([1, 0], dtype=np.float32)
+        b = np.array([0.70, np.sqrt(0.51)], dtype=np.float32)
+        for seq, vector in enumerate([a, a, a, b, b, b, a, b]):
+            start = record.started_at + 13000 * seq
+            sid = controller.speakers.assign(
+                vector, start_ms=start, end_ms=start + 11500,
+                learnable=seq not in (3, 4), sample_key=seq,
+            )
+            history.enqueue(SegmentRecord(
+                record.id, seq, start + 11500, raw_text=f"发言{seq}", speaker_id=sid, source="system",
+                trigger_mode="meeting", captured_at=start, duration_ms=11500,
+            ))
+            if seq == 5:
+                assert history.flush()
+                assert controller.reconcile_live_speakers() == {3: 2, 4: 2, 5: 2}
+            if seq >= 6:
+                assert sid == seq - 5
+        assert history.flush()
+        controller.finalize()
+        saved = controller.store.get_segments(record.id)
+        assert [s.speaker_id for s in saved] == [1, 1, 1, 2, 2, 2, 1, 2]
+
     def test_begin_builds_session_with_embedder_priors(self, controller):
         from sayink.speaker_embedding import MEL_STICKY_THRESHOLD, STICKY_GAP_MS
 

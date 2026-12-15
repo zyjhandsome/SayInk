@@ -607,7 +607,7 @@ class TestSettingsAccessibilityAndSafeguards:
         self, fast_settings_window, config, monkeypatch
     ):
         gp = fast_settings_window.general_page
-        assert gp.advanced_mixing_panel.isHidden()
+        assert not hasattr(gp, "advanced_mixing_panel")
         assert gp.advanced_network_panel.isHidden()
         assert gp.meeting_save_audio_row.isChecked()
 

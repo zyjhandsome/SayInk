@@ -40,7 +40,7 @@ class TestConfigDefaults:
         assert DEFAULT_CONFIG["hotkey"] == "alt+x"
 
     def test_default_sound_enabled(self):
-        assert DEFAULT_CONFIG["sound_enabled"] is True
+        assert DEFAULT_CONFIG["sound_enabled"] is False
 
     def test_default_auto_start(self):
         assert DEFAULT_CONFIG["auto_start"] is False
@@ -87,7 +87,7 @@ class TestConfigInit:
             json.dump({}, f)
         config = Config(config_dir=config_home)
         assert config.get("hotkey") == "alt+x"
-        assert config.get("sound_enabled") is True
+        assert config.get("sound_enabled") is False
 
     def test_config_loads_existing(self, config_home):
         config_data = {

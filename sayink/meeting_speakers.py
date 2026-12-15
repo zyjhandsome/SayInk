@@ -125,6 +125,7 @@ class MeetingSpeakerSession(SpeakerSession):
         *,
         margin: float = MATCH_MARGIN,
         cross_route_matching: bool = True,
+        loopback: bool = False,
         max_turns: int | None = MAX_RETAINED_TURNS,
         **kwargs,
     ):
@@ -134,6 +135,7 @@ class MeetingSpeakerSession(SpeakerSession):
         self.turn_context = SpeakerTurnContext()
         self._margin = max(0.0, float(margin))
         self._cross_route_matching = bool(cross_route_matching)
+        self.loopback = loopback
         self._max_turns: int | None = None if max_turns is None else max(1, int(max_turns))
         self._profiles: dict[int, _Profile] = {}
         self._observations: OrderedDict[int, _Observation] = OrderedDict()
@@ -150,6 +152,7 @@ class MeetingSpeakerSession(SpeakerSession):
         embedder,
         *,
         keep_history: bool = True,
+        loopback: bool = False,
         max_turns: int | None = MAX_RETAINED_TURNS,
     ) -> "MeetingSpeakerSession":
         """The session the app runs for ``embedder``: its thresholds, the
@@ -165,6 +168,7 @@ class MeetingSpeakerSession(SpeakerSession):
             threshold=embedder.threshold,
             keep_history=keep_history,
             cross_route_matching=embedder.name == "campplus",
+            loopback=loopback and embedder.name == "campplus",
             sticky_threshold=embedder.sticky_threshold,
             sticky_gap_ms=STICKY_GAP_MS,
             max_turns=max_turns,
@@ -310,14 +314,14 @@ class MeetingSpeakerSession(SpeakerSession):
             route = route if route in ("mic", "system") else ""
             self._serial += 1
             key = int(sample_key) if sample_key is not None else -self._serial
-            speaker_id, train = self._choose(vector, route, start_ms, learnable, key=key)
+            duration = int(end_ms - start_ms) if end_ms and end_ms >= start_ms >= 0 else 0
+            speaker_id, train = self._choose(vector, route, start_ms, learnable, key=key, duration_ms=duration)
             if train and vector is not None:
                 profile = self._profiles.setdefault(speaker_id, _Profile(speaker_id, route))
                 profile.add(key, vector)
             self._observations[key] = _Observation(speaker_id, vector, route, bool(learnable))
             self._evict_observations()
             if self._keep_history:
-                duration = int(end_ms - start_ms) if end_ms and end_ms >= start_ms >= 0 else 0
                 existing_idx = self._turn_index.get(key)
                 prior_origin = 0
                 if existing_idx is not None and 0 <= existing_idx < len(self._turns):
@@ -404,7 +408,7 @@ class MeetingSpeakerSession(SpeakerSession):
             del bucket[:-MAX_PENDING_CROSS_ROUTE]
         return 0, False
 
-    def _choose(self, vector, route, start_ms, learnable, *, key: int = -1) -> tuple[int, bool]:
+    def _choose(self, vector, route, start_ms, learnable, *, key: int = -1, duration_ms: int = 0) -> tuple[int, bool]:
         if vector is None:
             return 0, False
         # A capture lane is evidence about the recording, not an identity.
@@ -464,11 +468,15 @@ class MeetingSpeakerSession(SpeakerSession):
         if not learnable:
             return 0, False
 
-        # Same-route continuity check runs before cross-route abstention so an
-        # active speaker continuing within sticky_gap_ms is not interrupted.
+        # On loopback, every remote voice shares one lane. A full verification
+        # window of clear speech should meet the normal match bar on its own.
+        from sayink.speaker_turns import VERIFY_CONTEXT_SEC
+
+        full_turn = self.loopback and route != "mic" and duration_ms >= VERIFY_CONTEXT_SEC * 1000
         last_prof = self._profiles.get(self._last_id)
         if (
             last_prof is not None
+            and not full_turn
             and not self._cross_route(last_prof, route)
             and self._sticky_threshold is not None
             and start_ms
@@ -717,6 +725,11 @@ class MeetingSpeakerSession(SpeakerSession):
                         prof.route = ""
                         cross_confirmed.add(sid)
                     else:
+                        continue
+                # Rebuilding after a live pass must not promote a weak
+                # continuity guess into a training sample of its own.
+                if self.loopback and not is_conf and prof.samples and route != "mic":
+                    if not self._can_train_profile(prof, vec, route, prof.score(vec), learnable):
                         continue
                 prof.add(key, vec, confirmed=is_conf)
             for sid, old_prof in preserved_protected.items():

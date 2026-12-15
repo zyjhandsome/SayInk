@@ -66,6 +66,37 @@ def test_continuity_guess_is_not_learned_and_unknown_breaks_the_chain():
     assert s.assign(shifted, start_ms=4300, end_ms=5000) == 2
 
 
+@pytest.mark.parametrize("route", ["", "system"])
+def test_loopback_long_turns_use_voice_not_the_previous_number(route):
+    from sayink.speaker_embedding import ModelEmbedder
+
+    s = MeetingSpeakerSession.for_embedder(ModelEmbedder, loopback=True)
+    # Two pairs of voices, each pair at cosine 0.50: below the normal match bar,
+    # but above the continuity bar. Each person speaks at length, then returns.
+    voices = [unit(1, 0, 0, 0), unit(0.5, np.sqrt(0.75), 0, 0),
+              unit(0, 0, 1, 0), unit(0, 0, 0.5, np.sqrt(0.75))]
+    order = [0, 0, 1, 1, 2, 2, 3, 3, 0, 1, 2, 3]
+    for key, index in enumerate(order):
+        start = 1 + key * 12000
+        assert s.assign(voices[index], route, sample_key=key, start_ms=start,
+                        end_ms=start + 11000) == index + 1
+
+
+def test_live_rebuild_does_not_learn_a_weak_continuation():
+    from sayink.speaker_embedding import ModelEmbedder
+
+    s = MeetingSpeakerSession.for_embedder(ModelEmbedder, loopback=True)
+    first, second = unit(1, 0), unit(0.5, np.sqrt(0.75))
+    for key in range(2):
+        assert s.assign(first, sample_key=key, start_ms=1 + 6000 * key, end_ms=5000 + 6000 * key) == 1
+    # A brief ambiguous continuation may keep its label, but cannot teach
+    # the first profile a different voice when the live timer fires.
+    assert s.assign(second, start_ms=11500, end_ms=13000, sample_key=2) == 1
+    s.apply_reassignments({0: 1, 1: 1, 2: 1})
+    assert len(s.history) == 2
+    assert s.assign(second, sample_key=3, start_ms=14000, end_ms=25000) == 2
+
+
 def test_multiple_voice_states_remain_matchable_after_the_profile_moves():
     s = session()
     first, second, third = unit(1, 0), unit(1, 0.5), unit(1, 1)

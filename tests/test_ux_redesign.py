@@ -92,12 +92,11 @@ def test_tab_walks_the_general_page_top_to_bottom_then_back_to_the_current_nav(m
     win.setFocus()
     _qapp_session.processEvents()
 
-    stops = _tab_stops(win, _qapp_session, 36)
+    stops = _tab_stops(win, _qapp_session, 35)
     assert stops == [
         "通用", "录音与输入", "识别", "会议默认设置", "应用与历史",
         "单次转写", "录音快捷键", "仅麦克风", "识别结果去向",
         "测试声音（约 2 秒）", "设备恢复自动选择", "手动选择音频设备",
-        "普通转写也分别识别混合音源",
         "识别语言", "自定义词汇", "展开高级识别设置",
         "会议音频来源", "会议识别模型", "保存会议录音", "会议录音保留期限", "查看 / 恢复未完成录音", "清理已保存录音…", "开始前显示会议信息卡", "开始卡片恢复默认",
         "AI 服务代理模式",

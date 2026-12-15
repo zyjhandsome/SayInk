@@ -17,7 +17,8 @@ RATE = 16000
 @pytest.mark.parametrize("context", [False, True])
 def test_two_lanes_preserve_overlapping_speech_and_emit_capture_time_order(meeting, context):
     recorder = AudioRecorder()
-    recorder.set_separate_lanes(True)
+    # Meetings split both inputs automatically. Dictation honors the stored preference.
+    recorder.set_separate_lanes(not meeting)
     recorder.set_segmenter_profile(meeting=meeting)
     recorder.set_boundary_context(context)
     recorder._lanes = [SimpleNamespace(endpoint=SimpleNamespace(role=role)) for role in ("microphone", "system")]

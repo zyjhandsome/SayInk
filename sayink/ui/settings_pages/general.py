@@ -296,7 +296,6 @@ class GeneralSettingsPage(SettingsPage):
     advanced_audio_toggled = pyqtSignal(bool)
     audio_device_changed = pyqtSignal(int)
     audio_devices_refresh_requested = pyqtSignal()
-    separate_lanes_toggled = pyqtSignal(bool)
     recognition_setting_changed = pyqtSignal()
     glossary_text_changed = pyqtSignal()
     glossary_editing_finished = pyqtSignal()
@@ -336,9 +335,6 @@ class GeneralSettingsPage(SettingsPage):
     esc_stop_divider: QWidget
     esc_stop_row: ToggleOptionRow
     audio_device_buttons: tuple[QPushButton, QPushButton]
-    advanced_mixing_btn: QPushButton
-    advanced_mixing_panel: QWidget
-    separate_lanes_row: ToggleOptionRow
     source_group: QButtonGroup
     src_mic_rb: QRadioButton
     src_sys_rb: QRadioButton
@@ -465,7 +461,6 @@ class GeneralSettingsPage(SettingsPage):
             self.system_device_combo,
             refresh_btn,
             reset_btn,
-            self.separate_lanes_row,
             self.meeting_language_combo,
             self.meeting_glossary_edit,
             self.glossary_clear_btn,
@@ -497,10 +492,7 @@ class GeneralSettingsPage(SettingsPage):
         if not next_focus:
             return
         fw = QApplication.focusWidget()
-        refresh_btn, reset_btn = self.audio_device_buttons
-        if fw in (self.advanced_audio_btn, reset_btn, refresh_btn) and not self.advanced_mixing_panel.isVisible():
-            self.set_advanced_mixing_expanded(True)
-        elif fw is self.meeting_start_card_reset_btn and not self.advanced_network_panel.isVisible():
+        if fw is self.meeting_start_card_reset_btn and not self.advanced_network_panel.isVisible():
             self.set_advanced_network_expanded(True)
 
     def focusNextPrevChild(self, next: bool) -> bool:
@@ -572,24 +564,6 @@ class GeneralSettingsPage(SettingsPage):
         lay.addWidget(group_divider())
         lay.addWidget(self._build_mic_test_row())
         self.audio_device_buttons = self._build_advanced_audio(lay)
-        lay.addWidget(group_divider())
-        self.advanced_mixing_btn = device_selection_link("实验性混音选项")
-        self.advanced_mixing_btn.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self.advanced_mixing_btn.toggled.connect(self.set_advanced_mixing_expanded)
-        lay.addWidget(inline_action_row(self.advanced_mixing_btn, margins=(16, 8, 16, 8)))
-        self.advanced_mixing_panel = QWidget()
-        self.advanced_mixing_panel.setVisible(False)
-        self.advanced_mixing_panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        mixing_lay = QVBoxLayout(self.advanced_mixing_panel)
-        mixing_lay.setContentsMargins(0, 0, 0, 0)
-        mixing_lay.setSpacing(0)
-        self.separate_lanes_row = ToggleOptionRow(
-            "普通转写也分别识别混合音源",
-            "会议会分别识别麦克风和电脑声音。普通转写启用后也会分开处理，可能增加耗时。下次录音生效。",
-        )
-        self.separate_lanes_row.toggled.connect(self.separate_lanes_toggled.emit)
-        mixing_lay.addWidget(self.separate_lanes_row)
-        lay.addWidget(self.advanced_mixing_panel)
         section = settings_section("录音与输入", card)
         section.setObjectName("recordingInputSection")
         # Stacked source cards can exceed the section's preferred height. Let
@@ -1222,7 +1196,6 @@ class GeneralSettingsPage(SettingsPage):
         for btn in (
             self.extra_hotkeys_btn,
             self.advanced_audio_btn,
-            self.advanced_mixing_btn,
             self.advanced_recognition_btn,
             self.advanced_network_btn,
         ):
@@ -1411,19 +1384,6 @@ class GeneralSettingsPage(SettingsPage):
             set_checked_link(self.advanced_audio_btn, visible)
 
         without_scroll_jump(self.advanced_audio_btn, change)
-
-    def set_advanced_mixing_expanded(self, visible: bool) -> None:
-        def change() -> None:
-            set_section_visible(self.advanced_mixing_panel, visible)
-            self.advanced_mixing_btn.setText(
-                "收起实验性混音选项" if visible else "实验性混音选项"
-            )
-            self.advanced_mixing_btn.setAccessibleName(
-                "收起实验性混音选项" if visible else "展开实验性混音选项"
-            )
-            set_checked_link(self.advanced_mixing_btn, visible)
-
-        without_scroll_jump(self.advanced_mixing_btn, change)
 
     def set_advanced_network_expanded(self, visible: bool) -> None:
         def change() -> None:
@@ -1675,16 +1635,12 @@ class GeneralSettingsPage(SettingsPage):
         if paste_last_hk or rewrite_hk:
             self.set_extra_hotkeys_expanded(True)
         self.auto_start_row.setChecked(config.get("auto_start", False))
-        self.sound_row.setChecked(config.get("sound_enabled", True))
+        self.sound_row.setChecked(config.get("sound_enabled", False))
         self.restore_clipboard_row.setChecked(bool(config.get("output.restore_clipboard", True)))
         output_choice = "auto" if config.output_follows_input_source() else config.output_mode()
         set_combo_by_data(self.output_mode_combo, output_choice)
         self.esc_stop_row.setChecked(bool(config.get("audio.esc_stops_continuous", True)))
         self.history_enabled_row.setChecked(config.get("history.enabled", True))
-        separate_on = bool(config.get("audio.separate_lanes", False))
-        self.separate_lanes_row.setChecked(separate_on)
-        if separate_on:
-            self.set_advanced_mixing_expanded(True)
         if resolved_proxy != "system" or bool(proxy_suffix.strip()):
             self.set_advanced_network_expanded(True)
         self.history_retention_days_spin.setValue(

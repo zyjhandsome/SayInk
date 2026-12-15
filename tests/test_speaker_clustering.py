@@ -223,6 +223,40 @@ class TestReassignTurns:
 
 
 class TestFinalAssignments:
+    @pytest.mark.parametrize("n", [2, 4])
+    def test_loopback_recovers_repeated_long_voices_inside_a_single_number(self, n):
+        # Within each voice cosine is nearly 1, across voices about 0.70,
+        # as in the WASAPI playback of two long, clearly separated answers.
+        vectors = [_unit(np.sqrt(0.7), *(np.sqrt(0.3) * row)) for row in np.eye(n)]
+        turns = [
+            TurnObservation(i, 1, v, 11000, i % 3 != 1)
+            for i, v in enumerate(np.repeat(vectors, repeats=3, axis=0))
+        ]
+        session = SimpleNamespace(turns=turns, speaker_count=1, loopback=True)
+        labels = final_assignments(session, 0.6, live=True)
+        assert list(labels.values()) == [i + 1 for i in range(n) for _ in range(3)]
+        assert set(final_assignments(session, 0.6).values()) == {1}
+        session.loopback = False
+        assert set(final_assignments(session, 0.6, live=True).values()) == {1}
+
+    @pytest.mark.parametrize("similarity,seconds,clear", [(0.90, 11, True), (0.70, 2, True), (0.70, 11, False)])
+    def test_loopback_does_not_split_a_voice_without_strong_independent_evidence(self, similarity, seconds, clear):
+        other = _unit(similarity, np.sqrt(1 - similarity ** 2), 0, 0)
+        turns = [_turn(k, 1, A, 10) for k in range(3)]
+        turns += [TurnObservation(k, 1, other, seconds * 1000, clear) for k in (3, 4)]
+        session = SimpleNamespace(turns=turns, speaker_count=1, loopback=True)
+        assert set(final_assignments(session, 0.6, live=True).values()) == {1}
+
+    @pytest.mark.parametrize("clear,expected", [(True, 2), (False, 1)])
+    def test_two_unlearnable_long_turns_can_only_support_a_clear_returning_voice(self, clear, expected):
+        other = _unit(0.7, np.sqrt(0.51), 0, 0)
+        turns = [_turn(k, 1, A, 12) for k in range(3)]
+        turns += [TurnObservation(k, 1, other, 11000, False) for k in (3, 4)]
+        session = SimpleNamespace(turns=turns, speaker_count=1, loopback=True)
+        assert set(final_assignments(session, 0.6, live=True).values()) == {1}
+        turns.append(TurnObservation(5, 1, other, 12000, clear))
+        assert list(final_assignments(session, 0.6, live=True).values()) == [1, 1, 1] + [expected] * 3
+
     def _session(self, speaker_count):
         turns = ([_turn(k, 1, A) for k in range(3)] + [_turn(k, 1, C, 3.0) for k in range(3, 6)]
                  + [TurnObservation(6, 0, A2, 2000, False), TurnObservation(-7, 1, A, 4000)])

@@ -57,6 +57,28 @@ def test_one_person_without_pauses_stays_one_turn():
     assert result[0].start == 0 and result[0].stop == len(audio)
 
 
+@pytest.mark.parametrize("route", ["system:", "mixed:system"])
+def test_clear_playback_pause_checks_both_voices_without_losing_samples(route):
+    class SimilarVoices(Embedder):
+        def __call__(self, audio):
+            # Different voices, cosine 0.48. The normal no-pause change
+            # detector (0.35) cannot confidently cut these short windows.
+            x, y, _ = super().__call__(audio)
+            return np.array([x + 0.48 * y, np.sqrt(1 - 0.48**2) * y], dtype=np.float32)
+
+    pause = np.zeros(RATE, dtype=np.float32)
+    detector = SpeakerTurnDetector(SimilarVoices(), route=route)
+    clip = np.concatenate([voice(1), pause, voice(2), pause, voice(1)])
+    turns = detector(clip)
+    assert len(turns) == 3
+    assert all(t.learnable for t in turns)
+    assert np.array_equal(np.concatenate([clip[t.start:t.stop] for t in turns]), clip)
+    assert [t.stop / RATE for t in turns] == pytest.approx([3.7, 7.9, 11.6], abs=0.1)
+    assert len(detector(np.concatenate([voice(1), pause, voice(1)]))) == 1
+    assert len(detector(np.concatenate([voice(1), pause, voice(2, 0.6)]))) == 1
+    assert len(SpeakerTurnDetector(SimilarVoices(), route="microphone:mic")(clip)) == 1
+
+
 def _bursty(seconds=4.8):
     """Speech shorter than a 1.2 s window can prove, with enough of it overall.
 

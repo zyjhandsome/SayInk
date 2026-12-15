@@ -73,7 +73,6 @@ _GENERAL_LEGACY_NAMES = (
     "_esc_stop_divider",
     "_esc_stop_row",
     "_audio_device_buttons",
-    "_separate_lanes_row",
     "_source_group",
     "_src_mic_rb",
     "_src_sys_rb",
@@ -420,7 +419,6 @@ class SettingsWindow(QWidget):
         gp.advanced_audio_toggled.connect(self._toggle_advanced_audio)
         gp.audio_device_changed.connect(self._on_audio_device_changed)
         gp.audio_devices_refresh_requested.connect(self._refresh_audio_device_lists)
-        gp.separate_lanes_toggled.connect(self._on_separate_lanes_toggled)
         gp.recognition_setting_changed.connect(self._on_recognition_setting_changed)
         gp.glossary_text_changed.connect(self._on_meeting_glossary_changed)
         gp.glossary_editing_finished.connect(self._flush_meeting_glossary)
@@ -1862,11 +1860,6 @@ class SettingsWindow(QWidget):
             self.usage_hint_changed.emit()
 
         without_scroll_jump(gp.history_enabled_row, change)
-
-    def _on_separate_lanes_toggled(self, checked: bool) -> None:
-        if not self._loading:
-            self._config.set("audio.separate_lanes", bool(checked))
-            self.audio_options_changed.emit()
 
     def set_history_store(self, store: object) -> None:
         self._history_store = store

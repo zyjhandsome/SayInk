@@ -22,15 +22,18 @@ def settings(config, monkeypatch):
     config._save_timer.stop()
 
 
-def test_optional_recording_controls_save_without_discarding_runtime_queue(settings, config):
-    changes, runtime = QSignalSpy(settings.audio_options_changed), QSignalSpy(settings.settings_changed)
+@pytest.mark.parametrize("separate_lanes", [False, True])
+def test_recording_settings_preserve_internal_lane_preference(settings, config, separate_lanes):
+    config.set("audio.separate_lanes", separate_lanes)
+    settings.reload_settings()
+    assert not hasattr(settings.general_page, "advanced_mixing_btn")
+    assert not hasattr(settings.general_page, "separate_lanes_row")
+    runtime = QSignalSpy(settings.settings_changed)
     assert settings.general_page.meeting_save_audio_row.isChecked()
-    assert not settings._separate_lanes_row.isChecked()
     settings.general_page.meeting_save_audio_row.setChecked(False)
-    settings._separate_lanes_row.setChecked(True)
     assert config.get("meeting.save_audio") is False
-    assert config.get("audio.separate_lanes") is True
-    assert len(changes) == 2 and len(runtime) == 0
+    assert config.get("audio.separate_lanes") is separate_lanes
+    assert len(runtime) == 0
 
 
 def test_quiet_speech_switch_is_hidden_and_not_in_recording_or_recognition_sections(settings):

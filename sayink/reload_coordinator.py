@@ -657,7 +657,7 @@ class ReloadCoordinator:
             self.update_tray_models()
 
     def apply_immediate_preferences(self) -> None:
-        self.sound.enabled = self.config.get("sound_enabled", True)
+        self.sound.enabled = self.config.get("sound_enabled", False)
         self.tray.set_auto_start(self.config.get("auto_start", False))
         self.paster.restore_clipboard = self.config.get("output.restore_clipboard", True)
 

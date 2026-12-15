@@ -56,6 +56,8 @@ CHANGE_SIMILARITY = 0.35
 STABLE_SIMILARITY = 0.65
 VERIFY_CONTEXT_SEC = 3.0
 MIN_VERIFY_SEC = 1.6
+# A clean playback pause can be shorter than the meeting VAD's 1.5 s hold.
+PLAYBACK_PAUSE_SEC = 0.5
 MIN_ACTIVITY_VERIFY_SEC = 0.5
 CONTEXT_SEC = 2.0
 CONTEXT_HEAD_SEC = 6.0
@@ -854,6 +856,33 @@ class SpeakerTurnDetector:
             return turns
         return self._single(samples, uncertain=True, cancelled=cancelled, need_guard=True)
 
+    def _playback_pause_cuts(self, samples, cuts, *, cancelled=None):
+        """Check clear speech on both sides of a pause missed by short windows."""
+        if self._route.partition(":")[0] != "system" and self._route != "mixed:system":
+            return cuts
+        frame = TARGET_SAMPLE_RATE // 50
+        framed = samples[:len(samples) // frame * frame].reshape(-1, frame)
+        quiet = np.mean(framed * framed, axis=1) < 0.002 ** 2
+        edges = np.flatnonzero(np.diff(np.r_[False, quiet, False])) * frame
+        gaps = [(a, b) for a, b in edges.reshape(-1, 2) if b - a >= PLAYBACK_PAUSE_SEC * TARGET_SAMPLE_RATE]
+        minimum = int(MIN_VERIFY_SEC * TARGET_SAMPLE_RATE)
+        context = int(VERIFY_CONTEXT_SEC * TARGET_SAMPLE_RATE)
+        extra = []
+        for index, (begin, end) in enumerate(gaps):
+            if cancelled is not None and cancelled():
+                return None
+            if any(begin - minimum < cut < end + minimum for cut in cuts):
+                continue
+            lo = max(begin - context, gaps[index - 1][1] if index else 0)
+            hi = min(end + context, gaps[index + 1][0] if index + 1 < len(gaps) else len(samples))
+            left, right = samples[lo:begin], samples[end:hi]
+            if min(len(left), len(right)) < minimum or not (_clear_voice(left) and _clear_voice(right)):
+                continue
+            a, b = self._embed_or_none(left), self._embed_or_none(right)
+            if a is not None and b is not None and a.size == b.size and float(a @ b) < self._match:
+                extra.append(int((begin + end) // 2))
+        return sorted(cuts + extra)
+
     def _analyze(self, audio: np.ndarray, *, cancelled=None) -> list[SpeakerTurn]:
         raw_floor = getattr(audio, "noise_floor", None)
         overlap_samples = max(0, int(getattr(audio, "overlap_samples", 0) or 0))
@@ -896,6 +925,9 @@ class SpeakerTurnDetector:
         if confirmed_pair is None:
             return []
         cuts, unresolved = confirmed_pair
+        cuts = self._playback_pause_cuts(samples, cuts, cancelled=cancelled)
+        if cuts is None:
+            return []
         if not cuts:
             repeated_conflict = not proposed and _conflicting_repeated_windows(vectors)
             if repeated_conflict and self._activity_guard is None:

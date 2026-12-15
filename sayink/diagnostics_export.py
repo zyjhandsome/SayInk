@@ -120,7 +120,7 @@ def build_diagnostics_summary(
             "input_source": str(_cfg_get(config, "audio.input_source", "") or ""),
             "trigger_mode": str(_cfg_get(config, "audio.trigger_mode", "") or ""),
             "output_mode": str(_cfg_get(config, "audio.output_mode", "") or ""),
-            "sound_enabled": bool(_cfg_get(config, "audio.sound_enabled", True)),
+            "sound_enabled": bool(_cfg_get(config, "sound_enabled", False)),
         },
         "llm": {
             "enabled": bool(_cfg_get(config, "llm.enabled", False)),
