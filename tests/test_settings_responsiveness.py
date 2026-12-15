@@ -55,10 +55,10 @@ def test_audio_source_switch_does_not_enumerate_devices_or_reload_the_model():
         theme.assert_not_called()
 
 
-def test_reopen_paints_before_reload_and_skips_theme_and_device_scan():
+def test_reopen_paints_before_reload_and_skips_theme_and_device_scan(tmp_path):
     from sayink.app import App
 
-    app = App.__new__(App)
+    app = App.create_headless(Config(config_dir=tmp_path))
     order = []
     main = MagicMock()
     main.current_page.return_value = "general"
@@ -77,10 +77,10 @@ def test_reopen_paints_before_reload_and_skips_theme_and_device_scan():
     assert {"refresh_devices": False, "heavy": False} in order
 
 
-def test_prebuilt_window_shows_before_settings_refresh():
+def test_prebuilt_window_shows_before_settings_refresh(tmp_path):
     from sayink.app import App
 
-    app = App.__new__(App)
+    app = App.create_headless(Config(config_dir=tmp_path))
     order = []
     main = MagicMock()
     main.current_page.return_value = "general"
@@ -114,10 +114,10 @@ def test_start_schedules_the_hidden_main_window():
         assert app._prebuild_main_window in scheduled
 
 
-def test_visible_main_window_is_the_dialog_owner():
+def test_visible_main_window_is_the_dialog_owner(tmp_path):
     from sayink.app import App
 
-    app = App.__new__(App)
+    app = App.create_headless(Config(config_dir=tmp_path))
     hidden = MagicMock()
     hidden.isVisible.return_value = False
     app._main = hidden

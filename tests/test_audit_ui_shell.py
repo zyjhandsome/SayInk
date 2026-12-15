@@ -740,9 +740,7 @@ class TestSettingsAccessibilityAndSafeguards:
             tree = ast.parse(py_file.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-                    if node.value.id in ("tok", "live", "design_tokens", "dt") and not hasattr(dt, node.attr):
-                        missing_refs.append(f"{py_file.name}:{node.lineno}:{node.value.id}.{node.attr}")
-                    elif node.value.id in ("ss", "settings_styles") and not hasattr(ss, node.attr):
+                    if (node.value.id in ("tok", "live", "design_tokens", "dt") and not hasattr(dt, node.attr)) or (node.value.id in ("ss", "settings_styles") and not hasattr(ss, node.attr)):
                         missing_refs.append(f"{py_file.name}:{node.lineno}:{node.value.id}.{node.attr}")
         assert missing_refs == []
 

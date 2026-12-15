@@ -161,6 +161,13 @@ class TestConfigInit:
         (retired / "decoder.int8.onnx").write_bytes(b"weight")
         keep = models / "sherpa-onnx-funasr-nano-int8-2025-12-30"
         keep.mkdir()
+        import hashlib
+
+        weights = b"test-replacement"
+        (keep / "encoder.onnx").write_bytes(weights)
+        info = sr.get_model_info("funasr-nano")
+        monkeypatch.setitem(info, "files", ["encoder.onnx"])
+        monkeypatch.setitem(info, "sha256", {"encoder.onnx": hashlib.sha256(weights).hexdigest()})
 
         def _no_portable_roots():
             return []
@@ -685,16 +692,20 @@ def test_replacing_legacy_file_key_scrubs_file_only_when_store_succeeds(config_h
     cfg = Config(config_dir=config_home, secret_store=secrets)
     assert cfg.get("llm.api_key") == "sk-legacy"
     assert _key_on_disk(config_home) == "sk-legacy"
+    assert cfg.has_legacy_plaintext_key is True
 
+    # P04: A new replacement key must NEVER be written in plaintext to config.json
+    # when Credential Manager fails; it stays in memory only.
     cfg.set("llm.api_key", "sk-replacement")
     cfg.save_immediate()
     assert cfg.get("llm.api_key") == "sk-replacement"
-    assert _key_on_disk(config_home) == "sk-replacement"
+    assert _key_on_disk(config_home) == "sk-legacy"
+    assert "sk-replacement" not in (config_home / "config.json").read_text(encoding="utf-8")
 
     secrets.fail_write = False
-    cfg.set("llm.api_key", "sk-replacement")
-    cfg.save_immediate()
+    assert cfg.retry_secret_migration() is True
     assert _key_on_disk(config_home) == ""
+    assert cfg.has_legacy_plaintext_key is False
     assert secrets.value == "sk-replacement"
 
 

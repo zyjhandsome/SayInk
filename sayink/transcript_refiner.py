@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import Sequence
 
+from sayink.asr_repetition import compress_asr_repetition_loops
 from sayink.minutes_prompts import TranscriptLine, speaker_label
 from sayink.polish_fidelity import normalized_number_tokens
 
@@ -340,12 +341,13 @@ def _speaker_glued(units: Sequence[RefinementUnit], rewritten: str) -> bool:
 def _collapse_spoken_stutters(text: str) -> str:
     """Collapse immediate back-to-back spoken stutters while keeping distinct clauses intact."""
     prev = None
-    out = text
+    out = compress_asr_repetition_loops(text)
     while out != prev:
         prev = out
         out = _CN_PREFIX_STUTTER_RE.sub(r"\1\2", out)
         out = _NUM_UNIT_STUTTER_RE.sub(r"\1", out)
         out = _QUALIFIER_STUTTER_RE.sub(r"\1", out)
+        out = compress_asr_repetition_loops(out)
     return out
 
 
@@ -526,9 +528,10 @@ def validate_refinement(
         paragraph_units = [by_id[i] for i in ids]
         if _speaker_glued(paragraph_units, rewritten):
             speaker_glued = True
-        length_source = source
+        dedup_for_length = compress_asr_repetition_loops(original)
+        length_source = _compact(dedup_for_length)
         if len(restarts) >= 2:
-            speech = _SPOKEN_REPEAT.sub(lambda m: m.group(1) or m.group(2), original)
+            speech = _SPOKEN_REPEAT.sub(lambda m: m.group(1) or m.group(2), dedup_for_length)
             length_source = _compact(_SPOKEN_FILLER.sub("", speech))
         if len(source) >= 80 and len(edited) < len(length_source) * 0.65:
             raise RefinementValidationError("内容被大幅压缩")

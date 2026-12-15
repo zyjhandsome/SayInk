@@ -454,8 +454,9 @@ class PolishWorker(QThread):
         context: str = "",
         proxy_mode: str = "system",
         proxy_bypass_suffixes: str = "",
+        parent=None,
     ) -> None:
-        super().__init__()
+        super().__init__(parent)
         self._api_url = api_url.rstrip("/")
         self._api_key = api_key
         self._model_name = model_name

@@ -68,7 +68,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     app = QApplication.instance() or QApplication([])
     # Qt's offscreen Windows plugin does not enumerate installed fonts.
-    for font in ("msyh.ttc", "msyhbd.ttc", "segoeui.ttf", "seguisb.ttf", "consola.ttf"):
+    for font in ("msyh.ttc", "msyhbd.ttc", "segoeui.ttf", "seguisb.ttf", "seguisym.ttf", "consola.ttf"):
         path = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / font
         if path.exists():
             QFontDatabase.addApplicationFont(str(path))

@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import copy
 import json
 import logging
@@ -16,6 +17,8 @@ from sayink.speech_recognizer import (
     RETIRED_MODEL_FALLBACKS,
     default_models_dir,
     delete_retired_model_downloads,
+    has_active_asr_model_dirs,
+    has_retired_model_downloads,
     is_asr_model,
 )
 from sayink.user_data import user_data_dir
@@ -149,6 +152,7 @@ DEFAULT_CONFIG = {
         "show_start_card": True,
         "polish_segments": False,
         "save_audio": True,        # 会议录音保存开关（默认保存）
+        "audio_retention_days": 0, # 0 = 随会议长期保留；>0 = 超期自动清理本机录音缓存（保留文字稿与纪要）
         "model_name": "",          # 纪要模型；空 = 沿用 llm.model_name
         "template_id": "general",
         # 会议结束后按默认模板在后台排队生成纪要；会把文字稿发给 AI 服务，故默认关闭。
@@ -165,6 +169,7 @@ DEFAULT_CONFIG = {
         "output_language": "auto",
         "aux_prompted": False,     # 首次开会缺辅助模型时问过一次「现在下载？」
         "confirmed_remote_hosts": [],
+        "confirmed_remote_scopes": {},
         # Per-request transcript cap (characters). 8000 is also the hard
         # ceiling the generator enforces; this can only lower it.
         "single_request_char_limit": 8000,
@@ -346,6 +351,7 @@ class Config:
         self._secret_value: str | None = None
         self._secret_persist_failed = False
         self._secret_read_failed = False
+        self._legacy_key_migration_failed = False
         self._preserve_legacy_file_key = False
         # Unreadable config whose backup also failed. Saving would replace it
         # with defaults and drop hotkeys, glossary and templates.
@@ -353,6 +359,8 @@ class Config:
         self._dirty = False
         self.corrupt_recovered = False
         self.last_save_failed = False
+        self.retired_model_cleanup_deferred = False
+        self.retired_model_migration_notice = ""
         self._config_file = self._config_dir / "config.json"
         self._models_dir = default_models_dir()
         self._config: dict = {}
@@ -430,6 +438,7 @@ class Config:
             if in_file and not self._file_secrets:
                 self._secret_value = in_file
                 self._secret_persist_failed = True
+                self._legacy_key_migration_failed = True
                 self._preserve_legacy_file_key = True
                 log.warning("没有可用的凭据存储，已保留配置文件中的 API Key 以免重启丢失")
             return False
@@ -440,6 +449,7 @@ class Config:
             if not in_file:
                 log.warning("凭据管理器不可读，已保存的 API Key 本次无法读取")
             elif store.write(in_file):
+                self._legacy_key_migration_failed = False
                 self._preserve_legacy_file_key = False
                 self._config.setdefault("llm", {})["api_key"] = ""
                 if not defer_save:
@@ -448,6 +458,7 @@ class Config:
                 return True
             else:
                 self._secret_persist_failed = True
+                self._legacy_key_migration_failed = True
                 self._preserve_legacy_file_key = True
                 log.warning("凭据管理器不可读写，已保留配置文件中的 API Key 以免重启丢失")
             return False
@@ -455,6 +466,7 @@ class Config:
         if in_file and store.write(in_file):
             log.info("已将 API Key 从配置文件迁移到 Windows 凭据管理器")
             stored = in_file
+            self._legacy_key_migration_failed = False
             self._preserve_legacy_file_key = False
             self._config.setdefault("llm", {})["api_key"] = ""
             if not defer_save:
@@ -463,6 +475,7 @@ class Config:
         elif in_file:
             stored = in_file
             self._secret_persist_failed = True
+            self._legacy_key_migration_failed = True
             self._preserve_legacy_file_key = True
             log.warning("API Key 未能迁移到凭据管理器，已保留配置文件中的 API Key 以免重启丢失")
         self._secret_value = stored
@@ -470,8 +483,60 @@ class Config:
 
     @property
     def secret_persist_failed(self) -> bool:
-        """True when the last API key change is held in memory only."""
+        """True when the last API key change or migration could not be stored in Credential Manager."""
         return self._secret_persist_failed
+
+    @property
+    def legacy_key_migration_failed(self) -> bool:
+        """True when an older plaintext key in config.json could not be migrated to Credential Manager."""
+        return self._legacy_key_migration_failed
+
+    @property
+    def legacy_plaintext_key(self) -> str:
+        """Unmigrated legacy API key still present in config.json (empty when file_secrets is active)."""
+        if getattr(self, "_file_secrets", False):
+            return ""
+        llm = self._config.get("llm")
+        if not isinstance(llm, dict):
+            return ""
+        return str(llm.get("api_key") or "")
+
+    @property
+    def has_legacy_plaintext_key(self) -> bool:
+        return bool(self.legacy_plaintext_key.strip())
+
+    def retry_secret_migration(self) -> bool:
+        """Retry persisting the active or legacy API key into Credential Manager and scrub config.json."""
+        store = getattr(self, "_secrets", None)
+        secret = str(self._secret_value or self.legacy_plaintext_key or "")
+        if not secret:
+            return self.clear_legacy_plaintext_key()
+        if store is None or not store.write(secret):
+            self._secret_persist_failed = True
+            return False
+        self._secret_value = secret
+        self._secret_persist_failed = False
+        self._secret_read_failed = False
+        self._legacy_key_migration_failed = False
+        self._preserve_legacy_file_key = False
+        llm = self._config.setdefault("llm", {})
+        if llm.get("api_key"):
+            llm["api_key"] = ""
+            return self.save_immediate()
+        return True
+
+    def clear_legacy_plaintext_key(self) -> bool:
+        """Remove any unmigrated plaintext API key from config.json while keeping in-memory session state."""
+        self._preserve_legacy_file_key = False
+        self._legacy_key_migration_failed = False
+        llm = self._config.setdefault("llm", {})
+        if llm.get("api_key"):
+            llm["api_key"] = ""
+            saved = self.save_immediate()
+            if saved and not (self._secret_value or ""):
+                self._secret_persist_failed = False
+            return saved
+        return True
 
     @property
     def secret_read_failed(self) -> bool:
@@ -562,7 +627,7 @@ class Config:
 
         Retired ids are rewritten on every load so a hand-edited config cannot
         keep a model the engine no longer offers. Their downloaded folders are
-        deleted from the user, custom, and install model directories.
+        removed only after verifying a complete replacement in the active search path.
         """
         stt = self._config.setdefault("stt", {})
         changed = False
@@ -602,7 +667,16 @@ class Config:
             custom_dir = str(stt.get("models_dir", "") or "").strip()
             if custom_dir:
                 extra_roots.append(Path(custom_dir))
-            delete_retired_model_downloads(extra_roots)
+            retired = has_retired_model_downloads(extra_roots)
+            if retired and has_active_asr_model_dirs(extra_roots):
+                delete_retired_model_downloads(extra_roots)
+            elif retired:
+                self.retired_model_cleanup_deferred = True
+                self.retired_model_migration_notice = (
+                    "检测到旧版语音模型已下线，当前尚未下载替代识别模型；"
+                    "为避免离线升级丢失原有文件，将在新模型完整下载并通过校验后于下次启动时清理旧模型目录。"
+                )
+                log.info("升级迁移：尚未检测到替代识别模型，暂缓删除已下线模型目录")
         if not changed:
             return False
         if not defer_save:
@@ -897,6 +971,32 @@ class Config:
             return True
         return self.save_immediate()
 
+    @contextmanager
+    def restoring_preferences(self, preferences: dict):
+        """Persist staged preferences on the UI thread, reverting on database failure."""
+        before = self._config
+        dirty = self.is_dirty
+        self._config = copy.deepcopy(before)
+        persisted = False
+        try:
+            for section, incoming in preferences.items():
+                if isinstance(incoming, dict):
+                    self._config[section].update(copy.deepcopy(incoming))
+                else:
+                    self._config[section] = incoming
+            if not self.save_immediate():
+                raise OSError("无法保存配置，未替换历史和会议记录。")
+            persisted = True
+            yield
+        except BaseException:
+            self._config = before
+            if persisted and not self.save_immediate():
+                self._schedule_save()
+                raise OSError("恢复失败，原配置暂未能写回磁盘，请检查目录权限和磁盘空间。") from None
+            if not persisted and dirty:
+                self._schedule_save()
+            raise
+
     def save_immediate(self) -> bool:
         """立即保存配置，用于应用退出前。失败时返回 False。"""
         self._stop_save_timer()
@@ -986,6 +1086,7 @@ class Config:
             if not secret:
                 self._secret_value = ""
                 self._secret_persist_failed = False
+                self._legacy_key_migration_failed = False
                 self._preserve_legacy_file_key = False
                 if leaked:
                     llm["api_key"] = ""
@@ -995,32 +1096,32 @@ class Config:
                 return
             self._secret_value = secret
             self._secret_persist_failed = True
-            if self._preserve_legacy_file_key:
-                llm["api_key"] = secret
-                self._schedule_save(500)
-            log.warning("没有可用的凭据存储，API Key 尚未能存入系统凭据管理器")
+            log.warning("没有可用的凭据存储，新 API Key 仅保留在内存，未写入配置文件")
             return
         if key == SECRET_KEY and store is not None:
             secret = str(value or "")
-            if secret == (self._secret_value or "") and not self._secret_persist_failed:
+            if (
+                secret == (self._secret_value or "")
+                and not self._secret_persist_failed
+                and not self.has_legacy_plaintext_key
+            ):
                 return
             self._secret_value = secret
             if not secret:
+                self._legacy_key_migration_failed = False
                 self._preserve_legacy_file_key = False
             self._secret_persist_failed = not store.write(secret)
-            if secret and not self._secret_persist_failed:
-                self._secret_read_failed = False
+            if not self._secret_persist_failed:
+                if secret:
+                    self._secret_read_failed = False
+                self._legacy_key_migration_failed = False
                 self._preserve_legacy_file_key = False
-            if self._secret_persist_failed:
-                if self._preserve_legacy_file_key:
-                    self._config.setdefault("llm", {})["api_key"] = secret
-                    self._schedule_save(500)
-                log.warning("API Key 未能存入凭据管理器，已保留现有配置备份以免丢失")
-            else:
                 llm = self._config.setdefault("llm", {})
                 if llm.get("api_key"):
                     llm["api_key"] = ""
                     self._schedule_save(500)
+            else:
+                log.warning("API Key 未能存入凭据管理器，新密钥仅在本次运行内存生效，未写入配置文件")
             return
         if "." not in key and key not in DEFAULT_CONFIG:
             self._extra_keys[key] = value
@@ -1076,7 +1177,7 @@ class Config:
 
     @staticmethod
     def _legacy_output_follows(output: dict) -> bool:
-        follow = output.get("follow_input_source", None)
+        follow = output.get("follow_input_source")
         if isinstance(follow, bool):
             return follow
         mode = output.get("mode", OUTPUT_MODE_PASTE)

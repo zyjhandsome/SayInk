@@ -92,6 +92,7 @@ def build_diagnostics_summary(
     *,
     session_id: str | None = None,
     now: datetime | None = None,
+    hotkey_diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Allowlist-only diagnostic metadata; never includes keys, prompts, glossaries or notes."""
     from sayink import main as main_mod
@@ -134,7 +135,10 @@ def build_diagnostics_summary(
             "template_id": str(_cfg_get(config, "meeting.template_id", "") or ""),
             "output_language": str(_cfg_get(config, "meeting.output_language", "auto") or "auto"),
             "auto_generate": bool(_cfg_get(config, "meeting.auto_generate", False)),
-            "send_user_notes_remote": bool(_cfg_get(config, "meeting.send_user_notes_remote", True)),
+            "save_audio": bool(_cfg_get(config, "meeting.save_audio", True)),
+            "audio_retention_days": _cfg_get(config, "meeting.audio_retention_days", 0),
+            "send_user_notes_remote": bool(_cfg_get(config, "meeting.send_user_notes", True)),
+            "notes_choice_made": bool(_cfg_get(config, "meeting.notes_choice_made", False)),
             "single_request_char_limit": _cfg_get(config, "meeting.single_request_char_limit", 8000),
             "context_window_tokens": _cfg_get(config, "meeting.context_window_tokens", 32768),
             "max_output_tokens": _cfg_get(config, "meeting.max_output_tokens", 4096),
@@ -144,6 +148,22 @@ def build_diagnostics_summary(
             "auto_check": bool(_cfg_get(config, "update.auto_check", True)),
             "last_check_at": _cfg_get(config, "update.last_check_at", 0),
         },
+        **(
+            {
+                "hotkey": {
+                    "listener_alive": bool(hotkey_diagnostics.get("listener_alive", False)),
+                    "stopped": bool(hotkey_diagnostics.get("stopped", False)),
+                    "hook_error_count": int(hotkey_diagnostics.get("hook_error_count", 0) or 0),
+                    "last_hook_error": redact_diagnostic_text(
+                        str(hotkey_diagnostics.get("last_hook_error", "") or "")
+                    ),
+                    "hook_rebuild_count": int(hotkey_diagnostics.get("hook_rebuild_count", 0) or 0),
+                    "last_rebuild_cause": str(hotkey_diagnostics.get("last_rebuild_cause", "") or ""),
+                }
+            }
+            if isinstance(hotkey_diagnostics, dict)
+            else {}
+        ),
     }
 
 
@@ -204,6 +224,7 @@ def export_diagnostics_bundle(
     max_crash_bytes: int = DEFAULT_CRASH_TAIL_BYTES,
     session_id: str | None = None,
     now: datetime | None = None,
+    hotkey_diagnostics: dict[str, Any] | None = None,
 ) -> DiagnosticsExportResult:
     """Create a redacted diagnostic ``.zip`` archive atomically at ``dest_path``."""
     target = Path(dest_path)
@@ -211,7 +232,12 @@ def export_diagnostics_bundle(
 
     api_key = str(_cfg_get(config, "llm.api_key", "") or "").strip()
     extra_secrets = (api_key,) if api_key else ()
-    summary = build_diagnostics_summary(config, session_id=session_id, now=now)
+    summary = build_diagnostics_summary(
+        config,
+        session_id=session_id,
+        now=now,
+        hotkey_diagnostics=hotkey_diagnostics,
+    )
     manifest: list[dict[str, Any]] = []
     log_entries: list[tuple[str, str]] = []
 

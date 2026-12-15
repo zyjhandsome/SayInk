@@ -31,8 +31,13 @@ def confirm_batch_delete(parent, count: int, live_count: int, *, title: str = ""
         destructive=True,
         informative_text=info,
     )
-    box.exec()
-    return box.clickedButton() == delete
+    from sayink.ui.prompts import retire_modal_dialog
+
+    try:
+        box.exec()
+        return box.clickedButton() == delete
+    finally:
+        retire_modal_dialog(box)
 
 
 def fit_action_button(button: QPushButton, *, pad: int = 28) -> None:

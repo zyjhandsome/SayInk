@@ -80,14 +80,20 @@ def _style_dialog(
     dialog: QDialog,
     *,
     primary_button: QPushButton | None = None,
+    cancel_button: QPushButton | None = None,
     danger_button: QPushButton | None = None,
 ) -> None:
+    from sayink.ui.theme import sync_window_dark_titlebar
+
     dialog.setStyleSheet(
         ss.WINDOW_CSS
         + f"""
         QDialog {{
             background: {tok.BG};
             color: {tok.TEXT};
+        }}
+        QDialogButtonBox {{
+            button-layout: 1;
         }}
         QListWidget, QPlainTextEdit {{
             background: {tok.SURFACE_PEARL};
@@ -118,14 +124,19 @@ def _style_dialog(
         }}
         """
     )
+    for button_box in dialog.findChildren(QDialogButtonBox):
+        button_box.setStyleSheet("QDialogButtonBox { button-layout: 1; }")
     for button in dialog.findChildren(QPushButton):
         if button is primary_button:
             button.setStyleSheet(ss.BTN_PRIMARY)
+        elif button is cancel_button:
+            button.setStyleSheet(ss.BTN_GHOST)
         elif button is danger_button:
             button.setStyleSheet(ss.BTN_DANGER_SM)
         else:
             button.setStyleSheet(ss.BTN_GHOST_SM)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
+    sync_window_dark_titlebar(dialog, getattr(tok, "ACTIVE_THEME", "light") == "dark")
 
 
 class TemplateEditorDialog(QDialog):
@@ -214,7 +225,11 @@ class TemplateEditorDialog(QDialog):
         self.reapply_theme()
 
     def reapply_theme(self) -> None:
-        _style_dialog(self, primary_button=self._save_btn)
+        _style_dialog(
+            self,
+            primary_button=self._save_btn,
+            cancel_button=self._cancel_btn,
+        )
 
     def _clear_error(self, *_args) -> None:
         if self._error.text():
@@ -345,6 +360,7 @@ class MinutesTemplatesDialog(QDialog):
         _style_dialog(
             self,
             primary_button=self._save_btn,
+            cancel_button=self._cancel_btn,
             danger_button=self._delete_btn,
         )
 
@@ -414,9 +430,14 @@ class MinutesTemplatesDialog(QDialog):
             for template in list_templates(self._custom)
             if template.id != editor.template_id and template.name.strip()
         }
-        if editor.exec() != QDialog.DialogCode.Accepted:
-            return
-        entry = editor.entry
+        from sayink.ui.prompts import retire_modal_dialog
+
+        try:
+            if editor.exec() != QDialog.DialogCode.Accepted:
+                return
+            entry = editor.entry
+        finally:
+            retire_modal_dialog(editor)
         keep_id = entry["id"] if new else self.selected_template_id
         self._custom = [t for t in self._custom if t.get("id") != entry["id"]]
         self._custom.append(entry)

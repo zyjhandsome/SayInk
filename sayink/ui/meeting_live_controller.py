@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import html
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from sayink.ui.meeting_host_protocol import MeetingWorkspaceHostProtocol
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QTextCursor
@@ -75,8 +78,8 @@ def _format_live_capabilities(caps: Any) -> tuple[str, str]:
 class MeetingLiveController:
     """Composed start-card, helper-model downloads, and live session controller."""
 
-    def __init__(self, host: Any) -> None:
-        self._host = host
+    def __init__(self, host: MeetingWorkspaceHostProtocol) -> None:
+        self._host: Any = host
         self._card_combos_touched = False
 
     def _on_card_combo_changed(self, _index: int = 0) -> None:
@@ -555,12 +558,16 @@ class MeetingLiveController:
             h._opt_loopback_hint.hide()
 
     def _sync_card_save_audio_hint(self) -> None:
+        from sayink.audio_recovery import normalize_meeting_audio_retention_days
+
         h = self._host
         if not hasattr(h, "_opt_save_audio_hint"):
             return
         save_on = bool(h._config.get("meeting.save_audio", True))
+        ret_days = normalize_meeting_audio_retention_days(h._config.get("meeting.audio_retention_days", 0))
+        ret_note = f"，保留 {ret_days} 天" if ret_days > 0 else "，长期保留"
         h._opt_save_audio_hint.setText(
-            "保存会议录音：已开启（支持会后回放与异常恢复，可在 设置 → 通用 更改）"
+            f"保存会议录音：已开启（支持会后回放与异常恢复{ret_note}，可在 设置 → 通用 更改）"
             if save_on
             else "保存会议录音：已关闭（仅保存文字稿，不留存本地录音，可在 设置 → 通用 开启）"
         )
@@ -1229,10 +1236,16 @@ class MeetingLiveController:
         back = box.addButton(back_label, QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(back)
         box.setEscapeButton(back)
+        from sayink.ui.prompts import retire_modal_dialog
+
         _style_dialog_box(box, danger_btn=end)
-        with _quiet_tooltips(h):
-            box.exec()
-        if box.clickedButton() == end:
+        try:
+            with _quiet_tooltips(h):
+                box.exec()
+            should_end = box.clickedButton() == end
+        finally:
+            retire_modal_dialog(box)
+        if should_end:
             h.end_requested.emit()
 
     def _confirm_skip_drain(self) -> None:
@@ -1249,10 +1262,16 @@ class MeetingLiveController:
         back = box.addButton("继续等待", mp.QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(back)
         box.setEscapeButton(back)
+        from sayink.ui.prompts import retire_modal_dialog
+
         _style_dialog_box(box, danger_btn=skip)
-        with _quiet_tooltips(h):
-            box.exec()
-        if box.clickedButton() == skip:
+        try:
+            with _quiet_tooltips(h):
+                box.exec()
+            should_skip = box.clickedButton() == skip
+        finally:
+            retire_modal_dialog(box)
+        if should_skip:
             h.skip_drain_requested.emit()
 
     def _sync_live_correction_controls(self, segments) -> int:
@@ -1361,8 +1380,13 @@ class MeetingLiveController:
             ),
             live=live,
         )
-        with _quiet_tooltips(h):
-            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        from sayink.ui.prompts import retire_modal_dialog
+
+        try:
+            with _quiet_tooltips(h):
+                accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            retire_modal_dialog(dialog)
         if accepted:
             self._show_speaker_result(record.id, seq, before, before_names, live=live)
 
@@ -1470,7 +1494,7 @@ __all__ = [
     "DEFAULT_SYSTEM_SILENT_MSG",
     "LIVE_REMOTE_SILENCE_SECONDS",
     "LIVE_REMOTE_SILENCE_THRESHOLD",
-    "MeetingLiveController",
     "_LANGUAGE_LABELS",
     "_SOURCE_LABELS",
+    "MeetingLiveController",
 ]

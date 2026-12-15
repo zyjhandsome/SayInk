@@ -13,7 +13,14 @@ from PyQt6.QtWidgets import (
 
 from sayink.asr_correction import apply_glossary_variants
 from sayink.atomic_io import atomic_write_text
-from sayink.audio_recovery import recordings, delete_recording, recovery_list_state
+from sayink.audio_recovery import (
+    INCOMPLETE_RETENTION_SECONDS,
+    MAX_RECOVERY_BYTES,
+    delete_recording,
+    normalize_meeting_audio_retention_days,
+    recordings,
+    recovery_list_state,
+)
 from sayink.audio_utils import TARGET_SAMPLE_RATE
 from sayink.speech_recognizer import (
     decode_asr_slice,
@@ -27,6 +34,20 @@ from sayink.ui.native_dialog import native_file_dialog
 from sayink.ui.prompts import confirm
 from sayink.ui.settings_components import ElidedComboBox, _qcolor
 from sayink.ui.theme import sync_window_dark_titlebar
+
+
+_ACTIVE_RECOVERY_WORKERS: set[QThread] = set()
+
+
+def _track_recovery_worker(worker: QThread) -> None:
+    if isinstance(worker, QThread):
+        _ACTIVE_RECOVERY_WORKERS.add(worker)
+
+        def _release(w: QThread = worker) -> None:
+            _ACTIVE_RECOVERY_WORKERS.discard(w)
+            w.deleteLater()
+
+        worker.finished.connect(_release)
 
 
 class RecoveryWorker(QThread):
@@ -49,8 +70,9 @@ class RecoveryWorker(QThread):
         recognizer_getter=None,
         min_offset_ms: int = 0,
         covered: tuple[tuple[int, int], ...] = (),
+        parent=None,
     ):
-        super().__init__()
+        super().__init__(parent)
         self.recording = recording
         self.target = target
         self.recognizer = recognizer
@@ -192,6 +214,7 @@ class AudioRecoveryDialog(QDialog):
         recognizer_getter=None,
         meeting_store=None,
         history_store=None,
+        config=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -199,6 +222,7 @@ class AudioRecoveryDialog(QDialog):
         font = QFont(tok.UI_FONT_FAMILY)
         font.setPixelSize(tok.TYPE_BODY)
         self.setFont(font)
+        self._config = config if config is not None else getattr(parent, "_config", None)
         self.root = root
         self.recognizer = recognizer
         self.vad = vad
@@ -221,11 +245,7 @@ class AudioRecoveryDialog(QDialog):
         layout.setContentsMargins(tok.SPACE_MD, tok.SPACE_MD, tok.SPACE_MD, tok.SPACE_MD)
         layout.setSpacing(10)
 
-        self._note_label = QLabel(
-            "录音仅保存在本机。已关联会议的录音会保留到你删除会议或在这里手动清理；"
-            "未完成的异常缓存仍按 7 天、总量 5 GB 自动清理。\n"
-            "可导出录音或重新识别。恢复文字显示在这里，可另存为文本。"
-        )
+        self._note_label = QLabel(self._build_retention_note_text())
         self._note_label.setWordWrap(True)
         layout.addWidget(self._note_label)
 
@@ -236,9 +256,7 @@ class AudioRecoveryDialog(QDialog):
         empty_banner_lay.setSpacing(2)
         self._empty_banner_title = QLabel("当前没有可恢复的本地录音缓存")
         self._empty_banner_title.setObjectName("recoveryEmptyBannerTitle")
-        self._empty_banner_desc = QLabel(
-            "设置里打开「保存会议录音」后，会议录音会保存在此，可导出或重新识别。单次转写和持续转写不保存录音。"
-        )
+        self._empty_banner_desc = QLabel(self._build_empty_banner_desc())
         self._empty_banner_desc.setObjectName("recoveryEmptyBannerDesc")
         self._empty_banner_desc.setWordWrap(True)
         empty_banner_lay.addWidget(self._empty_banner_title)
@@ -251,11 +269,11 @@ class AudioRecoveryDialog(QDialog):
         self._empty_list_hint = QLabel("暂无可恢复的录音记录")
         self._empty_list_hint.setObjectName("recoveryEmptyListHint")
         self._empty_list_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._empty_list_hint.setWordWrap(True)
+        self._empty_list_hint.setWordWrap(False)
         self._empty_list_hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         items_overlay = QVBoxLayout(self.items)
         items_overlay.setContentsMargins(16, 16, 16, 16)
-        items_overlay.addWidget(self._empty_list_hint, 1, Qt.AlignmentFlag.AlignCenter)
+        items_overlay.addWidget(self._empty_list_hint, 1)
         layout.addWidget(self.items, 1)
 
         track_row = QHBoxLayout()
@@ -338,6 +356,41 @@ class AudioRecoveryDialog(QDialog):
         self.reapply_theme()
         self._fit_to_available_screen()
         self._refresh()
+
+    def _meeting_save_audio_enabled(self) -> bool:
+        if self._config is None:
+            return True
+        getter = getattr(self._config, "get", None)
+        if callable(getter):
+            return bool(getter("meeting.save_audio", True))
+        return True
+
+    def _meeting_retention_days(self) -> int:
+        if self._config is None:
+            return 0
+        getter = getattr(self._config, "get", None)
+        if callable(getter):
+            return normalize_meeting_audio_retention_days(getter("meeting.audio_retention_days", 0))
+        return 0
+
+    def _build_retention_note_text(self) -> str:
+        retention_days = self._meeting_retention_days()
+        incomplete_days = max(1, INCOMPLETE_RETENTION_SECONDS // 86400)
+        max_gb = max(1, MAX_RECOVERY_BYTES // (1024**3))
+        if retention_days > 0:
+            linked_clause = f"已关联会议的本机录音按当前设置保留 {retention_days} 天（也可随会议删除或手动清理）"
+        else:
+            linked_clause = "已关联会议的本机录音默认长期保留（随会议删除或在这里手动清理）"
+        return (
+            f"录音仅保存在本机。{linked_clause}；"
+            f"未完成的异常录音缓存保留 {incomplete_days} 天（超过 24 小时后纳入 {max_gb} GB 容量上限自动淘汰）。\n"
+            "可导出 WAV、重新识别或补回原会议，恢复文字可另存为文本。"
+        )
+
+    def _build_empty_banner_desc(self) -> str:
+        if self._meeting_save_audio_enabled():
+            return "「保存会议录音」已开启；会议录音或异常中断的缓存产生后会显示在这里。单次转写和持续转写不保存录音。"
+        return "当前已在通用设置中关闭「保存会议录音」；开启后会议录音才会保存在本机。单次转写和持续转写不保存录音。"
 
     def _fit_to_available_screen(self) -> None:
         screen = self.screen() or QApplication.primaryScreen()
@@ -507,6 +560,8 @@ class AudioRecoveryDialog(QDialog):
             suffix = f" · 原会议：{matched.display_title}" if matched is not None else ""
             self.items.addItem(f"{stamp} · {item.seconds / 60:.1f} 分钟 · {state}{suffix}")
         has_recordings = bool(self.recordings)
+        self._note_label.setText(self._build_retention_note_text())
+        self._empty_banner_desc.setText(self._build_empty_banner_desc())
         self._empty_banner.setVisible(not has_recordings)
         self._empty_list_hint.setVisible(not has_recordings)
         if has_recordings:
@@ -517,7 +572,7 @@ class AudioRecoveryDialog(QDialog):
                 self.status.setText("")
         else:
             self.track.clear()
-            self.status.setText("没有录音缓存。会议录音在设置里打开「保存会议录音」后才会留下。")
+            self.status.setText("")
         self._set_busy(False)
 
     def _update_tracks(self, row):
@@ -566,16 +621,41 @@ class AudioRecoveryDialog(QDialog):
         self._decoded_segments.append((int(offset_ms), int(duration_ms), str(text)))
 
     def _start(self, worker):
+        from PyQt6 import sip
+        import weakref
+
         self.worker = worker
+        _track_recovery_worker(worker)
         self._worker_failed = False
         self._set_busy(True)
         self.status.setText("正在本机处理…")
-        worker.text_ready.connect(self.output.appendPlainText)
+        self_ref = weakref.ref(self)
+        worker.text_ready.connect(
+            lambda txt: self_ref().output.appendPlainText(txt)
+            if (self_ref() is not None and not sip.isdeleted(self_ref()))
+            else None
+        )
         if hasattr(worker, "segment_ready"):
-            worker.segment_ready.connect(self._on_segment_ready)
-        worker.progress.connect(self._on_progress)
-        worker.failed.connect(self._on_failed)
-        worker.finished.connect(self._finished)
+            worker.segment_ready.connect(
+                lambda off, dur, txt: self_ref()._on_segment_ready(off, dur, txt)
+                if (self_ref() is not None and not sip.isdeleted(self_ref()))
+                else None
+            )
+        worker.progress.connect(
+            lambda done, tot: self_ref()._on_progress(done, tot)
+            if (self_ref() is not None and not sip.isdeleted(self_ref()))
+            else None
+        )
+        worker.failed.connect(
+            lambda msg: self_ref()._on_failed(msg)
+            if (self_ref() is not None and not sip.isdeleted(self_ref()))
+            else None
+        )
+        worker.finished.connect(
+            lambda: self_ref()._finished()
+            if (self_ref() is not None and not sip.isdeleted(self_ref()))
+            else None
+        )
         worker.start()
 
     def _finished(self):
@@ -588,7 +668,7 @@ class AudioRecoveryDialog(QDialog):
             self.status.setText("处理完成" if not cancelled else "已停止，已有恢复文字保留")
         self._set_busy(False)
         self.worker = None
-        if worker is not None:
+        if worker is not None and not isinstance(worker, QThread) and hasattr(worker, "deleteLater"):
             worker.deleteLater()
         if cancelled:
             self._decoded_partial = True

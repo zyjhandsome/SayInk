@@ -254,6 +254,11 @@ class HotKeyManager(QObject):
         self._power_resume_pending = False
         self._power_filter = None
         self._session_hwnds: set[int] = set()
+        self._hook_error_count = 0
+        self._last_hook_error = ""
+        self._hook_rebuild_count = 0
+        self._last_rebuild_cause = ""
+        self._last_hook_log_mono = 0.0
         self._hold_pending = False
         self._hold_kind = "dictate"
         self._hold_activated = False
@@ -278,6 +283,36 @@ class HotKeyManager(QObject):
             return
         formatted = message % args if args else message
         self._hook_log.emit(level, formatted)
+
+    def _record_hook_error(self, context: str, exc: BaseException, *, log_debug: bool = True) -> None:
+        """Record hook/filter exceptions without throwing across low-level OS callbacks."""
+        summary = f"{context}: {type(exc).__name__}: {exc}".strip()
+        self._hook_error_count = int(getattr(self, "_hook_error_count", 0)) + 1
+        self._last_hook_error = summary[:300]
+        if not log_debug:
+            return
+        now = time.monotonic()
+        if now - float(getattr(self, "_last_hook_log_mono", 0.0)) >= 30.0:
+            self._last_hook_log_mono = now
+            self._defer_hook_log(
+                logging.DEBUG,
+                "快捷键钩子可恢复异常 (#%d) %s",
+                self._hook_error_count,
+                self._last_hook_error,
+            )
+
+    def diagnostics_snapshot(self) -> dict[str, object]:
+        """Thread-safe health and error counter snapshot for diagnostics export."""
+        listener = getattr(self, "_listener", None)
+        alive_fn = getattr(listener, "is_alive", None) if listener is not None else None
+        return {
+            "listener_alive": bool(callable(alive_fn) and alive_fn()),
+            "stopped": bool(getattr(self, "_stopped", False)),
+            "hook_error_count": int(getattr(self, "_hook_error_count", 0)),
+            "last_hook_error": str(getattr(self, "_last_hook_error", "") or ""),
+            "hook_rebuild_count": int(getattr(self, "_hook_rebuild_count", 0)),
+            "last_rebuild_cause": str(getattr(self, "_last_rebuild_cause", "") or ""),
+        }
 
     def _rebuild_suppress_plan(self) -> None:
         """Caller holds ``self._lock`` or is still in __init__."""
@@ -392,7 +427,8 @@ class HotKeyManager(QObject):
             self._keybd_event(vk, _KEYEVENTF_KEYUP)
             if press_shift:
                 self._keybd_event(shift_vk, _KEYEVENTF_KEYUP)
-        except Exception:
+        except Exception as exc:
+            self._record_hook_error("replay_swallowed_tap", exc, log_debug=False)
             self._defer_hook_log(
                 logging.ERROR,
                 "补发被吞掉的按键失败\n%s",
@@ -491,7 +527,8 @@ class HotKeyManager(QObject):
                     self._replay_swallowed_tap(vk)
             else:
                 return True
-        except Exception:
+        except Exception as exc:
+            self._record_hook_error("win32_event_filter", exc, log_debug=False)
             self._defer_hook_log(
                 logging.ERROR,
                 "快捷键过滤失败，按键照常传给前台应用\n%s",
@@ -525,15 +562,16 @@ class HotKeyManager(QObject):
                                     mgr_ref.session_lock_changed.emit(True)
                                 elif event == _WTS_SESSION_UNLOCK:
                                     mgr_ref.session_lock_changed.emit(False)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        mgr_ref._record_hook_error("power_resume_filter", exc)
                     return False, 0
 
             filt = _PowerResumeFilter()
             app.installNativeEventFilter(filt)
             self._power_filter = filt
             self.register_session_notifications()
-        except Exception:
+        except Exception as exc:
+            self._record_hook_error("install_power_filter", exc)
             self._power_filter = None
 
     def register_session_notifications(self) -> None:
@@ -648,8 +686,8 @@ class HotKeyManager(QObject):
             try:
                 old.stop()
                 old.join(timeout=1.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                self._record_hook_error("restart_listener_join", exc)
         with self._lock:
             self._pressed_keys.clear()
             self._suppressed_vks.clear()
@@ -688,6 +726,8 @@ class HotKeyManager(QObject):
         started = time.monotonic()
         if cause != "listener_dead":
             self._poll_recording_keys_held()
+        self._hook_rebuild_count = int(getattr(self, "_hook_rebuild_count", 0)) + 1
+        self._last_rebuild_cause = cause
         self._restart_listener()
         elapsed_ms = (time.monotonic() - started) * 1000.0
         if cause == "listener_dead":
@@ -782,6 +822,7 @@ class HotKeyManager(QObject):
         try:
             self._listener.start()
         except Exception as e:
+            self._record_hook_error("listener_start", e, log_debug=False)
             log.error("全局快捷键监听启动失败: %s", e)
             self._listener = None
             self.listener_status.emit(False, f"快捷键监听启动失败: {e}")

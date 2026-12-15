@@ -1675,7 +1675,7 @@ class TextPaster:
             hwnd,
             resolved_app,
             has_target,
-            resolved_baseline,
+            _resolved_baseline,
             skip_detail,
             checked_uipi,
         ) = self._resolve_initial_paste_target(

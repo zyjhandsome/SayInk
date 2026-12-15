@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QDialog, QWidget
+
+from sayink.meeting_store import MeetingRecord, MergeScope
+from sayink.minutes_prompts import list_templates
+from sayink.ui.meeting_dialogs import _quiet_tooltips
+from sayink.ui.meeting_host_protocol import PAGE_BROWSE, PAGE_LIVE, PAGE_START
+from sayink.ui.meeting_views import _format_dt
 
 
 class MeetingPageDelegates:
@@ -57,8 +67,6 @@ class MeetingPageDelegates:
         self._sync_live_return_banner()
 
     def _sync_live_return_banner(self) -> None:
-        from sayink.ui.meeting_page import PAGE_BROWSE
-
         button = getattr(self, "_return_live_btn", None)
         if button is None:
             return
@@ -66,8 +74,6 @@ class MeetingPageDelegates:
         button.setVisible(show)
 
     def _return_to_live_meeting(self) -> None:
-        from sayink.ui.meeting_page import PAGE_LIVE
-
         if not getattr(self._ctrl, "is_active", False):
             self._sync_live_return_banner()
             return
@@ -91,7 +97,7 @@ class MeetingPageDelegates:
         title: str = "恢复上一版",
         prompt: str = "放弃当前编辑并恢复上一版？",
     ) -> bool:
-        from sayink.ui.prompts import confirm_box
+        from sayink.ui.prompts import confirm_box, retire_modal_dialog
 
         box, accept = confirm_box(
             self,
@@ -102,8 +108,12 @@ class MeetingPageDelegates:
             destructive=True,
             informative_text="当前编辑框里还没保存的修改会被丢掉。",
         )
-        box.exec()
-        if box.clickedButton() is not accept:
+        try:
+            box.exec()
+            confirmed = box.clickedButton() is accept
+        finally:
+            retire_modal_dialog(box)
+        if not confirmed:
             return False
         self._editing_notes = False
         self._notes_edit.hide()
@@ -121,31 +131,44 @@ class MeetingPageDelegates:
         self.start_requested.emit(MeetingOptions.from_config(self._config))
 
     def _ask_remote_minutes(self, template_id: str, *, batch: bool) -> tuple[bool, bool | None]:
-        """Confirm a remote minutes host and remember whether notes may be sent."""
-        from sayink.meeting_session import minutes_remote_origin
+        """Confirm a remote minutes host and scope, remembering per-origin consent."""
+        from sayink.meeting_session import (
+            REMOTE_SCOPE_MINUTES,
+            REMOTE_SCOPE_MINUTES_NOTES,
+            REMOTE_SCOPE_REFINE,
+            confirmed_remote_scope_for_origin,
+            minutes_remote_origin,
+        )
         from sayink.ui.meeting_workspace_chrome import confirm_remote_ai_consent
 
         origin = minutes_remote_origin(self._config)
         refinement = self._is_refinement(template_id)
         if not origin:
             return True, None
-        needs_host = bool(self._ctrl.remote_host_needing_confirmation())
-        needs_choice = (not refinement) and (not bool(self._config.get("meeting.notes_choice_made", False)))
-        if needs_host or needs_choice:
+        scope = confirmed_remote_scope_for_origin(self._config, origin)
+        needs_host = bool(self._ctrl.remote_host_needing_confirmation(template_id=template_id))
+        send_notes_pref = bool(self._config.get("meeting.send_user_notes", True))
+        needs_scope_upgrade = not refinement and scope == REMOTE_SCOPE_MINUTES and send_notes_pref
+        if needs_host or needs_scope_upgrade:
             ok, include_notes = confirm_remote_ai_consent(
                 self, origin, is_refinement=refinement, batch=batch,
             )
             if not ok:
                 return False, None
-            if needs_host:
-                self._ctrl.confirm_remote_host(origin)
+            new_scope = (
+                REMOTE_SCOPE_REFINE
+                if refinement
+                else (REMOTE_SCOPE_MINUTES_NOTES if include_notes else REMOTE_SCOPE_MINUTES)
+            )
+            self._ctrl.confirm_remote_host(origin, scope=new_scope)
             if include_notes is not None:
                 self._config.set("meeting.send_user_notes", bool(include_notes))
                 self._config.set("meeting.notes_choice_made", True)
             return True, include_notes
         if refinement:
             return True, None
-        return True, bool(self._config.get("meeting.send_user_notes", True))
+        effective_notes = send_notes_pref and scope == REMOTE_SCOPE_MINUTES_NOTES
+        return True, effective_notes
 
     def _remember_title_for_notes(self, meeting_id: str, record) -> None:
         pending = getattr(self, "_note_title_from", None)
@@ -371,4 +394,404 @@ class MeetingPageDelegates:
         if not self._handle_import_drag(event, dropping=True):
             super().dropEvent(event)
 
+    def _build_start_card(self) -> QWidget:
+        return self._live_ui.build_start_card()
 
+    def _build_live(self) -> QWidget:
+        return self._live_ui.build_live()
+
+    def show_start_card(self, *, reset: bool = False) -> None:
+        self._live_ui.show_start_card(reset=reset)
+
+    def reset_start_card(self) -> None:
+        self._live_ui.reset_start_card()
+
+    def current_view_mode(self) -> str:
+        return {PAGE_START: "start", PAGE_LIVE: "live"}.get(self._stack.currentIndex(), "browse")
+
+    def is_on_start_card(self) -> bool:
+        return self._stack.currentIndex() == PAGE_START
+
+    def start_card_values(self):
+        return self._live_ui.options_from_card()
+
+    def set_start_card_fields(self, **kwargs) -> None:
+        from sayink.ui import meeting_workspace_chrome as mwc
+        mwc.set_start_card_fields_ui(self, **kwargs)
+
+    def retry_unsaved_segments(self, meeting_id: str | None = None) -> tuple[bool, str]:
+        from sayink.ui import meeting_workspace_chrome as mwc
+        return mwc.retry_unsaved_segments_ui(self, meeting_id)
+
+    def select_meetings_for_batch(self, meeting_ids: list[str] | tuple[str, ...]) -> None:
+        from sayink.ui import meeting_workspace_chrome as mwc
+        mwc.select_meetings_for_batch_ui(self, meeting_ids)
+
+    def ui_state_snapshot(self) -> dict[str, object]:
+        from sayink.ui import meeting_workspace_chrome as mwc
+        return mwc.page_ui_snapshot(self)
+
+    def trigger_export(self, scope: str = "all") -> None:
+        self._export(scope=scope)
+
+    def cancel_downloads(self) -> None:
+        self._aux_dl.cancel()
+
+    @property
+    def running_workers(self):
+        return self._aux_dl.running_workers
+
+    def set_lane_levels(self, mic_level: float = 0.0, system_level: float = 0.0) -> None:
+        self._live_ui.set_lane_levels(mic_level, system_level)
+
+    def show_system_silent_warning(self, message: str = "") -> None:
+        self._live_ui.show_system_silent_warning(message)
+
+    def clear_system_silent_warning(self) -> None:
+        self._live_ui.clear_system_silent_warning()
+
+    def flush_pending_user_notes(self) -> bool:
+        return self._live_ui.flush_pending_user_notes()
+
+    def _follow_model_label(self) -> str:
+        return self._live_ui.follow_model_label()
+
+    def _update_card_notes(self) -> None:
+        self._live_ui.update_card_notes()
+
+    def _download_aux_models(self) -> None:
+        self._live_ui.download_aux_models()
+
+    # Delivery and speaker operations keep the same slots for Qt and external callers.
+
+    def _toggle_edit(self) -> None:
+        self._speaker_ui.toggle_edit()
+
+    def _confirm_stale_minutes_delivery(self, *, copying: bool) -> bool:
+        return self._speaker_ui.confirm_stale_minutes_delivery(copying=copying)
+
+    def _regenerate_stale_batch(self, titles: dict[str, str]) -> None:
+        self._speaker_ui.regenerate_stale_batch(titles)
+
+    def _confirm_stale_batch_delivery(self, meeting_ids) -> bool:
+        return self._speaker_ui.confirm_stale_batch_delivery(meeting_ids)
+
+    def _outgoing_notes_text(self) -> str:
+        return self._speaker_ui.outgoing_notes_text()
+
+    def _copy_notes(self) -> None:
+        self._speaker_ui.copy_notes()
+
+    def _copy_current(self) -> None:
+        self._speaker_ui.copy_current()
+
+    def _copy_transcript(self) -> None:
+        self._speaker_ui.copy_transcript()
+
+    def _markdown_for_export_scope(
+        self,
+        record: MeetingRecord,
+        scope: str,
+        *,
+        include_user_notes: bool | None = None,
+    ) -> str:
+        return self._speaker_ui.markdown_for_export_scope(record, scope, include_user_notes=include_user_notes)
+
+    def _docx_metadata_rows(self, record: MeetingRecord) -> list[tuple[str, str]]:
+        return self._speaker_ui.docx_metadata_rows(record)
+
+    def export_meeting_to_path(
+        self,
+        meeting_id: str,
+        path: str | Path,
+        *,
+        scope: str = "all",
+        include_user_notes: bool | None = None,
+    ) -> bool:
+        return self._speaker_ui.export_meeting_to_path(meeting_id, path, scope=scope, include_user_notes=include_user_notes)
+
+    def _export(self, scope: str = "all") -> None:
+        self._speaker_ui.export(scope)
+
+    def invalidate_local_audio_caches(self) -> None:
+        self._speaker_ui.invalidate_local_audio_caches()
+
+    def _clear_meeting_audio(self) -> None:
+        self._speaker_ui.clear_meeting_audio()
+
+    def _delete(self) -> None:
+        self._speaker_ui.delete()
+
+    def _on_transcript_link(self, url) -> None:
+        self._speaker_ui.on_transcript_link(url)
+
+    def _undo_merge(self) -> None:
+        self._speaker_ui.undo_merge()
+
+    def _undo_split(self) -> None:
+        self._speaker_ui.undo_split()
+
+    def _prompt_segment_text(self, seq: int, *, details: bool = False, meeting_id: str | None = None) -> None:
+        self._speaker_ui.prompt_segment_text(seq, details=details, meeting_id=meeting_id)
+
+    def _toggle_speaker_correction(self, enabled: bool) -> None:
+        self._speaker_ui.toggle_speaker_correction(enabled)
+
+    def _prompt_segment_speaker(self, seq: int, *, meeting_id: str | None = None) -> None:
+        self._speaker_ui.prompt_segment_speaker(seq, meeting_id=meeting_id)
+
+    def _remember_speaker_undo(self, meeting_id: str, seq: int, before: tuple) -> None:
+        self._speaker_ui.remember_speaker_undo(meeting_id, seq, before)
+
+    def _undo_speaker_correction(self) -> None:
+        self._speaker_ui.undo_speaker_correction()
+
+    def _prompt_rename_speaker(self, speaker_id: int, *, meeting_id: str | None = None) -> None:
+        self._speaker_ui.prompt_rename_speaker(speaker_id, meeting_id=meeting_id)
+
+    def _confirm_speaker_merge(
+        self, speaker_id: int, name: str, *, meeting_id: str, scope: MergeScope,
+    ) -> str:
+        return self._speaker_ui.confirm_speaker_merge(speaker_id, name, meeting_id=meeting_id, scope=scope)
+
+    def _rename_speaker(
+        self,
+        speaker_id: int,
+        name: str,
+        *,
+        meeting_id: str | None = None,
+        confirm_duplicate: bool = False,
+    ) -> bool:
+        return self._speaker_ui.rename_speaker(speaker_id, name, meeting_id=meeting_id, confirm_duplicate=confirm_duplicate)
+
+    def _speaker_edit_status(self, meeting_id: str, text: str, *, transient: bool = False) -> None:
+        self._speaker_ui.speaker_edit_status(meeting_id, text, transient=transient)
+
+    def _populate_live_speaker_menu(self) -> None:
+        self._speaker_ui.populate_live_speaker_menu()
+
+    def _toggle_live_speaker_correction(self, enabled: bool) -> None:
+        self._speaker_ui.toggle_live_speaker_correction(enabled)
+
+    def _on_live_transcript_link(self, url) -> None:
+        self._speaker_ui.on_live_transcript_link(url)
+
+    def _custom_templates(self) -> list[dict]:
+        custom = self._config.get("meeting.custom_templates", []) or []
+        return [t for t in custom if isinstance(t, dict)]
+
+    def _reload_templates(self) -> None:
+        from sayink.ui.minutes_templates import populate_template_combo
+
+        selected = self._template_combo.currentData() or self._config.get("meeting.template_id", "general")
+        snapshot = (copy.deepcopy(self._custom_templates()), selected)
+        if (
+            self._template_combo.count() > 0
+            and bool(self._template_menu.actions())
+            and snapshot == self._templates_snapshot
+        ):
+            return
+        populate_template_combo(self._template_combo, self._config, self._template_combo.currentData())
+        if hasattr(self, "_batch_template_combo"):
+            batch_cur = self._batch_template_combo.currentData() or self._config.get("meeting.template_id", "general")
+            populate_template_combo(self._batch_template_combo, self._config, batch_cur)
+        self._rebuild_template_menu()
+        self._templates_snapshot = (
+            copy.deepcopy(self._custom_templates()),
+            self._template_combo.currentData() or self._config.get("meeting.template_id", "general"),
+        )
+
+    def _rebuild_template_menu(self) -> None:
+        menu = self._template_menu
+        menu.clear()
+        current = self._template_combo.currentData()
+        for index in range(self._template_combo.count()):
+            action = menu.addAction(self._template_combo.itemText(index))
+            action.setCheckable(True)
+            action.setChecked(self._template_combo.itemData(index) == current)
+            tip = self._template_combo.itemData(index, Qt.ItemDataRole.ToolTipRole)
+            if tip:
+                action.setToolTip(str(tip))
+            action.triggered.connect(lambda _checked=False, idx=index: self._select_template(idx))
+        menu.addSeparator()
+        manage = menu.addAction("管理模板")
+        manage.triggered.connect(self._manage_templates)
+        self._sync_template_menu_tip()
+
+    def _sync_template_menu(self) -> None:
+        if not hasattr(self, "_template_menu"):
+            return
+        names = [self._template_combo.itemText(i) for i in range(self._template_combo.count())]
+        actions = [action for action in self._template_menu.actions() if not action.isSeparator() and action.text() != "管理模板"]
+        if [action.text() for action in actions] != names:
+            self._rebuild_template_menu()
+            return
+        current = self._template_combo.currentData()
+        for index, action in enumerate(actions):
+            action.setChecked(self._template_combo.itemData(index) == current)
+        self._sync_template_menu_tip()
+
+    def _sync_template_menu_tip(self) -> None:
+        self._apply_template_menu_label()
+
+    def _template_menu_labels(self) -> list[str]:
+        text = self._template_combo.currentText().strip()
+        if not text:
+            return ["模板"]
+        short = text if len(text) <= 8 else text[:7] + "…"
+        labels = [f"模板 · {short}", short, "模板"]
+        unique: list[str] = []
+        for label in labels:
+            if label not in unique:
+                unique.append(label)
+        return unique
+
+    def _apply_template_menu_label(self) -> None:
+        """Show the current template on the collapsed button without wrapping the action row."""
+        btn = self._template_menu_btn
+        text = self._template_combo.currentText().strip()
+        btn.setToolTip(f"当前模板：{text}" if text else "选择纪要模板")
+        labels = self._template_menu_labels()
+        bar = getattr(self, "_notes_bar", None)
+        width = bar.width() if bar is not None else 0
+        actions = []
+        if bar is not None:
+            actions = [
+                widget
+                for widget in (self._generate_btn, self._edit_btn, self._cancel_notes_edit_btn, self._copy_btn)
+                if not widget.isHidden()
+            ]
+        if bar is None or width <= 0 or btn.isHidden() or not actions:
+            chosen = labels[0]
+        else:
+            gap = bar._spacing
+            avail = width - bar._span(actions) - gap
+            chosen = labels[-1]
+            previous = btn.text()
+            for label in labels:
+                btn.setText(label)
+                if btn.sizeHint().width() <= avail:
+                    chosen = label
+                    break
+            if btn.text() != previous and previous:
+                btn.setText(previous)
+        if btn.text() != chosen:
+            btn.setText(chosen)
+
+    def _select_template(self, index: int) -> None:
+        if self._template_combo.currentIndex() != index:
+            self._template_combo.setCurrentIndex(index)
+        else:
+            self._sync_template_menu()
+
+    def _fit_template_cluster(self) -> None:
+        """Keep post-meeting actions on one row when the window is narrow.
+
+        The label, combo and 管理模板 stay inline when they fit. Otherwise they
+        collapse into the 模板 menu so the notes body does not lose a row.
+        """
+        if self._fitting_templates or not hasattr(self, "_notes_bar"):
+            return
+        bar = self._notes_bar
+        width = bar.width()
+        if width <= 0:
+            return
+        full = (self._template_label, self._template_combo, self._manage_templates_btn)
+        actions = [
+            widget
+            for widget in (self._generate_btn, self._edit_btn, self._cancel_notes_edit_btn, self._copy_btn)
+            if not widget.isHidden()
+        ]
+        gap = bar._spacing if actions else 0
+        compact = bar._span(list(full)) + gap + bar._span(actions) > width
+        if compact == self._template_menu_btn.isVisible() and all(widget.isVisible() != compact for widget in full):
+            self._apply_template_menu_label()
+            return
+        self._fitting_templates = True
+        try:
+            for widget in full:
+                widget.setVisible(not compact)
+            self._template_menu_btn.setVisible(compact)
+            self._apply_template_menu_label()
+        finally:
+            self._fitting_templates = False
+
+    def _manage_templates(self) -> None:
+        from sayink.ui.minutes_templates import MinutesTemplatesDialog
+        from sayink.ui.prompts import retire_modal_dialog
+
+        dialog = MinutesTemplatesDialog(self._config, self._template_combo.currentData(), self)
+        try:
+            with _quiet_tooltips(self):
+                accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            selected_tid = dialog.selected_template_id
+        finally:
+            retire_modal_dialog(dialog)
+        if accepted:
+            self._reload_templates()
+            chosen = self._template_combo.findData(selected_tid)
+            if chosen < 0:
+                chosen = self._template_combo.findData(
+                    str(self._config.get("meeting.template_id", "general") or "general")
+                )
+            if chosen < 0 and self._template_combo.count():
+                chosen = 0
+            if chosen >= 0:
+                self._template_combo.setCurrentIndex(chosen)
+            self._on_template_changed(self._template_combo.currentIndex())
+
+    def _rebuild_versions_menu(self) -> None:
+        menu = getattr(self, "_versions_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        if not self._detail_id or self._ctrl.generating_for == self._detail_id:
+            empty = menu.addAction("暂无已保存版本")
+            empty.setEnabled(False)
+            return
+        list_fn = getattr(self._store, "list_note_versions", None)
+        versions = list_fn(self._detail_id) if callable(list_fn) else []
+        if not versions:
+            empty = menu.addAction("暂无已保存版本")
+            empty.setEnabled(False)
+            return
+        current_notes = self._store.get_notes(self._detail_id)
+        cur_md = (current_notes.markdown if current_notes is not None else "") or ""
+        cur_tpl = (current_notes.template_id if current_notes is not None else "") or ""
+        templates_by_id = {t.id: t.name for t in list_templates(self._custom_templates())}
+        active_marked = False
+        for ver in versions:
+            kind_label = "精整正文" if ver.artifact_kind == "refine" else "纪要"
+            tpl_name = templates_by_id.get(ver.template_id, ver.template_id or ("手写" if ver.user_edited else kind_label))
+            stamp = _format_dt(ver.generated_at) if ver.generated_at else ""
+            src_tag = "手动修改" if ver.user_edited else "AI 生成"
+            is_current = (not active_marked) and ver.markdown == cur_md and ver.template_id == cur_tpl
+            if is_current:
+                active_marked = True
+            label = f"[{kind_label}] {tpl_name} · {src_tag}"
+            if stamp:
+                label += f" ({stamp})"
+            if is_current:
+                label += " · 当前"
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(is_current)
+            act.triggered.connect(lambda _checked=False, vid=ver.id: self._switch_to_note_version(vid))
+
+    def _switch_to_note_version(self, version_id: int) -> None:
+        if not self._detail_id or self._ctrl.generating_for == self._detail_id:
+            return
+        if self._editing_notes and not self._abandon_open_notes_edit(
+            title="切换历史成果版本",
+            prompt="放弃当前编辑并切换到所选版本？",
+        ):
+            return
+        self._drafts.pop_pending_template(self._detail_id)
+        activate_fn = getattr(self._ctrl, "activate_note_version", None)
+        ok = bool(activate_fn(self._detail_id, int(version_id))) if callable(activate_fn) else False
+        self._switch_tab(0)
+        self._render_detail()
+        if not ok:
+            self._set_status("未能切换到所选版本，当前内容保持不变。", tone="error")
+            return
+        self._set_status(f"已切换到所选{self._result_label()}版本。")

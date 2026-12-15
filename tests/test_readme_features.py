@@ -789,6 +789,10 @@ class TestReadmeMeetingNotes:
         assert "取消后已识别的部分会保留" in text
         assert "全选只作用于已经加载出来的会议" in text
         assert "无法撤销" in text and "8 秒撤销" in text
+        assert "录音保留期限" in text and "仅删除本场录音" in text and "清理已保存录音" in text
+        assert "向远端模型发送『我的笔记』" in text and "建议姓名待确认" in text
+        assert "只发文字稿，不发音频" not in text
+        assert "纪要只发文字稿且远程端点首次需确认" not in text
 
     def test_readme_says_dictation_shares_the_meeting_stack(self):
         """持续转写 reuses the meeting speaker / VAD / glossary stack

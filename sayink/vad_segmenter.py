@@ -107,6 +107,7 @@ QUIET_BOOST_MIN_FLOOR_SCALE = 0.1
 QUIET_FLOOR_WINDOW_SEC = 2.5
 QUIET_TRUST_SEC = 0.6
 QUIET_ACTIVE_LEVEL = 0.15
+QUIET_SPEECH_MEMORY_HALF_LIFE_SEC = 15.0
 _DIGITAL_ZERO_RMS = 1e-5
 
 
@@ -528,8 +529,10 @@ class SpeechSegmenter:
                     self._speech_rms_ema = rms
                 else:
                     self._speech_rms_ema += 0.25 * (rms - self._speech_rms_ema)
-        if not raw_loud and self._speech_rms_ema is not None:
-            self._speech_rms_ema = max(rms, self._speech_rms_ema * 0.94)
+        if not raw_loud and not self._in_speech and self._speech_rms_ema is not None:
+            half_life_samples = max(1.0, self._rate * QUIET_SPEECH_MEMORY_HALF_LIFE_SEC)
+            decay = 0.5 ** (max(0, int(block_size)) / half_life_samples)
+            self._speech_rms_ema = max(rms, self._speech_rms_ema * decay)
 
         if isinstance(self._gate, EnergyGate) or self._quiet_boost is False:
             self._quiet_level = 0.0

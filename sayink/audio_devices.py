@@ -441,15 +441,13 @@ def preferred_windows_loopback_names(active_mic_name: str = "") -> list[str]:
     #    with eCommunications), Windows suspends A2DP Stereo during mic capture so HFP eCommunications
     #    is the active call output even before remote speech begins.
     if ep.communications_name and ep.communications_name != ep.console_name:
-        if active_mic_name and (
+        if (active_mic_name and (
             _is_bluetooth_comm_name(active_mic_name)
             and (
                 _is_bluetooth_comm_name(ep.communications_name)
                 or _share_bluetooth_unit(active_mic_name, ep.communications_name)
             )
-        ):
-            _add(ep.communications_name)
-        elif (
+        )) or (
             _is_bluetooth_comm_name(ep.communications_name)
             and ep.console_peak <= 1e-4
             and _share_bluetooth_unit(ep.console_name, ep.communications_name)

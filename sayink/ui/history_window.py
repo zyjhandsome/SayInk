@@ -627,7 +627,12 @@ def confirm_polish_while_disabled(parent) -> bool:
     if cancel is not None:
         cancel.setText("取消")
     style_message_box(box, primary=ok)
-    return box.exec() == QMessageBox.StandardButton.Ok
+    from sayink.ui.prompts import retire_modal_dialog
+
+    try:
+        return box.exec() == QMessageBox.StandardButton.Ok
+    finally:
+        retire_modal_dialog(box)
 
 
 class HistoryWindow(QWidget):
@@ -953,24 +958,28 @@ class HistoryWindow(QWidget):
                 for s in ordered_merge:
                     combined.extend(self._store.get_session_segments(s.session_id))
                 combined.sort(key=lambda seg: (seg.created_at, seg.seq))
-                return [
-                    SegmentRecord(
-                        session_id,
-                        idx,
-                        seg.created_at,
-                        seg.raw_text,
-                        seg.polished_text,
-                        seg.source,
-                        seg.duration_ms,
-                        seg.target_app,
-                        seg.trigger_mode,
-                        seg.model,
-                        seg.speaker_id,
-                        seg.speaker_route,
-                        seg.captured_at,
+                speaker_map: dict[tuple[str, int], int] = {}
+                next_sid = 1
+                merged_segments: list[SegmentRecord] = []
+                for idx, seg in enumerate(combined):
+                    old_sid = int(seg.speaker_id or 0)
+                    if old_sid > 0:
+                        key = (seg.session_id, old_sid)
+                        if key not in speaker_map:
+                            speaker_map[key] = next_sid
+                            next_sid += 1
+                        new_sid = speaker_map[key]
+                    else:
+                        new_sid = 0
+                    merged_segments.append(
+                        replace(
+                            seg,
+                            session_id=session_id,
+                            seq=idx,
+                            speaker_id=new_sid,
+                        )
                     )
-                    for idx, seg in enumerate(combined)
-                ]
+                return merged_segments
         return self._store.get_session_segments(session_id)
 
     def _current_selection_has_polished(self) -> bool:
@@ -1366,6 +1375,23 @@ class HistoryWindow(QWidget):
         self._compact_showing_detail = False
         self._apply_compact_pane_visibility()
 
+    def keyPressEvent(self, event) -> None:
+        is_back_key = event.key() == Qt.Key.Key_Escape or (
+            event.modifiers() == Qt.KeyboardModifier.AltModifier
+            and event.key() == Qt.Key.Key_Left
+        )
+        if (
+            is_back_key
+            and self.is_compact_single_pane
+            and bool(getattr(self, "_compact_showing_detail", False))
+            and not self._selection_mode
+        ):
+            self.show_compact_list()
+            self._session_list.setFocus()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def show_compact_detail(self) -> None:
         """Open the selected session detail pane in compact narrow mode."""
         if not self.is_compact_single_pane:
@@ -1634,6 +1660,8 @@ class HistoryWindow(QWidget):
             target_id = ordered_merge[0].session_id
             merge_ids = {s.session_id for s in ordered_merge}
             total_segs = sum(s.segment_count for s in ordered_merge)
+            merged_segs = self._get_session_segments_effective(target_id)
+            merged_sids = {int(seg.speaker_id) for seg in merged_segs if int(seg.speaker_id or 0) > 0}
             merged_summary = SessionSummary(
                 session_id=target_id,
                 created_at=ordered_merge[0].created_at,
@@ -1641,6 +1669,7 @@ class HistoryWindow(QWidget):
                 source=ordered_merge[0].source,
                 target_app=ordered_merge[0].target_app,
                 preview=ordered_merge[0].preview,
+                has_speaker_labels=len(merged_sids) > 1 or any(s.has_speaker_labels for s in ordered_merge),
             )
             rebuilt: list[SessionSummary] = []
             inserted = False
@@ -2203,7 +2232,7 @@ class HistoryWindow(QWidget):
         if editing:
             self._edit_btn.setToolTip("保存对当前文本的修改")
         elif count == 1 and has_polished and not self._view_polished:
-            self._edit_btn.setToolTip("直接编辑当前识别原文（不会覆盖已有的润色版）")
+            self._edit_btn.setToolTip("直接编辑当前识别原文（修改过的段落会同步清除过期的旧润色结果）")
         else:
             self._edit_btn.setToolTip("直接编辑当前会话文本（修改保存为润色版，原文保持不变）")
         self._cancel_edit_btn.setVisible(editing and not self._selection_mode)
@@ -2297,6 +2326,32 @@ class HistoryWindow(QWidget):
 
     # ── actions ───────────────────────────────────────────────────
 
+    @staticmethod
+    def _paragraph_segment_similarity(part: str, seg: SegmentRecord) -> float:
+        import difflib
+
+        clean_part = " ".join(part.split())
+        clean_part = re.sub(r"^(?:说话人|发言人|speaker)\s*\d+\s*[：:]\s*", "", clean_part, flags=re.IGNORECASE)
+        if not clean_part:
+            return 0.0
+        best = 0.0
+        for raw_cand in (seg.corrected_text, seg.polished_text, seg.raw_text):
+            if not raw_cand or raw_cand == _SUPPRESSED_POLISHED_MARKER:
+                continue
+            cand = " ".join(str(raw_cand).split())
+            if not cand:
+                continue
+            if clean_part == cand:
+                return 2.0
+            shorter, longer = min(len(clean_part), len(cand)), max(len(clean_part), len(cand))
+            if shorter >= 2 and (clean_part in cand or cand in clean_part):
+                score = 1.0 + 0.5 * (shorter / longer)
+            else:
+                score = difflib.SequenceMatcher(None, clean_part, cand).ratio()
+            if score > best:
+                best = score
+        return best
+
     def _map_edited_text_to_segments(
         self,
         segments: list[SegmentRecord],
@@ -2313,22 +2368,55 @@ class HistoryWindow(QWidget):
         parts = [p.strip() for p in re.split(r"\n\s*\n", cleaned) if p.strip()]
         if not parts:
             return {seg.seq: _SUPPRESSED_POLISHED_MARKER for seg in ordered}
-        if len(parts) > len(ordered):
+        active = [
+            seg
+            for seg in ordered
+            if seg.polished_text != _SUPPRESSED_POLISHED_MARKER
+            and ((seg.corrected_text or "").strip() or (seg.polished_text or "").strip() or (seg.raw_text or "").strip())
+        ] or ordered
+        out: dict[int, str] = {seg.seq: _SUPPRESSED_POLISHED_MARKER for seg in ordered}
+        if len(parts) > len(active):
             if not merge_extra:
                 return None
-            # Preserve leading segment boundaries and fold extra blank-line splits
-            # into the final segment so explicit user edits / AI polish never fail.
-            n = len(ordered)
-            out = {ordered[i].seq: parts[i] for i in range(n - 1)}
-            out[ordered[n - 1].seq] = "\n\n".join(parts[n - 1 :])
+            n = len(active)
+            for i in range(n - 1):
+                out[active[i].seq] = parts[i]
+            out[active[n - 1].seq] = "\n\n".join(parts[n - 1 :])
             return out
-        if len(parts) == len(ordered):
-            return {seg.seq: part for seg, part in zip(ordered, parts, strict=True)}
-        # Fewer paragraphs than segments: map 1-to-1 onto leading segments (keeping
-        # their timestamps & speaker headers intact) and suppress only trailing surplus.
-        out = {ordered[i].seq: parts[i] for i in range(len(parts))}
-        for seg in ordered[len(parts) :]:
-            out[seg.seq] = _SUPPRESSED_POLISHED_MARKER
+        if len(parts) == len(active):
+            for seg, part in zip(active, parts, strict=True):
+                out[seg.seq] = part
+            return out
+        # Fewer paragraphs than active segments: monotonically align paragraphs to
+        # their best-matching original segments so deleting an early/middle paragraph
+        # preserves downstream speaker IDs and timestamps instead of shifting them.
+        m = len(active)
+        k = len(parts)
+        neg_inf = -1e9
+        dp = [[neg_inf] * m for _ in range(k)]
+        back = [[-1] * m for _ in range(k)]
+        for i in range(m - k + 1):
+            dp[0][i] = self._paragraph_segment_similarity(parts[0], active[i]) + (m - i) * 1e-5
+        for j in range(1, k):
+            best_prev = neg_inf
+            best_idx = -1
+            max_i = m - (k - j)
+            for i in range(j, max_i + 1):
+                prev_i = i - 1
+                if dp[j - 1][prev_i] > best_prev:
+                    best_prev = dp[j - 1][prev_i]
+                    best_idx = prev_i
+                score = self._paragraph_segment_similarity(parts[j], active[i]) + (m - i) * 1e-5
+                dp[j][i] = best_prev + score
+                back[j][i] = best_idx
+        last_i = max(range(k - 1, m), key=lambda idx: dp[k - 1][idx])
+        chosen: list[int] = [0] * k
+        cur = last_i
+        for j in range(k - 1, -1, -1):
+            chosen[j] = cur
+            cur = back[j][cur]
+        for j, seg_idx in enumerate(chosen):
+            out[active[seg_idx].seq] = parts[j]
         return out
 
     def _verify_store_ticket(self, ticket: object, *, timeout: float = 2.0) -> bool:
@@ -2358,27 +2446,49 @@ class HistoryWindow(QWidget):
             return raw_updater(session_id, raw_by_seq)
         enqueue_write = getattr(self._store, "enqueue_write", None)
         if callable(enqueue_write):
-            rows = [
-                ("" if str(val) == _SUPPRESSED_POLISHED_MARKER else str(val), session_id, int(seq))
+            suppressed = [
+                (_SUPPRESSED_POLISHED_MARKER, session_id, int(seq))
                 for seq, val in raw_by_seq.items()
+                if str(val) == _SUPPRESSED_POLISHED_MARKER
             ]
-            return enqueue_write(
-                lambda conn: conn.executemany(
-                    "UPDATE history SET raw_text = ? WHERE session_id = ? AND seq = ?",
-                    rows,
-                )
-            )
+            updated = [
+                (str(val), str(val), str(val), session_id, int(seq))
+                for seq, val in raw_by_seq.items()
+                if str(val) != _SUPPRESSED_POLISHED_MARKER
+            ]
+
+            def _write_raw(conn) -> None:
+                if suppressed:
+                    conn.executemany(
+                        "UPDATE history SET raw_text = '', polished_text = ?, corrected_text = '' "
+                        "WHERE session_id = ? AND seq = ?",
+                        suppressed,
+                    )
+                if updated:
+                    conn.executemany(
+                        "UPDATE history SET "
+                        "polished_text = CASE WHEN raw_text != ? THEN '' ELSE polished_text END, "
+                        "corrected_text = CASE WHEN raw_text != ? THEN '' ELSE corrected_text END, "
+                        "raw_text = ? WHERE session_id = ? AND seq = ?",
+                        updated,
+                    )
+
+            return enqueue_write(_write_raw)
         segs_map = getattr(self._store, "segments", None)
         if isinstance(segs_map, dict) and session_id in segs_map:
-            segs_map[session_id] = [
-                replace(
-                    s,
-                    raw_text=("" if raw_by_seq[s.seq] == _SUPPRESSED_POLISHED_MARKER else raw_by_seq[s.seq]),
-                )
-                if s.seq in raw_by_seq
-                else s
-                for s in segs_map[session_id]
-            ]
+            rebuilt: list[SegmentRecord] = []
+            for s in segs_map[session_id]:
+                if s.seq not in raw_by_seq:
+                    rebuilt.append(s)
+                    continue
+                val = str(raw_by_seq[s.seq])
+                if val == _SUPPRESSED_POLISHED_MARKER:
+                    rebuilt.append(replace(s, raw_text="", polished_text=_SUPPRESSED_POLISHED_MARKER, corrected_text=""))
+                elif val != s.raw_text:
+                    rebuilt.append(replace(s, raw_text=val, polished_text="", corrected_text=""))
+                else:
+                    rebuilt.append(s)
+            segs_map[session_id] = rebuilt
         return None
 
     def _on_edit_clicked(self) -> None:
@@ -2531,7 +2641,8 @@ class HistoryWindow(QWidget):
                 self._show_feedback("未能保存修改")
                 return False
             self._exit_inline_edit_state()
-            target_polished = not editing_raw
+            after_segments = _segments_in_order(self._get_session_segments_effective(session_id))
+            target_polished = (not editing_raw) and _session_has_polished(after_segments)
             self._view_polished = target_polished
             self._user_view_polished = target_polished
             self._search_auto_switched = False
@@ -3041,8 +3152,14 @@ class HistoryWindow(QWidget):
     def _clear_all_history(self) -> None:
         counter = getattr(self._store, "count_sessions", None)
         count = counter() if callable(counter) else None
-        if _ClearHistoryDialog(self, session_count=count).exec() != QDialog.DialogCode.Accepted:
-            return
+        from sayink.ui.prompts import retire_modal_dialog
+
+        clear_dlg = _ClearHistoryDialog(self, session_count=count)
+        try:
+            if clear_dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+        finally:
+            retire_modal_dialog(clear_dlg)
         self._cancel_polish(silent=True)
         self._undo_timer.stop()
         self._feedback_timer.stop()

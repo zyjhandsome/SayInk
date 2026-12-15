@@ -417,8 +417,8 @@ def write_docx_document(
 
 
 __all__ = [
-    "DocxFormatError",
     "MAX_DOCX_UNCOMPRESSED_BYTES",
+    "DocxFormatError",
     "read_docx_text",
     "write_docx_document",
 ]

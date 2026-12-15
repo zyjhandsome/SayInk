@@ -6,7 +6,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, replace
-from typing import Any, Callable, ClassVar
+from typing import TYPE_CHECKING, Any, Callable, ClassVar
 from uuid import uuid4
 
 import numpy as np
@@ -18,7 +18,7 @@ from PyQt6.QtCore import QEvent, QObject, Qt, QThread, QTimer, pyqtSignal
 _QT_SINGLE_SHOT = QTimer.singleShot
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMessageBox
 
-from sayink.ui.prompts import confirm
+from sayink.ui.prompts import confirm, retire_modal_dialog
 
 from sayink.config import (
     Config,
@@ -89,9 +89,33 @@ from sayink.platform.window_input import (
 from sayink.asr_correction import apply_glossary_variants
 from sayink.text_paster import PasteResult, TextPaster, capture_paste_target_snapshot
 from sayink.sound_manager import SoundManager
-from sayink.ui.floating_window import FloatingWindow
-from sayink.ui.tray_icon import TrayIcon
-from sayink.ui.main_window import MainWindow
+if TYPE_CHECKING:
+    from sayink.ui.floating_window import FloatingWindow
+    from sayink.ui.main_window import MainWindow
+    from sayink.ui.tray_icon import TrayIcon
+
+
+_LAZY_UI_IMPORTS: dict[str, tuple[str, str]] = {
+    "FloatingWindow": ("sayink.ui.floating_window", "FloatingWindow"),
+    "TrayIcon": ("sayink.ui.tray_icon", "TrayIcon"),
+    "MainWindow": ("sayink.ui.main_window", "MainWindow"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_UI_IMPORTS.get(name)
+    if target is not None:
+        import importlib
+
+        mod = importlib.import_module(target[0])
+        cls = getattr(mod, target[1])
+        globals()[name] = cls
+        return cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _ui_class(name: str) -> Any:
+    return getattr(sys.modules[__name__], name)
 from sayink.runtime_status import (
     ModelLoadPhase,
     OutputStage,
@@ -224,6 +248,120 @@ class _RewriteContext:
     model_name: str
 
 
+def _collaborator_attr_spec(cls: Any, *extra: str) -> list[str]:
+    """Attribute allowlist for ``MagicMock(spec=...)`` without spoofing ``isinstance(..., cls)``."""
+    names: set[str] = {name for name in dir(cls) if not name.startswith("__")}
+    mro = getattr(cls, "__mro__", None)
+    if isinstance(mro, tuple):
+        for base in mro:
+            init = getattr(base, "__dict__", {}).get("__init__")
+            code = getattr(init, "__code__", None)
+            if code is not None:
+                names.update(n for n in code.co_names if not n.startswith("__"))
+    names.update(extra)
+    return sorted(names)
+
+
+_HEADLESS_FLOATING_SPEC: tuple[str, ...] = (
+    "call_when_painted",
+    "cancel_requested",
+    "clear_live_transcript",
+    "clear_model_loading_lock",
+    "clear_unsaved_history_error",
+    "close",
+    "continuous_stop_requested",
+    "copy_unsaved_requested",
+    "deleteLater",
+    "dismiss_if_idle",
+    "end_capture",
+    "end_meeting_state",
+    "end_requested",
+    "excerpt_text",
+    "hide",
+    "hide_passive_overlay",
+    "history_requested",
+    "isVisible",
+    "meeting_active",
+    "meeting_mark_requested",
+    "meeting_open_requested",
+    "placement_reset",
+    "position_committed",
+    "reapply_theme",
+    "refresh_continuous_ui",
+    "reposition_for_preference",
+    "reset_to_default_position",
+    "retry_save_requested",
+    "set_autohide",
+    "set_autohide_idle_ms",
+    "set_esc_stops_continuous",
+    "set_input_source",
+    "set_meeting_source",
+    "set_placement_preference",
+    "set_saved_positions",
+    "set_speech_capturing",
+    "settings_requested",
+    "show",
+    "show_busy_transcribing",
+    "show_cancelled",
+    "show_continuous_idle",
+    "show_continuous_stopped",
+    "show_error",
+    "show_info",
+    "show_listening",
+    "show_live_transcript",
+    "show_meeting",
+    "show_meeting_paused",
+    "show_model_loading",
+    "show_polishing",
+    "show_recognizing",
+    "show_recording",
+    "show_success",
+    "show_unsaved_history_error",
+    "show_warning",
+    "status_text",
+    "update_meeting_clock",
+    "update_partial_text",
+    "update_volume",
+)
+
+_HEADLESS_TRAY_SPEC: tuple[str, ...] = (
+    "activated",
+    "auto_start_toggled",
+    "check_update_requested",
+    "contextMenu",
+    "deleteLater",
+    "end_meeting_requested",
+    "flash_attention",
+    "hide",
+    "history_requested",
+    "isVisible",
+    "meeting_end_requested",
+    "meeting_start_requested",
+    "meetings_requested",
+    "menu_about_to_show",
+    "menu_closed",
+    "messageClicked",
+    "model_switched",
+    "notice_kind",
+    "open_settings",
+    "quit_app",
+    "reapply_theme",
+    "set_activity_tooltip",
+    "set_auto_start",
+    "set_continuous_listening",
+    "set_meeting_in_progress",
+    "set_recording",
+    "set_status_summary",
+    "show",
+    "showMessage",
+    "show_update_notice",
+    "stop_continuous_requested",
+    "toolTip",
+    "update_models",
+    "wake_island",
+)
+
+
 @dataclass(frozen=True)
 class AppModules:
     """Optional pre-built collaborators for DI and headless testing without global patches."""
@@ -236,8 +374,8 @@ class AppModules:
     sound: SoundManager | None = None
     history: HistoryStore | None = None
     meeting: MeetingController | None = None
-    floating: FloatingWindow | None = None
-    tray: TrayIcon | None = None
+    floating: "FloatingWindow | None" = None
+    tray: "TrayIcon | None" = None
     updates: UpdateController | None = None
     onboarding: OnboardingController | None = None
     window_input: Any = None
@@ -325,15 +463,31 @@ class App(QObject):
         *,
         modules: AppModules | None = None,
         on_release_instance_lock: Callable[[], None] | None = None,
+        strict_specs: bool = True,
         **overrides,
     ) -> "App":
         """Construct a real ``App`` with lightweight mock collaborators and no OS/UI hooks."""
         from unittest.mock import MagicMock
 
+        def _mock(target_cls: type | tuple[str, ...], *extra: str) -> MagicMock:
+            if not strict_specs:
+                return MagicMock()
+            if isinstance(target_cls, tuple):
+                return MagicMock(spec=sorted({*target_cls, *extra}))
+            return MagicMock(spec=_collaborator_attr_spec(target_cls, *extra))
+
         base = modules or AppModules()
         recorder = overrides.pop("recorder", base.recorder)
         if recorder is None:
-            recorder = MagicMock()
+            recorder = _mock(
+                AudioRecorder,
+                "is_recording",
+                "is_continuous",
+                "storage_busy",
+                "recovery_available",
+                "input_source",
+                "input_source_display",
+            )
             recorder.is_recording = False
             recorder.is_continuous = False
             recorder.storage_busy = False
@@ -346,7 +500,16 @@ class App(QObject):
             recorder.input_source_display = "麦克风"
         recognizer = overrides.pop("recognizer", base.recognizer)
         if recognizer is None:
-            recognizer = MagicMock()
+            recognizer = _mock(
+                SpeechRecognizer,
+                "is_ready",
+                "is_loading",
+                "is_silent_loading",
+                "current_model_id",
+                "running_workers",
+                "running_transcribe_workers",
+                "for_model_id",
+            )
             recognizer.is_ready = True
             recognizer.is_loading = False
             recognizer.is_silent_loading = False
@@ -359,17 +522,17 @@ class App(QObject):
             recognizer.running_transcribe_workers = ()
         floating = overrides.pop("floating", base.floating)
         if floating is None:
-            floating = MagicMock()
+            floating = _mock(_HEADLESS_FLOATING_SPEC)
             floating.call_when_painted.side_effect = lambda fn: fn()
         fields: dict[str, object] = {
-            "hotkey_mgr": overrides.pop("hotkey_mgr", base.hotkey_mgr) or MagicMock(),
+            "hotkey_mgr": overrides.pop("hotkey_mgr", base.hotkey_mgr) or _mock(HotKeyManager),
             "recorder": recorder,
             "recognizer": recognizer,
-            "polisher": overrides.pop("polisher", base.polisher) or MagicMock(),
-            "paster": overrides.pop("paster", base.paster) or MagicMock(),
-            "sound": overrides.pop("sound", base.sound) or MagicMock(),
+            "polisher": overrides.pop("polisher", base.polisher) or _mock(TextPolisher),
+            "paster": overrides.pop("paster", base.paster) or _mock(TextPaster),
+            "sound": overrides.pop("sound", base.sound) or _mock(SoundManager),
             "floating": floating,
-            "tray": overrides.pop("tray", base.tray) or MagicMock(),
+            "tray": overrides.pop("tray", base.tray) or _mock(_HEADLESS_TRAY_SPEC),
             "meeting": overrides.pop("meeting", base.meeting),
             "updates": overrides.pop("updates", base.updates),
             "onboarding": overrides.pop("onboarding", base.onboarding),
@@ -390,7 +553,7 @@ class App(QObject):
         }
         history = overrides.pop("history", base.history)
         if history is None:
-            history = MagicMock()
+            history = _mock(HistoryStore, "disabled")
             history.disabled = False
         fields["history"] = history
         if overrides:
@@ -478,9 +641,9 @@ class App(QObject):
         self._sound: SoundManager
         self._history: HistoryStore
         self._meeting: MeetingController
-        self._floating: FloatingWindow
-        self._tray: TrayIcon
-        self._main: MainWindow | None = None
+        self._floating: "FloatingWindow"
+        self._tray: "TrayIcon"
+        self._main: "MainWindow | None" = None
 
         log.info("正在初始化各模块...")
         self._init_modules()
@@ -586,7 +749,7 @@ class App(QObject):
 
     def _llm_remote_host_pending(self) -> str:
         """Unconfirmed remote ``scheme://host`` for dictation polish/correction, else ""."""
-        from sayink.ui.settings_window import llm_remote_host_needing_confirmation
+        from sayink.llm.endpoint import llm_remote_host_needing_confirmation
 
         config = self._safe_attr("_config")
         if not isinstance(config, _ConfigRules):
@@ -760,9 +923,19 @@ class App(QObject):
         cfg_dir = getattr(self._config, "config_dir", None)
         if isinstance(cfg_dir, (str, os.PathLike)):
             from pathlib import Path
-            from sayink.audio_recovery import sweep_orphan_pending
+            from sayink.audio_recovery import (
+                normalize_meeting_audio_retention_days,
+                purge_expired_saved_recordings,
+                sweep_orphan_pending,
+            )
 
-            sweep_orphan_pending(Path(cfg_dir) / "audio-recovery")
+            rec_root = Path(cfg_dir) / "audio-recovery"
+            sweep_orphan_pending(rec_root)
+            retention_days = normalize_meeting_audio_retention_days(
+                self._config.get("meeting.audio_retention_days", 0)
+            )
+            if retention_days > 0:
+                purge_expired_saved_recordings(rec_root, retention_days=retention_days)
         self._apply_audio_options()
         self._apply_audio_config()
         self._recognizer = (
@@ -817,8 +990,8 @@ class App(QObject):
 
     def _init_ui(self):
         m = self._modules
-        self._floating = m.floating if m is not None and m.floating is not None else FloatingWindow()
-        self._tray = m.tray if m is not None and m.tray is not None else TrayIcon()
+        self._floating = m.floating if m is not None and m.floating is not None else _ui_class("FloatingWindow")()
+        self._tray = m.tray if m is not None and m.tray is not None else _ui_class("TrayIcon")()
 
         self._tray.set_auto_start(self._config.get("auto_start", False))
         self._tray.show()
@@ -2746,13 +2919,16 @@ class App(QObject):
             paste.setAccessibleName("改为输入光标")
             cancel.setAccessibleName("取消")
             box.setDefaultButton(enable)
-            box.exec()
-            clicked = box.clickedButton()
-            if clicked is enable:
-                return "history"
-            if clicked is paste:
-                return "paste"
-            return "cancel"
+            try:
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is enable:
+                    return "history"
+                if clicked is paste:
+                    return "paste"
+                return "cancel"
+            finally:
+                retire_modal_dialog(box)
         finally:
             self._conflict_dialog_open = False
             if callable(resume) and not self._safe_attr("_exit_started", False):
@@ -3914,13 +4090,16 @@ class App(QObject):
         start = box.addButton("直接开始", QMessageBox.ButtonRole.ActionRole)
         box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(download)
-        box.exec()
-        clicked = box.clickedButton()
-        if clicked is download:
-            return "download"
-        if clicked is start:
-            return "start"
-        return "cancel"
+        try:
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is download:
+                return "download"
+            if clicked is start:
+                return "start"
+            return "cancel"
+        finally:
+            retire_modal_dialog(box)
 
     def _download_aux_then_start(self, options: MeetingOptions) -> None:
         from PyQt6.QtWidgets import QProgressDialog
@@ -4085,17 +4264,185 @@ class App(QObject):
 
         return _write
 
-    def _run_media_import(self, path, cancel, progress, preview=None, options=None, timeline=None):
+    @staticmethod
+    def _create_dedicated_import_recognizer(
+        _sr,
+        effective_model_id: str,
+        *,
+        num_threads: int,
+        hotwords: str,
+        language: str,
+        quiet: object,
+    ):
+        native = _sr._create_recognizer(
+            effective_model_id,
+            num_threads,
+            hotwords=hotwords,
+            language=language,
+        )
+        info = _sr.get_model_info(effective_model_id)
+        window = _sr.slice_window_for_loader(info.get("loader", "") if info else "")
+        slice_args = {} if window is None else {"max_slice_sec": window[0], "overlap_sec": window[1]}
+        dedicated_lock = threading.Lock()
+
+        class _DedicatedImportRecognizer:
+            current_model_id = effective_model_id
+
+            @staticmethod
+            def decode_meeting_blocking(audio, *, turn_analyzer, cancelled, on_progress=None):
+                if cancelled():
+                    return [], ""
+                worker = _sr.TranscribeWorker(
+                    native,
+                    audio,
+                    retry_empty=True,
+                    turn_analyzer=turn_analyzer,
+                    on_audio_progress=on_progress,
+                    **slice_args,
+                )
+                worker.native_lock = dedicated_lock
+                worker.quiet_speech = quiet
+                worker._external_cancelled = cancelled
+                turns: list = []
+                errors: list[str] = []
+                worker.meeting_ready.connect(turns.extend)
+                worker.error.connect(errors.append)
+                worker.run()
+                return turns, "" if cancelled() else "; ".join(errors)
+
+        return _DedicatedImportRecognizer()
+
+    def _release_cached_import_recognizer_if_queue_empty(self) -> None:
+        meeting = self._safe_attr("_meeting")
+        queued_after = getattr(meeting, "queued_media", lambda: ())() if meeting is not None else ()
+        if not queued_after:
+            self._cached_media_import_recognizer = None
+
+    @staticmethod
+    def _build_media_import_fallback_notice(
+        _sr,
+        *,
+        requested_model: str,
+        effective_model_id: str,
+        actual_model_id: str,
+        low_ram: bool,
+    ) -> str:
+        if low_ram and actual_model_id and actual_model_id != effective_model_id:
+            req_name = (_sr.get_model_info(effective_model_id) or {}).get("name", effective_model_id)
+            act_name = (_sr.get_model_info(actual_model_id) or {}).get("name", actual_model_id)
+            return f"导入完成。因可用内存不足，本次已回退使用当前驻留模型 {act_name}（未加载 {req_name}）。"
+        if requested_model and actual_model_id and actual_model_id != requested_model:
+            req_name = (_sr.get_model_info(requested_model) or {}).get("name", requested_model)
+            act_name = (_sr.get_model_info(actual_model_id) or {}).get("name", actual_model_id)
+            return f"导入完成。所选模型 {req_name} 当前不可用，本次已改用 {act_name}。"
+        return ""
+
+    def _media_import_recognizer_scope(
+        self,
+        _sr,
+        *,
+        effective_model_id: str,
+        requested_lang: str,
+        settings: RecognitionSettings,
+        vad: str,
+        fallback_state: dict[str, Any],
+    ):
         from contextlib import contextmanager
+
+        @contextmanager
+        def _scope():
+            current_id = str(getattr(self._recognizer, "current_model_id", "") or "")
+            same_model = not effective_model_id or effective_model_id == current_id
+            resident_lang = str(getattr(self.applied_recognition_settings, "effective_language", "") or "")
+            same_lang = (
+                not requested_lang
+                or not _sr.model_supports(effective_model_id, _sr.SUPPORTS_LANGUAGE)
+                or _sr.language_argument(effective_model_id, settings.effective_language)
+                == _sr.language_argument(current_id or effective_model_id, resident_lang)
+            )
+            if same_model and same_lang:
+                fallback_state["actual_model_id"] = current_id or effective_model_id
+                yield self._recognizer
+                return
+            for_model = getattr(self._recognizer, "for_model_id", None)
+            if callable(for_model):
+                scoped = for_model(effective_model_id)
+                fallback_state["actual_model_id"] = str(
+                    getattr(scoped, "current_model_id", "") or effective_model_id
+                )
+                yield scoped
+                return
+            if not isinstance(self._recognizer, SpeechRecognizer):
+                fallback_state["actual_model_id"] = current_id or effective_model_id
+                yield self._recognizer
+                return
+
+            num_threads = int(self._config.get("stt.num_threads", 4))
+            hotwords = settings.hotwords if _sr.model_supports(effective_model_id, _sr.SUPPORTS_HOTWORDS) else ""
+            language = (
+                _sr.language_argument(effective_model_id, settings.effective_language)
+                if settings.effective_language and _sr.model_supports(effective_model_id, _sr.SUPPORTS_LANGUAGE)
+                else ""
+            )
+            quiet = settings.quiet_speech_mode if vad == VAD_SILERO else False
+            cache_key = (effective_model_id, num_threads, hotwords, language, vad, quiet)
+            cached = self._safe_attr("_cached_media_import_recognizer")
+            if cached is not None and cached[0] == cache_key:
+                try:
+                    yield cached[1]
+                finally:
+                    self._release_cached_import_recognizer_if_queue_empty()
+                return
+
+            self._cached_media_import_recognizer = None
+            resident_loaded = (
+                getattr(self._recognizer, "_recognizer", None) is not None
+                or bool(getattr(self._recognizer, "is_ready", False))
+                or bool(current_id)
+            )
+            ram_ok_fn = (
+                has_ram_for_warm_swap
+                if has_ram_for_warm_swap is not _ORIG_HAS_RAM_FOR_WARM_SWAP
+                else _sr.has_ram_for_warm_swap
+            )
+            if resident_loaded and not ram_ok_fn(effective_model_id):
+                fallback_state["low_ram"] = True
+                fallback_state["actual_model_id"] = current_id or effective_model_id
+                log.warning(
+                    "可用内存不足以并发加载媒体导入模型 %s，回退复用驻留模型 %s",
+                    effective_model_id,
+                    current_id or "current",
+                )
+                yield self._recognizer
+                return
+
+            dedicated_instance = self._create_dedicated_import_recognizer(
+                _sr,
+                effective_model_id,
+                num_threads=num_threads,
+                hotwords=hotwords,
+                language=language,
+                quiet=quiet,
+            )
+            self._cached_media_import_recognizer = (cache_key, dedicated_instance)
+            try:
+                yield dedicated_instance
+            finally:
+                self._release_cached_import_recognizer_if_queue_empty()
+
+        return _scope()
+
+    def _run_media_import(self, path, cancel, progress, preview=None, options=None, timeline=None):
         from sayink import speech_recognizer as _sr
         from sayink.media_import import recognize_file
 
         opts = dict(options or {})
         requested_model = str(opts.get("model_id", "") or "").strip()
-        if requested_model and self._is_asr_model_downloaded(requested_model):
-            effective_model_id = requested_model
-        else:
-            effective_model_id = self._resolve_media_import_model_id()
+        effective_model_id = (
+            requested_model
+            if requested_model and self._is_asr_model_downloaded(requested_model)
+            else self._resolve_media_import_model_id()
+        )
         settings = RecognitionSettings.from_config(self._config, meeting=True)
         requested_lang = str(opts.get("language", "") or "").strip()
         if requested_lang:
@@ -4119,122 +4466,35 @@ class App(QObject):
             clamped = max(0, min(100, int(pct)))
             # "1/6 段" is which segment, not the job percent. Always keep the
             # percent the pipeline calculated, or the bar treats 3/10 as 30%.
-            if re.search(r"[（(]\s*\d+\s*%\s*[）)]", msg):
-                progress(msg)
-            else:
-                progress(f"{msg}（{clamped}%）")
+            progress(msg if re.search(r"[（(]\s*\d+\s*%\s*[）)]", msg) else f"{msg}（{clamped}%）")
 
-        @contextmanager
-        def _import_recognizer_scope():
-            current_id = str(getattr(self._recognizer, "current_model_id", "") or "")
-            same_model = not effective_model_id or effective_model_id == current_id
-            resident_lang = str(getattr(self.applied_recognition_settings, "effective_language", "") or "")
-            same_lang = (
-                not requested_lang
-                or not _sr.model_supports(effective_model_id, _sr.SUPPORTS_LANGUAGE)
-                or _sr.language_argument(effective_model_id, settings.effective_language)
-                == _sr.language_argument(current_id or effective_model_id, resident_lang)
+        fallback_state = {"low_ram": False, "actual_model_id": effective_model_id}
+        scope = self._media_import_recognizer_scope(
+            _sr,
+            effective_model_id=effective_model_id,
+            requested_lang=requested_lang,
+            settings=settings,
+            vad=vad,
+            fallback_state=fallback_state,
+        )
+        with scope as import_recognizer:
+            actual_model_id = str(
+                getattr(import_recognizer, "current_model_id", "")
+                or fallback_state["actual_model_id"]
+                or effective_model_id
+                or ""
             )
-            if same_model and same_lang:
-                yield self._recognizer
-                return
-            for_model = getattr(self._recognizer, "for_model_id", None)
-            if callable(for_model):
-                yield for_model(effective_model_id)
-                return
-            if not isinstance(self._recognizer, SpeechRecognizer):
-                yield self._recognizer
-                return
-
-            num_threads = int(self._config.get("stt.num_threads", 4))
-            hotwords = settings.hotwords if _sr.model_supports(effective_model_id, _sr.SUPPORTS_HOTWORDS) else ""
-            language = (
-                _sr.language_argument(effective_model_id, settings.effective_language)
-                if settings.effective_language and _sr.model_supports(effective_model_id, _sr.SUPPORTS_LANGUAGE)
-                else ""
+            fallback_notice = self._build_media_import_fallback_notice(
+                _sr,
+                requested_model=requested_model,
+                effective_model_id=effective_model_id,
+                actual_model_id=actual_model_id,
+                low_ram=bool(fallback_state["low_ram"]),
             )
-            quiet = settings.quiet_speech_mode if vad == VAD_SILERO else False
-            cache_key = (effective_model_id, num_threads, hotwords, language, vad, quiet)
-            cached = self._safe_attr("_cached_media_import_recognizer")
-            if cached is not None and cached[0] == cache_key:
-                try:
-                    yield cached[1]
-                finally:
-                    meeting = self._safe_attr("_meeting")
-                    queued_after = getattr(meeting, "queued_media", lambda: ())() if meeting is not None else ()
-                    if not queued_after:
-                        self._cached_media_import_recognizer = None
-                return
-
-            self._cached_media_import_recognizer = None
-            resident_loaded = (
-                getattr(self._recognizer, "_recognizer", None) is not None
-                or bool(getattr(self._recognizer, "is_ready", False))
-                or bool(current_id)
-            )
-            ram_ok_fn = (
-                has_ram_for_warm_swap
-                if has_ram_for_warm_swap is not _ORIG_HAS_RAM_FOR_WARM_SWAP
-                else _sr.has_ram_for_warm_swap
-            )
-            if resident_loaded and not ram_ok_fn(effective_model_id):
-                log.warning(
-                    "可用内存不足以并发加载媒体导入模型 %s，回退复用驻留模型 %s",
-                    effective_model_id,
-                    current_id or "current",
-                )
-                yield self._recognizer
-                return
-
-            native = _sr._create_recognizer(
-                effective_model_id,
-                num_threads,
-                hotwords=hotwords,
-                language=language,
-            )
-            info = _sr.get_model_info(effective_model_id)
-            window = _sr.slice_window_for_loader(info.get("loader", "") if info else "")
-            slice_args = {} if window is None else {"max_slice_sec": window[0], "overlap_sec": window[1]}
-            dedicated_lock = threading.Lock()
-
-            class _DedicatedImportRecognizer:
-                current_model_id = effective_model_id
-
-                @staticmethod
-                def decode_meeting_blocking(audio, *, turn_analyzer, cancelled, on_progress=None):
-                    if cancelled():
-                        return [], ""
-                    worker = _sr.TranscribeWorker(
-                        native,
-                        audio,
-                        retry_empty=True,
-                        turn_analyzer=turn_analyzer,
-                        on_audio_progress=on_progress,
-                        **slice_args,
-                    )
-                    worker.native_lock = dedicated_lock
-                    worker.quiet_speech = quiet
-                    worker._external_cancelled = cancelled
-                    turns: list = []
-                    errors: list[str] = []
-                    worker.meeting_ready.connect(turns.extend)
-                    worker.error.connect(errors.append)
-                    worker.run()
-                    return turns, "" if cancelled() else "; ".join(errors)
-
-            dedicated_instance = _DedicatedImportRecognizer()
-            self._cached_media_import_recognizer = (cache_key, dedicated_instance)
-            try:
-                yield dedicated_instance
-            finally:
-                meeting = self._safe_attr("_meeting")
-                queued_after = getattr(meeting, "queued_media", lambda: ())() if meeting is not None else ()
-                if not queued_after:
-                    self._cached_media_import_recognizer = None
-                    native = None
-
-        with _import_recognizer_scope() as import_recognizer:
-            return recognize_file(
+            checkpoint_options = dict(options or {})
+            if actual_model_id:
+                checkpoint_options["model_id"] = actual_model_id
+            result = recognize_file(
                 path,
                 recognizer=import_recognizer,
                 speaker_path=speaker_path,
@@ -4246,12 +4506,19 @@ class App(QObject):
                 progress_cb=_forward_progress if progress is not None else None,
                 preview_cb=preview,
                 timeline_cb=_forward_timeline if timeline is not None else None,
-                checkpoint_cb=self._media_import_checkpoint(path, options),
+                checkpoint_cb=self._media_import_checkpoint(path, checkpoint_options),
                 **({"resume_checkpoint": opts["resume_checkpoint"]} if opts.get("resume_checkpoint") else {}),
                 speaker_model_enabled=speaker_model_enabled,
                 speaker_activity_enabled=speaker_activity_enabled,
                 activity_path=activity_path,
             )
+            if hasattr(result, "turns") and hasattr(result, "model_id"):
+                result = replace(
+                    result,
+                    model_id=actual_model_id or getattr(result, "model_id", ""),
+                    fallback_notice=fallback_notice or getattr(result, "fallback_notice", ""),
+                )
+            return result
 
     def _meeting_refusal(self, options: MeetingOptions) -> str:
         """Why a meeting cannot start right now ("" when it can)."""
@@ -4870,7 +5137,7 @@ class App(QObject):
         if self._main is not None:
             return self._main
         try:
-            self._main = MainWindow(self._config, self._history, meeting=self._meeting_or_none())
+            self._main = _ui_class("MainWindow")(self._config, self._history, meeting=self._meeting_or_none())
         except Exception:
             log.exception("主窗口创建失败")
             self._tray.showMessage(
@@ -4906,6 +5173,10 @@ class App(QObject):
         if callable(set_history_store):
             set_history_store(self._history)
         settings.set_pending_segment_counter(self._discardable_segment_count)
+        set_hk_diag = getattr(settings, "set_hotkey_diagnostics_provider", None)
+        hk_snap = getattr(self._hotkey_mgr, "diagnostics_snapshot", None)
+        if callable(set_hk_diag) and callable(hk_snap):
+            set_hk_diag(hk_snap)
         settings.set_recording_busy_checker(self._recording_blocks_mic_test)
         # Single-shot holds and live meetings defer settings without dropping speech;
         # continuous mode drops only what _discardable_segment_count reports.
@@ -4954,6 +5225,9 @@ class App(QObject):
         audio_recovery_sig = getattr(settings, "audio_recovery_requested", None)
         if audio_recovery_sig is not None and hasattr(audio_recovery_sig, "connect"):
             audio_recovery_sig.connect(self._show_audio_recovery)
+        audio_cleared_sig = getattr(settings, "meeting_audio_cleared", None)
+        if audio_cleared_sig is not None and hasattr(audio_cleared_sig, "connect"):
+            audio_cleared_sig.connect(self._on_saved_meeting_audio_cleared)
         download_notice = getattr(settings, "download_completed_notice", None)
         if download_notice is not None:
             download_notice.connect(self._on_download_completed_notice)
@@ -5325,6 +5599,16 @@ class App(QObject):
         if emit is not None and meeting_id:
             emit.emit(str(meeting_id))
 
+    def _on_saved_meeting_audio_cleared(self) -> None:
+        meeting = self._safe_attr("_meeting")
+        if meeting is not None and hasattr(meeting, "clear_all_saved_meeting_audio"):
+            meeting.clear_all_saved_meeting_audio()
+        main = self._safe_attr("_main")
+        mp = getattr(main, "meeting_page", None) if main is not None else None
+        inv = getattr(mp, "invalidate_local_audio_caches", None)
+        if callable(inv):
+            inv()
+
     def _show_audio_recovery(self):
         silent_unready = (
             getattr(self._recognizer, "is_silent_loading", False) is True
@@ -5342,6 +5626,7 @@ class App(QObject):
         # The modal dialog temporarily owns the same resident native decoder.
         # Hotkeys cannot start a second decode while recovery is running.
         self._recovery_busy = True
+        dialog = None
         try:
             applied = self.applied_recognition_settings
             dialog = AudioRecoveryDialog(
@@ -5355,6 +5640,7 @@ class App(QObject):
                 recognizer_getter=lambda: (
                     self._recognizer._recognizer if self._recognizer.is_ready else None
                 ),
+                config=self._config,
                 parent=self._safe_attr("_main") or self._settings_widget(),
             )
             self._recovery_dialog = dialog
@@ -5364,6 +5650,7 @@ class App(QObject):
             dialog.exec()
         finally:
             self._recovery_dialog = None
+            retire_modal_dialog(dialog)
             self._recovery_busy = False
             if not self._exit_started:
                 self._reload_coordinator().resume_after_recovery()
@@ -5507,8 +5794,12 @@ class App(QObject):
             )
             box.setDefaultButton(back)
             box.setEscapeButton(back)
-            box.exec()
-            if box.clickedButton() == discard:
+            try:
+                box.exec()
+                discarded = box.clickedButton() == discard
+            finally:
+                retire_modal_dialog(box)
+            if discarded:
                 return True
             if main is not None and not main.isVisible():
                 self._show_main_window("history")
@@ -5544,9 +5835,12 @@ class App(QObject):
                 )
                 box.setDefaultButton(back)
                 box.setEscapeButton(back)
-                box.exec()
-                if box.clickedButton() != discard:
-                    return False
+                try:
+                    box.exec()
+                    if box.clickedButton() != discard:
+                        return False
+                finally:
+                    retire_modal_dialog(box)
             finally:
                 self._exit_dialog_open = False
         meeting_live = self._meeting_active()
@@ -5630,8 +5924,11 @@ class App(QObject):
             discard = box.addButton("放弃并退出", QMessageBox.ButtonRole.DestructiveRole)
             box.setDefaultButton(back)
             box.setEscapeButton(back)
-            box.exec()
-            return box.clickedButton() == discard
+            try:
+                box.exec()
+                return box.clickedButton() == discard
+            finally:
+                retire_modal_dialog(box)
         finally:
             self._exit_dialog_open = False
 

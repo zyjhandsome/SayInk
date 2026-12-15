@@ -558,7 +558,7 @@ def _probe_wav_duration_ms(path: Path) -> int:
             frames = int(handle.getnframes() or 0)
             if rate > 0 and 0 < frames < 0x7FFFFFFF:
                 return int(frames * 1000 // rate)
-    except Exception:
+    except (OSError, EOFError, ValueError, struct.error, wave.Error):
         pass
     try:
         with path.open("rb") as fh:
@@ -585,7 +585,7 @@ def _probe_wav_duration_ms(path: Path) -> int:
             frame_bytes = max(block_align, channels * max(1, bits // 8))
             if rate > 0 and frame_bytes > 0 and 0 < data_size < 0xFFFFFFFF:
                 return int((data_size // frame_bytes) * 1000 // rate)
-    except Exception:
+    except (OSError, EOFError, ValueError, struct.error):
         pass
     return 0
 

@@ -254,18 +254,22 @@ def paint_info_callout(frame: QFrame) -> None:
     from sayink.ui import design_tokens as tok
 
     object_name = frame.objectName() or "infoCallout"
-    frame.setStyleSheet(f"""
+    _set_css(
+        frame,
+        f"""
         QFrame#{object_name} {{
             background: {tok.AMBER_SOFT};
             border: 1px solid {tok.CALLOUT_BORDER};
             border-radius: {tok.RADIUS_MD}px;
         }}
-    """)
+    """,
+    )
+    child_css = (
+        f"color: {tok.AMBER_TEXT}; font-size: {tok.TYPE_FOOTNOTE}px;"
+        f" background: transparent;"
+    )
     for child in frame.findChildren(QLabel):
-        child.setStyleSheet(
-            f"color: {tok.AMBER_TEXT}; font-size: {tok.TYPE_FOOTNOTE}px;"
-            f" background: transparent;"
-        )
+        _set_css(child, child_css)
 
 
 def empty_state(text: str) -> QLabel:
@@ -476,7 +480,7 @@ def settings_section(
     Optional ``header_action`` sits on the title row (e.g. 恢复默认).
     """
     wrap = QWidget()
-    wrap.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+    wrap.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
     lay = QVBoxLayout(wrap)
     lay.setContentsMargins(0, 0, 0, 0)
     lay.setSpacing(8 if title else 0)
@@ -522,12 +526,109 @@ def option_row(title: str, subtitle: str = "") -> QWidget:
     return col
 
 
+class _ControlRowLayout(QHBoxLayout):
+    """Horizontal setting row that subtracts the right-hand control width before
+    measuring wrapped title/subtitle height, and lets wide combos flex in narrow split-screen."""
+
+    def __init__(self, parent: QWidget | None = None, *, flex_combo: QComboBox | None = None):
+        super().__init__(parent)
+        self._flex_combo = flex_combo
+
+    def _combo_width_for(self, inner_width: int) -> int:
+        target = tok.CONTROL_SETTINGS_COMBO_WIDTH
+        if inner_width <= 0:
+            return target
+        return min(target, max(168, int(inner_width * 0.48)))
+
+    def _control_width_for(self, inner_width: int) -> int:
+        if self._flex_combo is not None:
+            return self._combo_width_for(inner_width)
+        if self.count() >= 2:
+            ctrl_item = self.itemAt(1)
+            if ctrl_item is not None:
+                return ctrl_item.sizeHint().width()
+        return 0
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        margins = self.contentsMargins()
+        inner = max(0, width - margins.left() - margins.right())
+        if self.count() < 2:
+            return super().heightForWidth(width)
+        text_item = self.itemAt(0)
+        ctrl_item = self.itemAt(1)
+        ctrl_w = self._control_width_for(inner)
+        ctrl_h = ctrl_item.sizeHint().height() if ctrl_item is not None else 0
+        text_w = max(60, inner - self.spacing() - ctrl_w)
+        if text_item is not None and text_item.hasHeightForWidth():
+            text_h = text_item.heightForWidth(text_w)
+        elif text_item is not None:
+            text_h = text_item.sizeHint().height()
+        else:
+            text_h = 0
+        return margins.top() + margins.bottom() + max(text_h, ctrl_h)
+
+    def minimumHeightForWidth(self, width: int) -> int:
+        return self.heightForWidth(width)
+
+    def minimumSize(self) -> QSize:
+        margins = self.contentsMargins()
+        if self._flex_combo is not None:
+            min_ctrl_w = 168
+        elif self.count() >= 2 and self.itemAt(1) is not None:
+            min_ctrl_w = self.itemAt(1).minimumSize().width()
+        else:
+            min_ctrl_w = 0
+        return QSize(
+            margins.left() + margins.right() + 96 + self.spacing() + min_ctrl_w,
+            margins.top() + margins.bottom() + 28,
+        )
+
+    def sync_combo_width_for_row(self, row_width: int) -> None:
+        if self._flex_combo is None:
+            return
+        margins = self.contentsMargins()
+        inner = max(0, row_width - margins.left() - margins.right())
+        target = self._combo_width_for(inner)
+        if self._flex_combo.minimumWidth() != target or self._flex_combo.maximumWidth() != target:
+            self._flex_combo.setFixedWidth(target)
+
+    def setGeometry(self, rect) -> None:
+        if self.count() != 2:
+            super().setGeometry(rect)
+            return
+        from PyQt6.QtCore import QRect
+        from PyQt6.QtWidgets import QLayout
+
+        QLayout.setGeometry(self, rect)
+        margins = self.contentsMargins()
+        x0 = rect.x() + margins.left()
+        y0 = rect.y() + margins.top()
+        inner_w = max(0, rect.width() - margins.left() - margins.right())
+        inner_h = max(0, rect.height() - margins.top() - margins.bottom())
+        text_item = self.itemAt(0)
+        ctrl_item = self.itemAt(1)
+        ctrl_w = min(inner_w, self._control_width_for(inner_w))
+        ctrl_h = min(inner_h, ctrl_item.sizeHint().height()) if ctrl_item is not None else 0
+        text_w = max(0, inner_w - self.spacing() - ctrl_w)
+        if text_item is not None:
+            text_item.setGeometry(QRect(x0, y0, text_w, inner_h))
+        if ctrl_item is not None:
+            ctrl_y = y0 + max(0, (inner_h - ctrl_h) // 2)
+            ctrl_item.setGeometry(QRect(x0 + inner_w - ctrl_w, ctrl_y, ctrl_w, ctrl_h))
+
+
 def labeled_row(label: str, widget: QWidget, hint: str = "") -> QWidget:
     """Title (+ optional subtitle) on the left; control on the right."""
+    flex_combo: QComboBox | None = None
     if isinstance(widget, QComboBox):
         widget.setFixedWidth(tok.CONTROL_SETTINGS_COMBO_WIDTH)
+        flex_combo = widget
     row = QWidget()
-    lay = QHBoxLayout(row)
+    row.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+    lay = _ControlRowLayout(row, flex_combo=flex_combo)
     lay.setContentsMargins(SPACE_MD, SPACE_SM, SPACE_MD, SPACE_SM)
     lay.setSpacing(SPACE_SM)
 
@@ -606,7 +707,7 @@ class CompactPickCard(QFrame):
         self.setAccessibleName(title)
         if subtitle:
             self.setAccessibleDescription(subtitle)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
@@ -732,6 +833,15 @@ class _PickCardLayout(QHBoxLayout):
 
     def minimumHeightForWidth(self, width: int) -> int:
         return self.heightForWidth(width)
+
+    def sync_combo_width_for_row(self, row_width: int) -> None:
+        if self._flex_combo is None:
+            return
+        margins = self.contentsMargins()
+        inner = max(0, row_width - margins.left() - margins.right())
+        target = self._combo_width_for(inner)
+        if self._flex_combo.minimumWidth() != target or self._flex_combo.maximumWidth() != target:
+            self._flex_combo.setFixedWidth(target)
 
     def setGeometry(self, rect) -> None:
         self.setDirection(self.Direction.TopToBottom if self._stacked(rect.width()) else self.Direction.LeftToRight)
@@ -887,15 +997,17 @@ class ThemeModeSegment(QWidget):
     def reapply_styles(self) -> None:
         from sayink.ui import design_tokens as tok
 
-        self._host.setStyleSheet(f"""
+        _set_css(
+            self._host,
+            f"""
             QFrame#themeModeSegment {{
                 background: {tok.SURFACE_PEARL};
                 border: 1px solid {tok.BORDER};
                 border-radius: {tok.RADIUS_MD}px;
             }}
-        """)
-        for btn in self._buttons:
-            btn.setStyleSheet(f"""
+        """,
+        )
+        btn_css = f"""
                 QPushButton#themeModeSegBtn {{
                     border: 2px solid transparent;
                     background: transparent;
@@ -916,7 +1028,9 @@ class ThemeModeSegment(QWidget):
                     color: {tok.TEXT};
                 }}
                 QPushButton#themeModeSegBtn:focus {{ border-color: {tok.ACCENT_FOCUS}; }}
-            """)
+            """
+        for btn in self._buttons:
+            _set_css(btn, btn_css)
 
 
 def device_selection_link(text: str = "手动选择音频设备") -> QPushButton:
@@ -933,7 +1047,9 @@ def device_selection_link(text: str = "手动选择音频设备") -> QPushButton
 def paint_device_selection_link(btn: QPushButton) -> None:
     from sayink.ui import design_tokens as tok
 
-    btn.setStyleSheet(f"""
+    _set_css(
+        btn,
+        f"""
         QPushButton#deviceSelectionLink {{
             color: {tok.ACCENT_TEXT}; background: transparent; border: none;
             border-bottom: 1px solid transparent;
@@ -945,7 +1061,8 @@ def paint_device_selection_link(btn: QPushButton) -> None:
             border: none;
             border-bottom: 1px solid {tok.ACCENT_FOCUS};
         }}
-    """)
+    """,
+    )
 
 
 def _option_text_column(title: str, subtitle: str) -> QWidget:
@@ -1131,7 +1248,7 @@ class ToggleOptionRow(QWidget):
 
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         self.setProperty("accessibleRole", "CheckBox")
         self.setProperty("accessibleChecked", False)
         self._switch.toggled.connect(
@@ -1156,7 +1273,7 @@ class ToggleOptionRow(QWidget):
         slot_lay.setContentsMargins(0, 0, 0, 0)
         slot_lay.addWidget(self._switch)
 
-        lay = QHBoxLayout(self)
+        lay = _ControlRowLayout(self)
         lay.setContentsMargins(0, 0, 16, 0)
         lay.setSpacing(12)
         lay.addWidget(text_col, 1)
@@ -1166,18 +1283,20 @@ class ToggleOptionRow(QWidget):
     def reapply_styles(self) -> None:
         from sayink.ui import design_tokens as tok
 
+        title_css = (
+            f"color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; font-weight: 400;"
+            f" background: transparent;"
+        )
+        sub_css = (
+            f"color: {tok.TEXT_DIM}; font-size: {tok.TYPE_FOOTNOTE}px;"
+            f" background: transparent;"
+        )
         for label in self.findChildren(QLabel):
             role = label.property("viRole")
             if role == "rowTitle":
-                label.setStyleSheet(
-                    f"color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; font-weight: 400;"
-                    f" background: transparent;"
-                )
+                _set_css(label, title_css)
             elif role == "rowSubtitle":
-                label.setStyleSheet(
-                    f"color: {tok.TEXT_DIM}; font-size: {tok.TYPE_FOOTNOTE}px;"
-                    f" background: transparent;"
-                )
+                _set_css(label, sub_css)
         self._sync_row_style()
         self._switch.update()
 
@@ -1279,6 +1398,7 @@ def sync_group_tab_stop(group) -> None:
     Qt only drops TabFocus from the other buttons once one of them has had
     focus; before that, Tab entered the group at the first button in order
     instead of the checked card (U-07)."""
+    checked = group.checkedButton()
     for button in group.buttons():
         base = button.property("baseFocusPolicy")
         if base is None:
@@ -1290,6 +1410,11 @@ def sync_group_tab_stop(group) -> None:
             policy = Qt.FocusPolicy(base & ~Qt.FocusPolicy.TabFocus)
         if button.focusPolicy() != policy:
             button.setFocusPolicy(policy)
+        if not button.isChecked() and button.hasFocus():
+            if isinstance(checked, QRadioButton):
+                checked.setFocus()
+            else:
+                button.clearFocus()
 
 
 class SettingsPage(QScrollArea):
@@ -1365,18 +1490,36 @@ class SettingsPage(QScrollArea):
         viewport = self.viewport()
         viewport.setObjectName("settingsPageViewport")
         viewport.setAutoFillBackground(True)
-        viewport.setStyleSheet(
-            f"QWidget#settingsPageViewport {{ background: {live.BG}; }}"
+        _set_css(
+            viewport,
+            f"QWidget#settingsPageViewport {{ background: {live.BG}; }}",
         )
         body = self.widget()
         if body is None:
             return
         body.setObjectName("settingsPageBody")
         body.setAutoFillBackground(True)
-        body.setStyleSheet(f"QWidget#settingsPageBody {{ background: {live.BG}; }}")
+        _set_css(body, f"QWidget#settingsPageBody {{ background: {live.BG}; }}")
 
     def reapply_styles(self) -> None:
         self._paint_page_surface()
+
+    def _sync_responsive_combo_widths(self) -> None:
+        body = self.widget()
+        if body is None:
+            return
+        vp_w = self.viewport().width()
+        if vp_w <= 0:
+            return
+        margins = self._layout.contentsMargins()
+        card_w = min(tok.CONTENT_MAX_WIDTH, max(240, vp_w - margins.left() - margins.right() - 2))
+        for row_lay in body.findChildren(_ControlRowLayout):
+            row_lay.sync_combo_width_for_row(card_w)
+
+    def resizeEvent(self, event) -> None:
+        self._sync_responsive_combo_widths()
+        super().resizeEvent(event)
+        self._sync_responsive_combo_widths()
 
     def set_compact(self, compact: bool = True) -> None:
         m = tok.SETTINGS_CONTENT_MARGINS if compact else (PAGE_MARGIN_H, PAGE_MARGIN_V, PAGE_MARGIN_H, PAGE_MARGIN_V)

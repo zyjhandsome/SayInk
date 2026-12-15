@@ -1124,8 +1124,10 @@ def test_tray_menu_has_history_entry_signal(qapp):
     tray.hide()
 
 
-def test_app_show_history_window_reuses_single_window(qapp, monkeypatch):
+def test_app_show_history_window_reuses_single_window(qapp, tmp_path, monkeypatch):
     from unittest.mock import MagicMock
+
+    from sayink.config import Config
 
     created: list[object] = []
 
@@ -1168,13 +1170,8 @@ def test_app_show_history_window_reuses_single_window(qapp, monkeypatch):
             pass
 
     monkeypatch.setattr("sayink.app.MainWindow", FakeMainWindow)
-    app = App.__new__(App)
-    app._config = object()
-    app._history = object()
+    app = App.create_headless(Config(config_dir=tmp_path))
     app._main = None
-    app._pending_segment_count = 0
-    app._hotkey_mgr = MagicMock()
-    app._updates = MagicMock()
     app.apply_appearance_theme = lambda: None
     app._sync_settings_runtime_status = lambda: None
 

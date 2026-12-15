@@ -505,6 +505,8 @@ def test_download_then_start_waits_for_the_batch(ok, message) -> None:
 AUTO_MINUTES = {
     "llm.api_url": "http://192.168.1.10:8000/v1", "llm.api_key": "k", "llm.model_name": "m",
     "meeting.auto_generate": True, "audio.trigger_mode": "hotkey",
+    "meeting.confirmed_remote_hosts": ["http://192.168.1.10:8000"],
+    "meeting.confirmed_remote_scopes": {"http://192.168.1.10:8000": "minutes"},
 }
 # Varied on purpose: repeated phrases are dropped as ASR hallucinations.
 LONG_TEXT = (
@@ -599,7 +601,9 @@ def test_start_resumes_minutes_queued_before_the_last_quit() -> None:
         _end_and_wait(app, h, meeting_id)
         # Left in the queue by the previous run.
         h["config"].set("meeting.auto_generate", True)
-        app.meeting.store.enqueue_generation(meeting_id, "general", priority=QUEUE_PRIORITY_AUTO)
+        app.meeting.store.enqueue_generation(
+            meeting_id, "general", priority=QUEUE_PRIORITY_AUTO, target_origin="http://192.168.1.10:8000",
+        )
         app.meeting.store.flush()
         requests = []
         with patch.object(app._meeting._generator, "generate", requests.append):

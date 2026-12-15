@@ -649,11 +649,13 @@ class MainWindow(QWidget):
         self._history.setObjectName(PAGE_OBJECT_NAMES[0])
         self._meeting = self._build_meeting_page()
         self._meeting.setObjectName(PAGE_OBJECT_NAMES[1])
-        self._settings = SettingsWindow(self._config, self)
+        self._settings = SettingsWindow(self._config, self, defer_heavy_pages=True)
         self._settings.setObjectName(PAGE_OBJECT_NAMES[2])
         set_history_store = getattr(self._settings, "set_history_store", None)
         if callable(set_history_store):
             set_history_store(self._history_store)
+        if self._meeting_controller is not None:
+            self._settings.set_restore_busy_checker(self._meeting_controller.blocks_data_restore)
         self._stack.addWidget(self._history)
         self._stack.addWidget(self._meeting)
         self._stack.addWidget(self._settings)
@@ -671,6 +673,7 @@ class MainWindow(QWidget):
         self._settings.settings_changed.connect(self._refresh_usage_summary)
         self._settings.hotkey_updated.connect(self._refresh_usage_summary)
         self._settings.usage_hint_changed.connect(self._refresh_usage_summary)
+        self._settings.data_restored.connect(self._on_data_restored)
         self._history.history_preferences_requested.connect(self._open_history_preferences)
         self._history.meeting_created.connect(self._open_promoted_meeting)
         self._history.ai_settings_requested.connect(self._open_ai_connection)
@@ -723,6 +726,17 @@ class MainWindow(QWidget):
     def _on_glossary_learned(self) -> None:
         self._settings.general_page.load_recognition_and_meeting(self._config)
         self._settings.recognition_changed.emit()
+
+    def _on_data_restored(self) -> None:
+        refresh_hist = getattr(self._history, "refresh", None)
+        if callable(refresh_hist):
+            refresh_hist()
+        if self._meeting_controller is not None:
+            self._meeting.invalidate_local_audio_caches()
+        refresh_meet = getattr(self._meeting, "refresh", None)
+        if callable(refresh_meet):
+            refresh_meet()
+        self._refresh_usage_summary()
 
     def _enable_shortcuts(self, enabled: bool) -> None:
         for shortcut in self._shortcuts:

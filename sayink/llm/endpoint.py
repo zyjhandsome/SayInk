@@ -97,6 +97,22 @@ def request_netloc(parsed: ParseResult) -> str:
     return host
 
 
+def is_loopback_endpoint(url: str) -> bool:
+    """True strictly for loopback addresses on this machine (``localhost``, ``127.0.0.0/8``, ``::1``)."""
+    _parsed, host, error = url_parts(url)
+    if error:
+        return False
+    cleaned = host.strip("[]").lower()
+    if not host_is_clean(cleaned):
+        return False
+    if cleaned == "localhost" or cleaned.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
 def is_local_endpoint(url: str) -> bool:
     """True for localhost, private/LAN IPs, Tailscale CGNAT, ``*.local``, or single-label hosts."""
     _parsed, host, error = url_parts(url)
@@ -338,3 +354,192 @@ def http_client_options(mode: str, url: str = "", suffixes: str = "") -> dict[st
             log.warning("自定义 CA 证书加载失败（%s），回退系统证书库", exc)
             options["verify"] = ssl.create_default_context()
     return options
+
+
+_DEFAULT_SCHEME_PORTS: dict[str, int] = {"http": 80, "https": 443}
+
+
+def effective_scheme_port(scheme: str, port: int | None) -> int:
+    if port is not None:
+        return int(port)
+    return _DEFAULT_SCHEME_PORTS.get(scheme.lower(), 443)
+
+
+def format_remote_origin(scheme: str, host: str, port: int | None = None) -> str:
+    norm_scheme = scheme.lower()
+    clean_host = host.strip("[]").lower()
+    eff_port = effective_scheme_port(norm_scheme, port)
+    bracketed = f"[{clean_host}]" if ":" in clean_host else clean_host
+    if eff_port == _DEFAULT_SCHEME_PORTS.get(norm_scheme):
+        return f"{norm_scheme}://{bracketed}"
+    return f"{norm_scheme}://{bracketed}:{eff_port}"
+
+
+def parse_bare_host_port(item: str) -> tuple[str, int | None] | None:
+    stripped = item.strip()
+    if not stripped:
+        return None
+    unbracketed = stripped.strip("[]")
+    try:
+        ipaddress.ip_address(unbracketed)
+        return unbracketed.lower(), None
+    except ValueError:
+        pass
+    parsed, raw_host, error = url_parts(f"https://{stripped}")
+    if error or parsed is None:
+        return None
+    hostname = raw_host.strip("[]").lower()
+    if not hostname or not host_is_clean(hostname):
+        return None
+    return hostname, parsed.port
+
+
+def confirmed_remote_origins(entries: object) -> set[tuple[str, str, int]]:
+    """Parse persisted remote-host consent entries into ``(scheme, host, port)`` tuples."""
+    if not isinstance(entries, (list, tuple, set)):
+        return set()
+    origins: set[tuple[str, str, int]] = set()
+    for raw in entries:
+        item = str(raw or "").strip().lower()
+        if not item:
+            continue
+        if "://" in item:
+            cleaned, _removed = redact_url_userinfo(item)
+            parsed, raw_host, error = url_parts(cleaned)
+            host = raw_host.strip("[]").lower()
+            if (
+                not error
+                and parsed is not None
+                and parsed.scheme in {"http", "https"}
+                and host
+                and host_is_clean(host)
+            ):
+                scheme = parsed.scheme.lower()
+                origins.add((scheme, host, effective_scheme_port(scheme, parsed.port)))
+        else:
+            # Legacy bare-hostname entries stay scoped to HTTPS (unless explicit scheme:// was saved)
+            # so downgrading https://host -> http://host or switching ports requires confirmation.
+            bare = parse_bare_host_port(item)
+            if bare is not None:
+                hostname, explicit_port = bare
+                origins.add(("https", hostname, effective_scheme_port("https", explicit_port)))
+    return origins
+
+
+def remote_origin_for_url(
+    api_url: str,
+    *,
+    proxy_bypass_suffixes: str = "",
+    require_valid_api_url: bool = False,
+) -> str:
+    """Return canonical ``scheme://host[:port]`` for a non-loopback endpoint, or ``""`` when loopback/invalid."""
+    raw = (api_url or "").strip()
+    if not raw:
+        return ""
+    cleaned, _removed = redact_url_userinfo(raw)
+    if require_valid_api_url and api_url_error(cleaned, proxy_bypass_suffixes=proxy_bypass_suffixes) is not None:
+        return ""
+    if is_loopback_endpoint(cleaned):
+        return ""
+    parsed, raw_host, error = url_parts(cleaned)
+    if error or parsed is None:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    host = raw_host.strip("[]").lower()
+    if not host or not host_is_clean(host) or scheme not in {"http", "https"}:
+        return ""
+    port = effective_scheme_port(scheme, parsed.port)
+    return format_remote_origin(scheme, host, port)
+
+
+def remote_origin_needing_confirmation(
+    api_url: str,
+    confirmed_hosts: object,
+    *,
+    proxy_bypass_suffixes: str = "",
+    require_valid_api_url: bool = False,
+) -> str:
+    """Return canonical ``scheme://host[:port]`` when remote and not yet confirmed, else ``""``."""
+    origin = remote_origin_for_url(
+        api_url,
+        proxy_bypass_suffixes=proxy_bypass_suffixes,
+        require_valid_api_url=require_valid_api_url,
+    )
+    if not origin:
+        return ""
+    parsed, raw_host, error = url_parts(origin)
+    if error or parsed is None:
+        return origin
+    scheme = (parsed.scheme or "").lower()
+    host = raw_host.strip("[]").lower()
+    port = effective_scheme_port(scheme, parsed.port)
+    confirmed = confirmed_remote_origins(confirmed_hosts)
+    return "" if (scheme, host, port) in confirmed else origin
+
+
+def _confirmation_target(host: str, current_api_url: str) -> str:
+    item = (host or "").strip().lower()
+    if "://" in item:
+        return remote_origin_for_url(item)
+    bare = parse_bare_host_port(item)
+    if bare is None:
+        return ""
+    hostname, port = bare
+    # A bare name inherits the current scheme/port only for the same host.
+    scheme = "https"
+    current = remote_origin_for_url(current_api_url)
+    if current:
+        parsed, raw_host, error = url_parts(current)
+        if not error and parsed is not None and raw_host.strip("[]").lower() == hostname:
+            scheme = parsed.scheme
+            if port is None:
+                port = parsed.port
+    return remote_origin_for_url(format_remote_origin(scheme, hostname, effective_scheme_port(scheme, port)))
+
+
+def confirm_remote_origin(
+    config: Any,
+    config_key: str,
+    host: str,
+    *,
+    current_api_url: str = "",
+) -> str:
+    """Persist and return the exact canonical origin the user confirmed."""
+    canonical = _confirmation_target(host, current_api_url)
+    if not canonical:
+        return ""
+    raw_existing = config.get(config_key, [])
+    hosts = list(raw_existing) if isinstance(raw_existing, (list, tuple, set)) else []
+    if remote_origin_needing_confirmation(canonical, hosts):
+        hosts.append(canonical)
+        config.set(config_key, hosts)
+    return canonical
+
+
+def llm_remote_host_needing_confirmation(
+    config: Any,
+    api_url_override: str | None = None,
+) -> str:
+    """Return ``scheme://host[:port]`` when dictation LLM endpoint is remote and unconfirmed."""
+    raw = (
+        api_url_override
+        if api_url_override is not None
+        else str(config.get("llm.api_url", "") or "")
+    )
+    suffixes = str(config.get("llm.proxy_bypass_suffixes", "") or "")
+    return remote_origin_needing_confirmation(
+        raw,
+        config.get("llm.confirmed_remote_hosts", []),
+        proxy_bypass_suffixes=suffixes,
+        require_valid_api_url=True,
+    )
+
+
+def confirm_llm_remote_host(config: Any, host: str) -> None:
+    """Persist ``host`` in ``llm.confirmed_remote_hosts`` in canonical ``scheme://host[:port]`` form."""
+    confirm_remote_origin(
+        config,
+        "llm.confirmed_remote_hosts",
+        host,
+        current_api_url=str(config.get("llm.api_url", "") or ""),
+    )

@@ -236,8 +236,8 @@ class MinutesWorker(QThread):
     finished_ok = pyqtSignal(object)  # MinutesResult
     error = pyqtSignal(str)
 
-    def __init__(self, request: MinutesRequest):
-        super().__init__()
+    def __init__(self, request: MinutesRequest, parent=None):
+        super().__init__(parent)
         self._req = request
         self._cancelled = False
         self._cancellation = Cancellation()

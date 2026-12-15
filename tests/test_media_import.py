@@ -879,9 +879,9 @@ def test_batch_media_import_reuses_dedicated_recognizer_until_queue_drains(tmp_p
     f1.write_bytes(b"RIFF")
     f2.write_bytes(b"RIFF")
 
-    with app_harness() as harness:
+    with app_harness() as harness, monkeypatch.context() as recognizer_patch:
         app = harness["app"]
-        monkeypatch.setattr("sayink.app.SpeechRecognizer", SpeechRecognizer)
+        recognizer_patch.setattr("sayink.app.SpeechRecognizer", SpeechRecognizer)
 
         class _Resident(SpeechRecognizer):
             current_model_id = "sense-voice"

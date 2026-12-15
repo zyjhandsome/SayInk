@@ -111,13 +111,19 @@ def test_joined_slices_collapse_a_filler_loop_across_the_boundary():
 
 @pytest.mark.parametrize("retry", [["", ""], [RuntimeError("native failure")],
                                    ["很多字" * 80, "很多字" * 80]])
-def test_unsuccessful_overflow_retry_preserves_first_result(retry):
+def test_unsuccessful_overflow_retry_preserves_first_result_collapsed(retry):
     from sayink.speech_recognizer import decode_asr_slice
 
     original = "那个车，" * 40
     rec = SequenceRecognizer([original, *retry])
-    assert decode_asr_slice(rec, np.ones(2 * RATE, np.float32)) == original
+    assert decode_asr_slice(rec, np.ones(2 * RATE, np.float32)) == "那个车，"
     assert len(rec.audio) <= 3
+
+    # Whole-sentence repetition that overflowed a 2 s clip still preserves the
+    # first pass verbatim when the retry fails (sentence terminators are never folded).
+    sentence_overflow = "请注意。" * 30
+    rec_sent = SequenceRecognizer([sentence_overflow, *retry])
+    assert decode_asr_slice(rec_sent, np.ones(2 * RATE, np.float32)) == sentence_overflow
 
 
 def test_cancelled_overflow_does_not_start_another_native_decode():
@@ -125,8 +131,60 @@ def test_cancelled_overflow_does_not_start_another_native_decode():
 
     original = "那个车，" * 40
     rec = SequenceRecognizer([original])
-    assert decode_asr_slice(rec, np.ones(2 * RATE, np.float32), cancelled=lambda: True) == original
+    assert decode_asr_slice(rec, np.ones(2 * RATE, np.float32), cancelled=lambda: True) == "那个车，"
     assert len(rec.audio) == 1
+
+
+@pytest.mark.parametrize("seconds", [1, 2, 5, 8, 15])
+def test_phrase_loop_under_length_budget_retries_and_recovers_or_collapses(seconds):
+    from sayink.speech_recognizer import decode_asr_slice
+
+    sample = "所有可以解" + "都已" * 17
+    clip = np.ones(seconds * RATE, np.float32)
+
+    # 1) Acoustic retry recovers the actual words even on 8 s / 15 s meeting segments.
+    rec_recover = SequenceRecognizer([sample, "所有可以解决，", "都已经闭环"])
+    assert decode_asr_slice(rec_recover, clip) == "所有可以解决，都已经闭环"
+    assert len(rec_recover.audio) == 3
+
+    # 2) When the second half still loops on the tail, the prefix stays and the loop folds to one copy.
+    rec_still_loops = SequenceRecognizer([sample, "所有可以解", "都已" * 14])
+    assert decode_asr_slice(rec_still_loops, clip) == "所有可以解都已"
+    assert len(rec_still_loops.audio) == 3
+
+    # 3) When both halves come back empty, the first pass's prefix is preserved with the loop folded.
+    rec_empty = SequenceRecognizer([sample, "", ""])
+    assert decode_asr_slice(rec_empty, clip) == "所有可以解都已"
+    assert len(rec_empty.audio) == 3
+
+
+@pytest.mark.parametrize("spoken,expected", [
+    ("所有可以解" + "都已" * 17, "所有可以解都已"),
+    ("目前进度" + "可以" * 6, "目前进度可以"),
+    ("所有可以解" + "都已都已，都已都已，都已都已，都已都已", "所有可以解都已"),
+    ("我们出发吧" + "神の" * 20, "我们出发吧神の"),
+    ("I think " + "the " * 8 + "theater is open", "I think the theater is open"),
+    ("I think " + "the, " * 7 + "theater is open", "I think " + "the, " * 7 + "theater is open"),
+    ("请注意。" * 8, "请注意。" * 8),
+    ("那个车，" * 6, "那个车，" * 6),
+    ("哈" * 30, "哈" * 30),
+    ("哈哈，" * 15, "哈哈，" * 15),
+    (" ".join(["8888"] * 100), " ".join(["8888"] * 100)),
+])
+def test_general_repetition_loop_folding_preserves_valid_speech_and_word_boundaries(spoken, expected):
+    from sayink.speech_recognizer import compress_asr_repetition_loops
+
+    assert compress_asr_repetition_loops(spoken) == expected
+    assert compress_asr_repetition_loops(expected) == expected
+
+
+def test_joined_slices_collapse_a_general_phrase_loop_across_the_boundary():
+    from sayink.speech_recognizer import finish_slice_texts
+
+    # Neither slice alone reaches 6 glued repeats after the 12-char overlap seam
+    # unless combined: 5 copies + 7 copies minus 5 overlapped copies = 7 copies.
+    merged = finish_slice_texts(["所有可以解" + "都已" * 5, "都已" * 7 + "处理完毕。"])
+    assert merged == "所有可以解都已处理完毕。"
 
 
 @pytest.mark.parametrize("mode", ["single", "continuous", "meeting"])

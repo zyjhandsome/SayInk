@@ -977,9 +977,7 @@ class OutputPipeline:
         if pending is None:
             return None
         raw_text = pending.raw_text or output_text
-        if degraded_from_polish:
-            polished_text = output_text
-        elif pending.raw_text and output_text != pending.raw_text:
+        if degraded_from_polish or (pending.raw_text and output_text != pending.raw_text):
             polished_text = output_text
         else:
             polished_text = pending.polished_text

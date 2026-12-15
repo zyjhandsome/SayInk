@@ -29,7 +29,7 @@ from sayink.transcript_import import (
 from sayink.ui import design_tokens as tok
 from sayink.ui.app_styles import install_spinbox_wheel_guard
 from sayink.ui.native_dialog import native_file_dialog
-from sayink.ui.prompts import style_message_box
+from sayink.ui.prompts import retire_modal_dialog, style_message_box
 from sayink.ui import settings_styles as ss
 from sayink.ui.settings_components import ThemedCheckBox
 from sayink.ui.theme import sync_window_dark_titlebar
@@ -41,6 +41,18 @@ _ASYNC_PARSE_THRESHOLD_CHARS = 50_000
 _ASYNC_FILE_BYTES = 256 * 1024
 _DEBOUNCE_DELAY_MS = 180
 _DROP_SUFFIXES = {".txt", ".md", ".docx", ".srt", ".vtt", ".json"}
+_ACTIVE_IMPORT_WORKERS: set[QThread] = set()
+
+
+def _track_import_worker(worker: QThread) -> None:
+    """Keep ``worker`` alive outside short-lived QDialog parents until OS thread exits."""
+    _ACTIVE_IMPORT_WORKERS.add(worker)
+
+    def _release(w: QThread = worker) -> None:
+        _ACTIVE_IMPORT_WORKERS.discard(w)
+        w.deleteLater()
+
+    worker.finished.connect(_release)
 
 
 class _PreviewParseWorker(QThread):
@@ -51,10 +63,17 @@ class _PreviewParseWorker(QThread):
         self._seq = seq
         self._text = text
         self._detect = detect
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
 
     def run(self) -> None:
+        if self._cancelled:
+            return
         parsed = parse_transcript(self._text, detect_structure=self._detect)
-        self.finished_parse.emit(self._seq, parsed)
+        if not self._cancelled:
+            self.finished_parse.emit(self._seq, parsed)
 
 
 class _AsyncFileLoader(QThread):
@@ -65,10 +84,18 @@ class _AsyncFileLoader(QThread):
         self._seq = seq
         self._path = path
         self._detect = detect
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
 
     def run(self) -> None:
+        if self._cancelled:
+            return
         try:
             text = read_transcript_file(self._path, max_bytes=_MAX_FILE_BYTES)
+            if self._cancelled:
+                return
             if len(text) > _MAX_CHARS:
                 self.finished_load.emit(
                     self._seq,
@@ -79,11 +106,14 @@ class _AsyncFileLoader(QThread):
                 )
                 return
             parsed = parse_transcript(text, detect_structure=self._detect)
-            self.finished_load.emit(self._seq, str(self._path), text, parsed, "")
+            if not self._cancelled:
+                self.finished_load.emit(self._seq, str(self._path), text, parsed, "")
         except TranscriptDecodeError as exc:
-            self.finished_load.emit(self._seq, str(self._path), "", None, str(exc))
+            if not self._cancelled:
+                self.finished_load.emit(self._seq, str(self._path), "", None, str(exc))
         except OSError as exc:
-            self.finished_load.emit(self._seq, str(self._path), "", None, f"无法读取文件：{exc}")
+            if not self._cancelled:
+                self.finished_load.emit(self._seq, str(self._path), "", None, f"无法读取文件：{exc}")
 
 
 class TranscriptImportDialog(QDialog):
@@ -266,8 +296,14 @@ class TranscriptImportDialog(QDialog):
         for attr in ("_parse_worker", "_file_worker"):
             worker = getattr(self, attr, None)
             setattr(self, attr, None)
-            if worker is not None and worker.isRunning():
-                worker.wait(500)
+            if worker is not None:
+                cancel_fn = getattr(worker, "cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
+                try:
+                    worker.disconnect(self)
+                except (TypeError, RuntimeError):
+                    pass
 
     def done(self, result: int) -> None:
         self._cleanup_workers()
@@ -307,8 +343,11 @@ class TranscriptImportDialog(QDialog):
         discard = box.addButton("放弃", QMessageBox.ButtonRole.DestructiveRole)
         box.setDefaultButton(stay)
         style_message_box(box, primary=discard, destructive=True)
-        box.exec()
-        return box.clickedButton() is discard
+        try:
+            box.exec()
+            return box.clickedButton() is discard
+        finally:
+            retire_modal_dialog(box)
 
     def _confirm_replace(self) -> bool:
         box = QMessageBox(self)
@@ -320,8 +359,11 @@ class TranscriptImportDialog(QDialog):
         replace = box.addButton("替换", QMessageBox.ButtonRole.AcceptRole)
         box.setDefaultButton(stay)
         style_message_box(box, primary=replace)
-        box.exec()
-        return box.clickedButton() is replace
+        try:
+            box.exec()
+            return box.clickedButton() is replace
+        finally:
+            retire_modal_dialog(box)
 
     def reapply_theme(self) -> None:
         self.setStyleSheet(
@@ -357,7 +399,7 @@ class TranscriptImportDialog(QDialog):
         self._file_btn.setStyleSheet(ss.BTN_GHOST_SM)
         self._use_file_time_btn.setStyleSheet(ss.BTN_GHOST_SM)
         self._keep_current_btn.setStyleSheet(ss.BTN_GHOST_SM)
-        self._cancel_btn.setStyleSheet(ss.BTN_GHOST_SM)
+        self._cancel_btn.setStyleSheet(ss.BTN_GHOST)
         self._ok.setStyleSheet(ss.BTN_PRIMARY)
         self._detect.update()
         text_len = max(0, self._edit.document().characterCount() - 1)
@@ -417,16 +459,28 @@ class TranscriptImportDialog(QDialog):
         return self._parsed_value
 
     def _schedule_async_parse(self, text: str, detect: bool) -> None:
+        from PyQt6 import sip
+        import weakref
+
+        prev = self._parse_worker
+        if prev is not None:
+            cancel_fn = getattr(prev, "cancel", None)
+            if callable(cancel_fn):
+                cancel_fn()
         self._parse_seq += 1
         seq = self._parse_seq
-        worker = _PreviewParseWorker(seq, text, detect, self)
+        worker = _PreviewParseWorker(seq, text, detect, None)
         self._parse_worker = worker
-        worker.finished_parse.connect(
-            lambda done_seq, parsed_obj, expected_key=(text, detect): self._on_async_parse_done(
-                done_seq, expected_key, parsed_obj
-            )
-        )
-        worker.finished.connect(worker.deleteLater)
+        _track_import_worker(worker)
+        self_ref = weakref.ref(self)
+
+        def _deliver(done_seq: int, parsed_obj, expected_key=(text, detect)) -> None:
+            dlg = self_ref()
+            if dlg is None or sip.isdeleted(dlg):
+                return
+            dlg._on_async_parse_done(done_seq, expected_key, parsed_obj)
+
+        worker.finished_parse.connect(_deliver)
         worker.start()
 
     def _on_async_parse_done(self, seq: int, key: tuple[str, bool], parsed_obj) -> None:
@@ -563,15 +617,27 @@ class TranscriptImportDialog(QDialog):
             self._ok.setEnabled(False)
             self._preview.setText(f"正在读取「{target.name}」…")
             self._style_preview(error=False)
+            from PyQt6 import sip
+            import weakref
+
+            prev_loader = getattr(self, "_file_worker", None)
+            if prev_loader is not None:
+                cancel_fn = getattr(prev_loader, "cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
             detect_now = self.detect_structure()
-            loader = _AsyncFileLoader(seq, target, detect_now, self)
+            loader = _AsyncFileLoader(seq, target, detect_now, None)
             self._file_worker = loader
-            loader.finished_load.connect(
-                lambda done_seq, p_str, txt, parsed_obj, err, note=pending_note, d=detect_now: self._on_async_file_loaded(
-                    done_seq, Path(p_str), txt, parsed_obj, err, note, d
-                )
-            )
-            loader.finished.connect(loader.deleteLater)
+            _track_import_worker(loader)
+            self_ref = weakref.ref(self)
+
+            def _deliver_file(done_seq, p_str, txt, parsed_obj, err, note=pending_note, d=detect_now) -> None:
+                dlg = self_ref()
+                if dlg is None or sip.isdeleted(dlg):
+                    return
+                dlg._on_async_file_loaded(done_seq, Path(p_str), txt, parsed_obj, err, note, d)
+
+            loader.finished_load.connect(_deliver_file)
             loader.start()
             return True
         try:

@@ -180,9 +180,11 @@ class TestAppSignals:
 
 
 class TestTrayMenuDoesNotLeaveMainWindowStuck:
-    def test_closing_the_tray_menu_reactivates_the_main_window(self, monkeypatch):
+    def test_closing_the_tray_menu_reactivates_the_main_window(self, tmp_path, monkeypatch):
+        from sayink.config import Config
+
         QApplication.instance() or QApplication(sys.argv)
-        app = App.__new__(App)
+        app = App.create_headless(Config(config_dir=tmp_path))
         main = MagicMock()
         main.isVisible.return_value = True
         app._main = main
@@ -199,9 +201,11 @@ class TestTrayMenuDoesNotLeaveMainWindowStuck:
         main.raise_.assert_called_once()
         main.activateWindow.assert_called_once()
 
-    def test_menu_close_does_not_steal_focus_from_another_window(self):
+    def test_menu_close_does_not_steal_focus_from_another_window(self, tmp_path):
+        from sayink.config import Config
+
         QApplication.instance() or QApplication(sys.argv)
-        app = App.__new__(App)
+        app = App.create_headless(Config(config_dir=tmp_path))
         main = MagicMock()
         main.isVisible.return_value = True
         app._main = main
@@ -848,7 +852,9 @@ class TestBeginTranscription:
             h["floating"].show_error.assert_called()
 
 
-def test_main_window_build_failure_is_reported_and_retried(monkeypatch):
+def test_main_window_build_failure_is_reported_and_retried(tmp_path, monkeypatch):
+    from sayink.config import Config
+
     attempts = []
 
     def broken_main_window(*_args, **_kwargs):
@@ -856,11 +862,8 @@ def test_main_window_build_failure_is_reported_and_retried(monkeypatch):
         raise UnicodeEncodeError("locale", "会", 0, 1, "encoding error")
 
     monkeypatch.setattr("sayink.app.MainWindow", broken_main_window)
-    app = App.__new__(App)
-    app._config = object()
-    app._history = object()
+    app = App.create_headless(Config(config_dir=tmp_path))
     app._main = None
-    app._tray = MagicMock()
 
     app._show_main_window()
     app._show_main_window("history")

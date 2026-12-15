@@ -753,7 +753,7 @@ class TestTranscribeWorkerRun:
 
         bad = np.array([np.nan, np.nan], dtype=np.float32)
         worker = TranscribeWorker(_FakeRecognizer(), bad)
-        results, errors = self._run(worker)
+        _results, errors = self._run(worker)
         assert errors and "音频数据无效" in errors[0]
 
     def test_run_cancelled_does_nothing(self):
@@ -1619,6 +1619,63 @@ class TestDynamicQuietAsrAudio:
         assert worker.quiet_speech is None
         worker.run()
         assert any(len(w) == rate and np.array_equal(w, soft) for w in seen)
+
+    def test_normal_speech_with_long_headset_breath_tail_is_trimmed_and_never_whisper_boosted(self):
+        from types import SimpleNamespace
+        from sayink.speech_recognizer import (
+            decode_asr_slice,
+            prepare_quiet_asr_audio,
+            trim_asr_excess_silence,
+        )
+
+        rate = 16000
+        t_speech = np.arange(int(0.8 * rate), dtype=np.float32) / rate
+        speech = (0.04 * np.sin(2 * np.pi * 210 * t_speech)).astype(np.float32)
+        rng = np.random.default_rng(7)
+        tail = rng.normal(0.0, 0.00025, int(9.2 * rate)).astype(np.float32)
+        # Single 15 ms keyboard click deep in the tail must not block tail trimming.
+        tail[int(5.0 * rate) : int(5.015 * rate)] = 0.015
+        clip = np.concatenate([speech, tail]).astype(np.float32)
+
+        # Even without trimming, >=100 ms of normal speech prevents 90th-percentile whisper boost.
+        np.testing.assert_array_equal(prepare_quiet_asr_audio(clip, rate, assume_speech=None), clip)
+
+        trimmed = trim_asr_excess_silence(clip, rate)
+        assert int(1.2 * rate) <= trimmed.size <= int(1.5 * rate)
+        np.testing.assert_array_equal(trimmed[: speech.size], speech)
+
+        # Soft trailing syllable (>= 40 ms at 0.002 RMS) before a 3 s dead-air tail stays intact.
+        soft_tail_word = (0.003 * np.sin(2 * np.pi * 240 * np.arange(int(0.08 * rate), dtype=np.float32) / rate)).astype(
+            np.float32
+        )
+        clip_with_soft_end = np.concatenate(
+            [speech, np.zeros(int(0.15 * rate), np.float32), soft_tail_word, np.zeros(int(3.0 * rate), np.float32)]
+        )
+        trimmed_soft = trim_asr_excess_silence(clip_with_soft_end, rate)
+        expected_voiced_end = speech.size + int(0.15 * rate) + soft_tail_word.size
+        assert trimmed_soft.size >= expected_voiced_end + int(0.45 * rate)
+        assert trimmed_soft.size < clip_with_soft_end.size - int(2.0 * rate)
+
+        # During 2-half repetition retry, a quiet second half reuses whole-clip gain (no 32x noise boost).
+        seen_waveforms = []
+        outputs = iter(["所有可以解" + "都已" * 17, "所有可以解决", ""])
+
+        class RetryRec:
+            def create_stream(self):
+                return SimpleNamespace(
+                    result=SimpleNamespace(text=next(outputs)),
+                    accept_waveform=lambda _r, wav: seen_waveforms.append(wav.copy()),
+                )
+
+            def decode_stream(self, _s):
+                pass
+
+        two_sec_half_silent = np.concatenate(
+            [speech, rng.normal(0.0, 0.0003, int(1.2 * rate)).astype(np.float32)]
+        )
+        assert decode_asr_slice(RetryRec(), two_sec_half_silent, quiet_speech=None) == "所有可以解决"
+        assert len(seen_waveforms) == 3
+        assert float(np.max(np.abs(seen_waveforms[2]))) < 0.005
 
 
 class TestAuxModelBoundaryGuards:

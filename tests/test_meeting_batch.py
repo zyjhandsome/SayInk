@@ -246,21 +246,39 @@ def test_deleting_the_edited_meeting_does_not_overwrite_another(config, tmp_path
         history.close(timeout=2)
 
 
-def test_batch_generate_uses_the_default_template_not_the_open_meeting(config, tmp_path, monkeypatch):
-    page, controller, history, first, _second = _page(config, tmp_path)
+def test_batch_generate_follows_selected_template_without_inheriting_passive_meeting_template(
+    config, tmp_path, monkeypatch
+):
+    page, controller, history, first, second = _page(config, tmp_path)
     try:
         config.set("meeting.template_id", "general")
+        # Passive open of a meeting whose older saved notes used 'executive' keeps batch default 'general'
+        controller.store.save_notes(
+            first.id, template_id="executive", model="m", json_payload="", markdown="# 高管摘要\n", duration_ms=1,
+        )
+        assert controller.store.flush()
         page.show_meeting(first.id)
-        page._template_combo.setCurrentIndex(page._template_combo.findData("refine"))
         seen = []
         monkeypatch.setattr(
             controller, "enqueue_minutes",
-            lambda ids, template_id=None: seen.append(template_id) or (1, 0),
+            lambda ids, template_id=None, **_kw: seen.append(template_id) or (1, 0),
         )
         page._set_batch_mode(True)
         page._select_loaded_meetings()
         page._generate_selected_meetings()
         assert seen == ["general"]
+
+        # P09: Explicitly choosing 'refine' in detail view syncs into batch mode and queues 'refine'
+        seen.clear()
+        page._set_batch_mode(False)
+        page.show_meeting(second.id)
+        page._template_combo.setCurrentIndex(page._template_combo.findData("refine"))
+        page._set_batch_mode(True)
+        assert page._batch_template_combo.currentData() == "refine"
+        assert "整理" in page._batch_generate_btn.text()
+        page._select_loaded_meetings()
+        page._generate_selected_meetings()
+        assert seen == ["refine"]
     finally:
         page.deleteLater()
         controller.shutdown()

@@ -787,6 +787,15 @@ class TestRefinement:
             [RefinementUnit(1, 1, source)],
         )
 
+    def test_stuck_asr_phrase_loop_can_be_cleaned_during_refinement_without_compression_rejection(self):
+        source = "所有可以解" + "都已" * 45
+        edited = "所有可以解决的问题都已经闭环。"
+        paragraphs = validate_refinement(
+            {"paragraphs": [{"source_ids": [1], "text": edited}]},
+            [RefinementUnit(1, 1, source)],
+        )
+        assert paragraphs == [{"source_ids": [1], "text": edited}]
+
     def test_structured_refinement_preserves_markdown_through_generation(self, fake_httpx):
         lines = [
             TranscriptLine(0, 1, "API 试点只看登录和导出。如果用旧设备，导出限时15秒。"),

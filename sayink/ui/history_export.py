@@ -107,9 +107,9 @@ def history_shows_speakers(segments: list[SegmentRecord]) -> bool:
     ids = {int(segment.speaker_id) for segment in segments if int(segment.speaker_id) > 0}
     if any(segment.speaker_review for segment in segments):
         return True
-    return len(ids) >= 2 or bool(ids) and any(
+    return len(ids) >= 2 or (bool(ids) and any(
         segment.trigger_mode == "continuous" and int(segment.speaker_id) == 0 for segment in segments
-    )
+    ))
 
 
 def _segment_clock_ms(segment: SegmentRecord) -> int:

@@ -590,9 +590,9 @@ class TestWave1Item6SpeakerAliasAndMediaImport:
         audio_file = tmp_path / "sample.wav"
         audio_file.write_bytes(b"RIFF")
 
-        with app_harness() as h:
+        with app_harness() as h, monkeypatch.context() as recognizer_patch:
             app = h["app"]
-            monkeypatch.setattr("sayink.app.SpeechRecognizer", SpeechRecognizer)
+            recognizer_patch.setattr("sayink.app.SpeechRecognizer", SpeechRecognizer)
 
             # Real SpeechRecognizer subclass instance so isinstance(..., SpeechRecognizer) passes.
             class _ResidentRecognizer(SpeechRecognizer):

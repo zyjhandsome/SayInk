@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from sayink.asr_repetition import compress_asr_repetition_loops
+
 _THOUSANDS_SEP_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 # Words and lexicalized patterns containing negation characters without negating a claim.
@@ -390,11 +392,12 @@ def polish_rejection_reason(raw: str, polished: str) -> str:
     raw_compact = _WHITESPACE_RE.sub("", raw)
     polished_compact = _WHITESPACE_RE.sub("", polished)
     core = _FILLER_RE.sub("", raw_compact)
+    dedup_core = _FILLER_RE.sub("", _WHITESPACE_RE.sub("", compress_asr_repetition_loops(raw)))
     if not polished_compact:
         return "内容为空"
     if _CJK_OR_WORD_RE.search(core) and not _CJK_OR_WORD_RE.search(polished_compact):
         return "内容被大幅压缩"
-    if len(core) >= 12 and len(polished_compact) < len(core) * 0.4:
+    if len(dedup_core) >= 12 and len(polished_compact) < len(dedup_core) * 0.4:
         # A polish may drop filler and repetition, not most of the content.
         return "内容被大幅压缩"
     hard_answer = _HARD_ANSWER_PREFIX_RE.match(polished_compact)

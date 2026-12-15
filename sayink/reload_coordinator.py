@@ -317,6 +317,15 @@ class ReloadCoordinator:
         set_keep_fn = getattr(self.recorder, "set_recovery_keep_completed", None)
         if callable(set_keep_fn):
             set_keep_fn(save_audio)
+        set_ret_fn = getattr(self.recorder, "set_recovery_kept_retention_days", None)
+        if callable(set_ret_fn):
+            from sayink.audio_recovery import normalize_meeting_audio_retention_days
+
+            set_ret_fn(
+                normalize_meeting_audio_retention_days(
+                    self.config.get("meeting.audio_retention_days", 0)
+                )
+            )
         self.recorder.set_recovery_directory(root)
         self.recorder.set_separate_lanes(bool(self.config.get("audio.separate_lanes", False)))
 

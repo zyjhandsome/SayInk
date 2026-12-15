@@ -831,7 +831,7 @@ def test_meeting_8b_audio_recovery_backfill_appends_only_tail_to_interrupted_mee
 
 @pytest.mark.parametrize("first_track", ["system", "microphone"])
 def test_mixed_track_backfill_keeps_both_tracks_in_either_order(qapp, tmp_path: Path, first_track: str):
-    cfg, history, store, ctrl, _reqs, _pending = _make_env(tmp_path)
+    cfg, history, _store, ctrl, _reqs, _pending = _make_env(tmp_path)
     recovery_root = tmp_path / "audio-recovery"
     recovery_root.mkdir()
     try:

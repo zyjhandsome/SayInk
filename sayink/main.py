@@ -639,7 +639,7 @@ def setup_logging(directory: str | None = None) -> str | None:
             try:
                 faulthandler.disable()
                 _crash_file.close()
-            except Exception:
+            except (OSError, ValueError, RuntimeError):
                 pass
             _crash_file = None
         _crash_path = os.path.join(directory, "crash.log")
@@ -648,7 +648,7 @@ def setup_logging(directory: str | None = None) -> str | None:
     except OSError as exc:
         log_path = None
         if sys.stderr is not None:
-            print(f"SayInk: 无法写入日志目录 {directory}: {exc}", file=sys.stderr)
+            sys.stderr.write(f"SayInk: 无法写入日志目录 {directory}: {exc}\n")
     if sys.stderr is not None:
         console = logging.StreamHandler(sys.stderr)
         console.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt="%H:%M:%S"))

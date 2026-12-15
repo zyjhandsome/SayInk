@@ -1502,10 +1502,10 @@ def _with_export_suffix(path: str, kind: str) -> str:
 
 
 __all__ = [
+    "_STATUS_TEXT",
     "_CompactTextBrowser",
     "_CurrentPageStack",
     "_ReadingView",
-    "_STATUS_TEXT",
     "_SegmentSpeakerDialog",
     "_SegmentTextDialog",
     "_TranscriptView",

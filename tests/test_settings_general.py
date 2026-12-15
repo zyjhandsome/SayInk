@@ -1363,7 +1363,7 @@ class TestMeetingSettings:
         )
         assert "当前会议" in settings_window._vad_runtime_label.text()
         assert "加载失败" in settings_window._vad_runtime_label.text()
-        assert "bad onnx" == settings_window._vad_runtime_label.toolTip()
+        assert settings_window._vad_runtime_label.toolTip() == "bad onnx"
         assert "待本场结束" in settings_window._recognition_apply_label.text()
         assert "CAM++ 已加载" in settings_window._speaker_runtime_label.text()
         page = settings_window.general_page

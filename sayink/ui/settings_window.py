@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
@@ -206,98 +207,24 @@ def _host_surface(selector: str) -> str:
     return f"{selector} {{ background: {tok.BG}; }}"
 
 
-def _effective_llm_port(scheme: str, explicit_port: int | None) -> int:
-    if explicit_port is not None:
-        return int(explicit_port)
-    return 443 if scheme == "https" else 80
+from sayink.llm.endpoint import (
+    confirm_llm_remote_host as confirm_llm_remote_host,
+    llm_remote_host_needing_confirmation as llm_remote_host_needing_confirmation,
+)
 
 
-def _format_llm_remote_origin(scheme: str, host: str, port: int) -> str:
-    host_fmt = f"[{host}]" if ":" in host else host
-    default_port = 443 if scheme == "https" else 80
-    return f"{scheme}://{host_fmt}" if port == default_port else f"{scheme}://{host_fmt}:{port}"
+_ACTIVE_SETTINGS_WORKERS: set[QThread] = set()
 
 
-def _confirmed_llm_remote_origins(raw_items: object) -> set[tuple[str, str, int]]:
-    from sayink.llm.endpoint import url_parts
+def _track_settings_worker(worker: QThread) -> None:
+    """Keep background QThreads unparented from SettingsWindow so closing never triggers qFatal."""
+    _ACTIVE_SETTINGS_WORKERS.add(worker)
 
-    if not isinstance(raw_items, (list, tuple, set)):
-        return set()
-    confirmed: set[tuple[str, str, int]] = set()
-    for raw in raw_items:
-        item = str(raw or "").strip().lower()
-        if not item:
-            continue
-        candidate = item if "://" in item else f"https://{item}"
-        parsed, raw_host, err = url_parts(candidate)
-        if err or parsed is None:
-            continue
-        scheme = (parsed.scheme or "https").lower()
-        host = raw_host.strip("[]").lower()
-        if scheme in {"http", "https"} and host:
-            confirmed.add((scheme, host, _effective_llm_port(scheme, parsed.port)))
-    return confirmed
+    def _release(w: QThread = worker) -> None:
+        _ACTIVE_SETTINGS_WORKERS.discard(w)
+        w.deleteLater()
 
-
-def llm_remote_host_needing_confirmation(
-    config: Config,
-    api_url_override: str | None = None,
-) -> str:
-    """Return ``scheme://host[:port]`` when dictation LLM endpoint is remote and unconfirmed."""
-    from sayink.llm.endpoint import (
-        api_url_error,
-        is_local_endpoint,
-        redact_url_userinfo,
-        url_parts,
-    )
-
-    raw = (
-        api_url_override
-        if api_url_override is not None
-        else str(config.get("llm.api_url", "") or "")
-    ).strip()
-    if not raw:
-        return ""
-    cleaned, _removed = redact_url_userinfo(raw)
-    suffixes = str(config.get("llm.proxy_bypass_suffixes", "") or "")
-    if api_url_error(cleaned, proxy_bypass_suffixes=suffixes) is not None:
-        return ""
-    if is_local_endpoint(cleaned):
-        return ""
-    parsed, raw_host, err = url_parts(cleaned)
-    if err or parsed is None:
-        return ""
-    scheme = (parsed.scheme or "").lower()
-    host = raw_host.strip("[]").lower()
-    if not host or scheme not in {"http", "https"}:
-        return ""
-    port = _effective_llm_port(scheme, parsed.port)
-    confirmed = _confirmed_llm_remote_origins(config.get("llm.confirmed_remote_hosts", []))
-    return "" if (scheme, host, port) in confirmed else _format_llm_remote_origin(scheme, host, port)
-
-
-def confirm_llm_remote_host(config: Config, host: str) -> None:
-    """Persist ``host`` in ``llm.confirmed_remote_hosts`` in canonical ``scheme://host[:port]`` form."""
-    from sayink.llm.endpoint import url_parts
-
-    item = (host or "").strip().lower()
-    if not item:
-        return
-    candidate = item if "://" in item else f"https://{item}"
-    parsed, raw_host, err = url_parts(candidate)
-    if err or parsed is None:
-        return
-    scheme = (parsed.scheme or "https").lower()
-    hostname = raw_host.strip("[]").lower()
-    if scheme not in {"http", "https"} or not hostname:
-        return
-    port = _effective_llm_port(scheme, parsed.port)
-    canonical = _format_llm_remote_origin(scheme, hostname, port)
-    hosts = list(config.get("llm.confirmed_remote_hosts", []) or [])
-    existing = _confirmed_llm_remote_origins(hosts)
-    if (scheme, hostname, port) not in existing:
-        hosts.append(canonical)
-        config.set("llm.confirmed_remote_hosts", hosts)
+    worker.finished.connect(_release)
 
 
 class _ModelDirMoveWorker(QThread):
@@ -334,6 +261,7 @@ class SettingsWindow(QWidget):
     settings_changed = pyqtSignal()
     audio_options_changed = pyqtSignal()
     audio_recovery_requested = pyqtSignal()
+    meeting_audio_cleared = pyqtSignal()
     auto_start_changed = pyqtSignal(bool)
     sound_enabled_changed = pyqtSignal(bool)
     restore_clipboard_changed = pyqtSignal(bool)
@@ -349,6 +277,7 @@ class SettingsWindow(QWidget):
     runtime_status_changed = pyqtSignal(object)  # RuntimeStatus
     navigation_requested = pyqtSignal(str)
     usage_hint_changed = pyqtSignal()
+    data_restored = pyqtSignal()
     finished = pyqtSignal(int)
 
     # Strongly-typed subpage references
@@ -357,11 +286,21 @@ class SettingsWindow(QWidget):
     polish_page: PolishSettingsPage
     about_page: AboutSettingsPage
 
-    def __init__(self, config: Config, parent: QWidget | None = None, pending_segment_count=None):
+    def __init__(
+        self,
+        config: Config,
+        parent: QWidget | None = None,
+        pending_segment_count=None,
+        *,
+        defer_heavy_pages: bool = False,
+    ):
         super().__init__(parent)
         self._config = config
         self._pending_segment_count = pending_segment_count
+        self._heavy_pages_deferred = bool(defer_heavy_pages)
         self._recording_busy = None
+        self._meeting_restore_busy = None
+        self._hotkey_diagnostics_provider = None
         self._capture_active_checker = None
         self._preserves_pending_checker = None
         self._preserving_change_in_flight = False
@@ -397,7 +336,7 @@ class SettingsWindow(QWidget):
         self._setup_window()
         self._setup_ui()
         self._connect_page_signals()
-        self._load_settings()
+        self._load_settings(heavy=not self._heavy_pages_deferred)
         self.reapply_theme()
 
     def __getattr__(self, name: str):
@@ -488,8 +427,10 @@ class SettingsWindow(QWidget):
         gp.glossary_clear_requested.connect(self._clear_meeting_glossary)
         gp.vad_download_requested.connect(self._download_shared_vad)
         gp.meeting_setting_changed.connect(self._on_meeting_setting_changed)
+        gp.meeting_audio_retention_changed.connect(self._on_meeting_audio_retention_changed)
         gp.meeting_start_card_reset_requested.connect(self._restore_default_meeting_start_card)
         gp.audio_recovery_requested.connect(self.audio_recovery_requested.emit)
+        gp.clear_meeting_audio_requested.connect(self._on_clear_meeting_audio_requested)
         gp.llm_proxy_changed.connect(self._on_llm_proxy_changed)
         gp.llm_proxy_suffix_changed.connect(self._on_llm_proxy_suffix_changed)
         gp.theme_mode_changed.connect(self._on_theme_mode_changed)
@@ -516,6 +457,8 @@ class SettingsWindow(QWidget):
         pp.prompt_reset_requested.connect(self._reset_prompt)
         pp.llm_test_requested.connect(self._test_llm)
         pp.proxy_settings_requested.connect(self._open_proxy_settings)
+        pp.secret_retry_migration_requested.connect(self._retry_secret_migration)
+        pp.secret_clear_legacy_requested.connect(self._clear_legacy_plaintext_key)
         pp.minutes_fields_edited.connect(self._flush_minutes_fields)
         pp.minutes_test_requested.connect(self._test_minutes_model)
         pp.minutes_auto_toggled.connect(self._on_minutes_auto_toggled)
@@ -529,6 +472,8 @@ class SettingsWindow(QWidget):
         ap.auto_update_toggled.connect(self._on_about_auto_update_toggled)
         ap.setting_navigation_requested.connect(self._open_about_setting)
         ap.diagnostics_export_requested.connect(self._export_diagnostics_bundle)
+        ap.backup_export_requested.connect(self._export_data_backup)
+        ap.backup_restore_requested.connect(self._restore_data_backup)
 
     def reapply_theme(self) -> None:
         """Refresh dialog chrome after design tokens were activated."""
@@ -568,6 +513,8 @@ class SettingsWindow(QWidget):
             self._flush_llm_fields()
             self._flush_minutes_fields()
         self._pages.setCurrentIndex(index)
+        if index == 1 and not self.model_page.cards_match_config(self._config):
+            self._rebuild_model_cards()
         if index == 2:
             self.polish_page.sync_proxy_summary(self._config)
             self.polish_page.refresh_templates(self._config)
@@ -600,13 +547,132 @@ class SettingsWindow(QWidget):
         if not target.suffix:
             target = target.with_suffix(".zip")
         try:
-            result = export_diagnostics_bundle(target, config=self._config)
+            hk_diag = (
+                self._hotkey_diagnostics_provider()
+                if callable(self._hotkey_diagnostics_provider)
+                else None
+            )
+            result = export_diagnostics_bundle(
+                target,
+                config=self._config,
+                hotkey_diagnostics=hk_diag if isinstance(hk_diag, dict) else None,
+            )
         except OSError as exc:
             log.warning("导出脱敏诊断包失败: %s", exc)
             self.about_page.set_diagnostics_status("导出失败，请检查目标目录权限后重试", error=True)
             return
         log.info("已导出脱敏诊断包: %s (%d files)", result.path.name, len(result.included_files))
         self.about_page.set_diagnostics_status(f"已导出：{result.path.name}")
+
+    def set_restore_busy_checker(self, checker) -> None:
+        self._meeting_restore_busy = checker
+
+    def _restore_blocked(self) -> bool:
+        for checker in (self._capture_active_checker, self._recording_busy, self._meeting_restore_busy):
+            if callable(checker):
+                try:
+                    if bool(checker()):
+                        return True
+                except Exception:
+                    log.exception("无法确认是否有任务正在运行，已取消恢复")
+                    return True
+        return False
+
+    def _export_data_backup(self) -> None:
+        from pathlib import Path
+
+        from sayink.data_backup import DataBackupError, export_data_backup, suggest_backup_filename
+        from sayink.ui.history_export import export_save_path
+
+        self._flush_meeting_glossary()
+        self._commit_pending_history_limits()
+        self._flush_llm_fields()
+        self._flush_minutes_fields()
+
+        default_path = export_save_path(suggest_backup_filename())
+        with native_file_dialog(self):
+            chosen, _selected_filter = QFileDialog.getSaveFileName(
+                self,
+                "导出本机数据备份",
+                default_path,
+                "SayInk 备份包 (*.zip);;所有文件 (*)",
+            )
+        if not chosen:
+            return
+        target = Path(chosen)
+        if not target.suffix:
+            target = target.with_suffix(".zip")
+        try:
+            result = export_data_backup(
+                target,
+                config=self._config,
+                history_store=self._history_store,
+            )
+        except (DataBackupError, OSError) as exc:
+            log.warning("导出本机数据备份失败: %s", exc)
+            msg = str(exc) if isinstance(exc, DataBackupError) else "导出失败，请检查目标目录权限或磁盘空间后重试。"
+            self.about_page.set_backup_status(msg, error=True)
+            return
+        log.info(
+            "已导出本机数据备份: %s (sessions=%d, meetings=%d)",
+            result.path.name,
+            result.history_sessions,
+            result.meetings_count,
+        )
+        self.about_page.set_backup_status(
+            f"已导出：{result.path.name}（转写 {result.history_sessions} 条、会议 {result.meetings_count} 场、词汇 {result.glossary_entries} 项）"
+        )
+
+    def _restore_data_backup(self) -> None:
+        from pathlib import Path
+
+        from sayink.data_backup import DataBackupError, restore_data_backup
+        from sayink.ui.history_export import export_save_path
+
+        if self._restore_blocked():
+            self.about_page.set_backup_status("录音、转写、导入或生成任务尚未结束，或有未保存的会议数据。请处理后再恢复。", error=True)
+            return
+
+        start_dir = str(Path(export_save_path("backup.zip")).parent)
+        with native_file_dialog(self):
+            chosen, _selected_filter = QFileDialog.getOpenFileName(
+                self,
+                "选择要恢复的本机备份包",
+                start_dir,
+                "SayInk 备份包 (*.zip);;所有文件 (*)",
+            )
+        if not chosen:
+            return
+        if not self._confirm(
+            "从备份恢复本机数据",
+            "恢复将替换当前的转写历史、会议记录与常规配置，并清空生成队列。保留本机的 AI 服务、密钥和外发授权，不续跑备份中的任务。确定继续吗？",
+            accept="确认恢复",
+            destructive=True,
+        ):
+            return
+        if self._restore_blocked():
+            self.about_page.set_backup_status("存在正在运行的任务或未保存的会议数据，请处理后再恢复。", error=True)
+            return
+        try:
+            result = restore_data_backup(
+                Path(chosen),
+                config=self._config,
+                history_store=self._history_store,
+            )
+        except (DataBackupError, OSError) as exc:
+            log.warning("恢复本机数据备份失败: %s", exc)
+            msg = str(exc) if isinstance(exc, DataBackupError) else f"恢复失败：{exc}"
+            self.about_page.set_backup_status(msg, error=True)
+            return
+        self.reload_settings(refresh_devices=False, heavy=not self._heavy_pages_deferred)
+        self._refresh_about_info()
+        self.about_page.set_backup_status(
+            f"恢复完成：转写 {result.history_sessions} 条、会议 {result.meetings_count} 场、词汇 {result.glossary_entries} 项。"
+        )
+        self.settings_changed.emit()
+        self.recognition_changed.emit()
+        self.usage_hint_changed.emit()
+        self.data_restored.emit()
 
     def _open_about_setting(self, page: str, focus: str = "") -> None:
         self.show_page({"general": 0, "engine": 1, "polish": 2}[page])
@@ -726,21 +792,44 @@ class SettingsWindow(QWidget):
             move_btn = box.addButton("移动", QMessageBox.ButtonRole.AcceptRole)
             box.addButton("不移动", QMessageBox.ButtonRole.DestructiveRole)
             cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            from sayink.ui.prompts import retire_modal_dialog
+
             box.setDefaultButton(move_btn)
-            box.exec()
-            if box.clickedButton() == cancel_btn:
+            try:
+                box.exec()
+                clicked = box.clickedButton()
+            finally:
+                retire_modal_dialog(box)
+            if clicked == cancel_btn:
                 return
-            if box.clickedButton() != move_btn:
+            if clicked != move_btn:
                 movable = []
         if not movable:
             self._finalize_model_dir_change(new_p, 0, [], [])
             return
         self.model_page.change_dir_btn.setEnabled(False)
         self.model_page.show_notice(f"正在后台迁移 {len(movable)} 个模型文件夹，请稍候…", "busy")
-        worker = _ModelDirMoveWorker(movable, new_p, self)
+        import weakref
+        from PyQt6 import sip
+
+        worker = _ModelDirMoveWorker(movable, new_p, None)
         self._move_workers.append(worker)
-        worker.finished_move.connect(self._on_model_dir_move_done)
-        worker.finished.connect(lambda w=worker: self._reap_move_worker(w))
+        _track_settings_worker(worker)
+        self_ref = weakref.ref(self)
+
+        def _deliver_move(dest, moved_cnt, skipped_list, failed_list) -> None:
+            win = self_ref()
+            if win is None or sip.isdeleted(win):
+                return
+            win._on_model_dir_move_done(dest, moved_cnt, skipped_list, failed_list)
+
+        def _reap(w: QThread = worker) -> None:
+            win = self_ref()
+            if win is not None and not sip.isdeleted(win):
+                win._reap_move_worker(w)
+
+        worker.finished_move.connect(_deliver_move)
+        worker.finished.connect(_reap)
         worker.start()
 
     def _reap_move_worker(self, worker: QThread) -> None:
@@ -748,7 +837,6 @@ class SettingsWindow(QWidget):
             return
         if worker in self._move_workers:
             self._move_workers.remove(worker)
-        worker.deleteLater()
 
     def _on_model_dir_move_done(
         self,
@@ -803,6 +891,9 @@ class SettingsWindow(QWidget):
             self._runtime_status,
             recognition_pending=self._recognition_pending,
         )
+        migration_notice = str(getattr(self._config, "retired_model_migration_notice", "") or "").strip()
+        if migration_notice and not self.model_page.model_notice_label.isVisible():
+            self.model_page.show_notice(migration_notice, "warn")
 
     def _on_card_action(self, model_id: str, action: str) -> None:
         if action == "select":
@@ -869,11 +960,23 @@ class SettingsWindow(QWidget):
         worker = self._dl_workers.pop(model_id, None)
         if worker is not None and getattr(worker, "_cancelled", False) is True:
             return
-        from sayink.speech_recognizer import AUX_MODEL_SILERO_VAD, get_downloaded_models, get_model_info, is_aux_model
+        from sayink.speech_recognizer import (
+            AUX_MODEL_SILERO_VAD,
+            delete_retired_model_downloads,
+            get_downloaded_models,
+            get_model_info,
+            is_aux_model,
+        )
 
         downloaded = get_downloaded_models()
         if len(downloaded) == 1 and downloaded[0] == model_id:
             self._config.set("stt.model_id", model_id)
+        if downloaded and not is_aux_model(model_id) and getattr(self._config, "retired_model_cleanup_deferred", False):
+            custom_dir = str(self._config.get("stt.models_dir", "") or "").strip()
+            extra_roots = [Path(custom_dir)] if custom_dir else []
+            delete_retired_model_downloads(extra_roots)
+            self._config.retired_model_cleanup_deferred = False
+            self._config.retired_model_migration_notice = ""
         self._rebuild_model_cards()
         self.models_changed.emit()
         self._refresh_recognition_feedback()
@@ -996,8 +1099,8 @@ class SettingsWindow(QWidget):
             return
         if self.polish_page.llm_enable_row.isChecked():
             self._ensure_llm_remote_consent()
-        if self._config.get("meeting.auto_generate", False):
-            self._confirm_minutes_remote_host()
+        if self._config.get("meeting.auto_generate", False) and not self._confirm_minutes_remote_host():
+            self.polish_page.minutes_auto_row.setChecked(False)
 
     def _llm_missing_fields(self) -> list[str]:
         return self.polish_page.missing_fields()
@@ -1006,8 +1109,37 @@ class SettingsWindow(QWidget):
         raw_suffixes = self.general_page.llm_proxy_suffix_edit.text()
         self.polish_page.set_status(label, text, tone, proxy_suffix_raw=raw_suffixes)
 
+    def _retry_secret_migration(self) -> None:
+        self._flush_llm_fields()
+        retry_fn = getattr(self._config, "retry_secret_migration", None)
+        ok = bool(retry_fn()) if callable(retry_fn) else False
+        self._update_llm_configuration_status()
+        if ok:
+            self._set_llm_status(
+                self.polish_page.llm_test_status,
+                "已将 API 密钥存入 Windows 凭据管理器，并已清理配置文件中的明文。",
+                "ok",
+            )
+
+    def _clear_legacy_plaintext_key(self) -> None:
+        clear_fn = getattr(self._config, "clear_legacy_plaintext_key", None)
+        ok = bool(clear_fn()) if callable(clear_fn) else False
+        self._update_llm_configuration_status()
+        if ok and not getattr(self._config, "secret_persist_failed", False):
+            self._set_llm_status(
+                self.polish_page.llm_test_status,
+                "已清理配置文件中的旧版明文密钥。",
+                "ok",
+            )
+
     def _update_llm_configuration_status(self) -> None:
         status_lbl = self.polish_page.llm_test_status
+        has_legacy_file = bool(getattr(self._config, "has_legacy_plaintext_key", False))
+        persist_failed = getattr(self._config, "secret_persist_failed", False) is True
+        self.polish_page.sync_secret_recovery_actions(
+            show_retry=(persist_failed or has_legacy_file),
+            show_clear_file=has_legacy_file,
+        )
         if getattr(self._config, "last_save_failed", False) is True:
             self._set_llm_status(
                 status_lbl,
@@ -1018,7 +1150,22 @@ class SettingsWindow(QWidget):
         if self._llm_url_error:
             self._set_llm_status(status_lbl, self._llm_url_error, "error")
             return
-        if getattr(self._config, "secret_persist_failed", False) is True:
+        if has_legacy_file:
+            legacy_val = str(getattr(self._config, "legacy_plaintext_key", "") or "")
+            active_val = str(self._config.get("llm.api_key", "") or "")
+            if active_val and active_val != legacy_val:
+                msg = (
+                    "新填写的 API 密钥未能存入 Windows 凭据管理器（仅本次运行有效，未写入配置文件）；"
+                    "配置文件中仍留有旧版未迁移的明文密钥，可点击下方重试迁移或清理明文。"
+                )
+            else:
+                msg = (
+                    "配置文件中的旧版 API 密钥未能迁移到 Windows 凭据管理器，当前仍保留在配置文件中；"
+                    "可点击下方重试存入凭据管理器，或清理配置文件明文。"
+                )
+            self._set_llm_status(status_lbl, msg, "error")
+            return
+        if persist_failed:
             self._set_llm_status(
                 status_lbl,
                 "API 密钥未能存入 Windows 凭据管理器，仅本次运行有效，"
@@ -1396,10 +1543,10 @@ class SettingsWindow(QWidget):
 
         self.model_page.load_config(self._config)
         cards_changed = not self.model_page.cards_match_config(self._config)
-        if cards_changed:
+        if cards_changed and (heavy or not self._heavy_pages_deferred):
             self._rebuild_model_cards()
         self.about_page.load_config(self._config)
-        if heavy or cards_changed:
+        if heavy or (cards_changed and not self._heavy_pages_deferred):
             self._refresh_about_info()
 
         self.polish_page.load_config(self._config)
@@ -1426,6 +1573,9 @@ class SettingsWindow(QWidget):
 
     def set_pending_segment_counter(self, counter) -> None:
         self._pending_segment_count = counter
+
+    def set_hotkey_diagnostics_provider(self, provider) -> None:
+        self._hotkey_diagnostics_provider = provider
 
     def _confirm_discard_pending(self, *, preserves_active: bool = False) -> bool:
         if self._pending_segment_count is None:
@@ -1464,10 +1614,15 @@ class SettingsWindow(QWidget):
         )
         yes = box.addButton(accept, role)
         no = box.addButton(cancel, QMessageBox.ButtonRole.RejectRole)
+        from sayink.ui.prompts import retire_modal_dialog
+
         box.setDefaultButton(no)
         box.setEscapeButton(no)
-        box.exec()
-        return box.clickedButton() == yes
+        try:
+            box.exec()
+            return box.clickedButton() == yes
+        finally:
+            retire_modal_dialog(box)
 
     def _revert_input_source_radios(self) -> None:
         self._loading = True
@@ -1807,8 +1962,96 @@ class SettingsWindow(QWidget):
         self._config.set("meeting.input_source", str(gp.meeting_source_combo.currentData() or "mixed"))
         self._config.set("meeting.model_id", str(gp.meeting_model_combo.currentData() or ""))
         self._config.set("meeting.show_start_card", bool(gp.meeting_start_card_row.isChecked()))
+        save_changed = bool(gp.meeting_save_audio_row.isChecked()) != bool(
+            self._config.get("meeting.save_audio", True)
+        )
         self._config.set("meeting.save_audio", bool(gp.meeting_save_audio_row.isChecked()))
+        if save_changed:
+            self.audio_options_changed.emit()
         self._refresh_meeting_defaults()
+
+    def _on_meeting_audio_retention_changed(self, *_args) -> None:
+        if self._loading:
+            return
+        from sayink.audio_recovery import (
+            normalize_meeting_audio_retention_days,
+            purge_expired_saved_recordings,
+            saved_meeting_recordings_stats,
+        )
+
+        gp = self.general_page
+        new_days = normalize_meeting_audio_retention_days(gp.meeting_audio_retention_combo.currentData())
+        cur_days = normalize_meeting_audio_retention_days(self._config.get("meeting.audio_retention_days", 0))
+        if new_days == cur_days:
+            return
+        cfg_dir = getattr(self._config, "config_dir", None)
+        rec_root = Path(cfg_dir) / "audio-recovery" if isinstance(cfg_dir, (str, os.PathLike)) else None
+        shortening = new_days > 0 and (cur_days == 0 or new_days < cur_days)
+        if shortening and rec_root is not None:
+            affected, _bytes = saved_meeting_recordings_stats(rec_root, older_than_days=new_days)
+            if affected > 0 and not self._confirm(
+                "调整会议录音保留期限",
+                f"将保留期限设为「{new_days} 天」后，{affected} 场超过 {new_days} 天的已保存会议录音"
+                "将立即从本机清理（文字稿、笔记与纪要不受影响，导入的外部文件不会删除）。\n确定应用新规则吗？",
+                accept="应用并清理旧录音",
+                destructive=True,
+            ):
+                was_loading = self._loading
+                self._loading = True
+                try:
+                    set_combo_by_data(gp.meeting_audio_retention_combo, cur_days)
+                finally:
+                    self._loading = was_loading
+                return
+        self._config.set("meeting.audio_retention_days", new_days)
+        removed = 0
+        if new_days > 0 and rec_root is not None:
+            removed = purge_expired_saved_recordings(rec_root, retention_days=new_days)
+        self.audio_options_changed.emit()
+        self._refresh_meeting_defaults()
+        if removed > 0:
+            gp.meeting_audio_cleanup_hint.setText(f"已清理 {removed} 场超期会议录音缓存，文字稿与纪要已保留。")
+            gp.meeting_audio_cleanup_hint.show()
+            self.meeting_audio_cleared.emit()
+
+    def _on_clear_meeting_audio_requested(self) -> None:
+        from sayink.audio_recovery import clear_saved_meeting_recordings, saved_meeting_recordings_stats
+
+        gp = self.general_page
+        cfg_dir = getattr(self._config, "config_dir", None)
+        rec_root = Path(cfg_dir) / "audio-recovery" if isinstance(cfg_dir, (str, os.PathLike)) else None
+        count, total_bytes = (
+            saved_meeting_recordings_stats(rec_root) if rec_root is not None else (0, 0)
+        )
+        if count <= 0:
+            gp.meeting_audio_cleanup_hint.setText("当前没有可清理的已保存会议录音。")
+            gp.meeting_audio_cleanup_hint.show()
+            return
+        size_mb = max(0.1, total_bytes / (1024 * 1024))
+        if not self._confirm(
+            "清理已保存的会议录音",
+            f"确定清理 {count} 场已结束会议的本机录音缓存（约 {size_mb:.1f} MB）？\n"
+            "全部会议文字稿、笔记、标记与纪要都会保留，未完成的异常中断录音与外部导入文件不会删除。此操作无法撤销。",
+            accept="清理录音",
+            destructive=True,
+        ):
+            return
+        removed, freed = clear_saved_meeting_recordings(rec_root) if rec_root is not None else (0, 0)
+        if self._history_store is not None:
+            try:
+                from sayink.meeting_store import MeetingStore
+
+                MeetingStore(self._history_store).clear_all_saved_meeting_audio(recovery_root=rec_root)
+            except Exception:
+                pass
+        freed_mb = max(0.1, freed / (1024 * 1024)) if removed > 0 else 0.0
+        gp.meeting_audio_cleanup_hint.setText(
+            f"已清理 {removed} 场会议录音（释放约 {freed_mb:.1f} MB），文字稿与纪要已保留。"
+            if removed > 0
+            else "当前没有可清理的已保存会议录音。"
+        )
+        gp.meeting_audio_cleanup_hint.show()
+        self.meeting_audio_cleared.emit()
 
     def _on_recognition_setting_changed(self, *_args) -> None:
         if self._loading:
@@ -1876,49 +2119,53 @@ class SettingsWindow(QWidget):
     def _on_minutes_auto_toggled(self, enabled: bool) -> None:
         if self._loading:
             return
-        if enabled:
-            from sayink.meeting_session import confirm_remote_host, remote_host_needing_confirmation
-
-            host = remote_host_needing_confirmation(self._config)
-            if host:
-                if not self._confirm(
-                    "会后自动生成纪要",
-                    f"每场会议结束后，完整文字稿、会议标题、参会人、议程、标记、"
-                    f"自定义词汇与说话人称呼会自动发送到 {host} 生成纪要（不发送音频）。"
-                    f"「我的笔记」是否发送由下方开关决定。\n"
-                    "确认后本机记住该地址，之后不再询问。",
-                    accept="确认并开启",
-                ):
-                    self._loading = True
-                    try:
-                        self.polish_page.minutes_auto_row.setChecked(False)
-                    finally:
-                        self._loading = False
-                    return
-                confirm_remote_host(self._config, host)
+        if enabled and not self._confirm_minutes_remote_host(enabling=True):
+            self.polish_page.minutes_auto_row.setChecked(False)
+            return
         self._config.set("meeting.auto_generate", enabled)
 
     def _on_minutes_send_notes_toggled(self, enabled: bool) -> None:
         if self._loading:
             return
+        if enabled and self._config.get("meeting.auto_generate", False):
+            if not self._confirm_minutes_remote_host(include_notes=True):
+                self.polish_page.minutes_send_notes_row.setChecked(False)
+                return
         self._config.set("meeting.send_user_notes", bool(enabled))
         self._config.set("meeting.notes_choice_made", True)
 
-    def _confirm_minutes_remote_host(self) -> None:
-        from sayink.meeting_session import confirm_remote_host, remote_host_needing_confirmation
+    def _confirm_minutes_remote_host(
+        self, *, enabling: bool = False, include_notes: bool | None = None,
+    ) -> bool:
+        from sayink.meeting_session import (
+            REMOTE_SCOPE_MINUTES,
+            REMOTE_SCOPE_MINUTES_NOTES,
+            confirm_remote_host,
+            confirmed_remote_scope_for_origin,
+            minutes_remote_origin,
+        )
 
-        host = remote_host_needing_confirmation(self._config)
+        host = minutes_remote_origin(self._config)
         if not host:
-            return
-        if self._confirm(
+            return True
+        if include_notes is None:
+            include_notes = bool(self._config.get("meeting.send_user_notes", True))
+        scope = confirmed_remote_scope_for_origin(self._config, host)
+        if scope == REMOTE_SCOPE_MINUTES_NOTES or (scope == REMOTE_SCOPE_MINUTES and not include_notes):
+            return True
+        notes_text = "将同时发送「我的笔记」。" if include_notes else "本次授权不包含「我的笔记」。"
+        if not self._confirm(
             "会后自动生成纪要",
             f"每场会议结束后，完整文字稿、会议标题、参会人、议程、标记、"
             f"自定义词汇与说话人称呼会自动发送到 {host} 生成纪要（不发送音频）。"
-            f"「我的笔记」是否发送由下方开关决定。\n"
-            "确认后本机记住该地址，之后不再询问。",
-            accept="确认并记住地址",
+            f"{notes_text}\n本机会记住该地址和发送范围。",
+            accept="确认并开启" if enabling else "确认发送范围",
         ):
-            confirm_remote_host(self._config, host)
+            return False
+        confirm_remote_host(
+            self._config, host, scope=REMOTE_SCOPE_MINUTES_NOTES if include_notes else REMOTE_SCOPE_MINUTES,
+        )
+        return True
 
     def _apply_hotkey_setting(self, hotkey: str) -> None:
         if self._loading:
@@ -2312,13 +2559,20 @@ class SettingsWindow(QWidget):
             def run(self):
                 from sayink.text_polisher import TextPolisher
 
-                self.ok, self.msg = TextPolisher.test_connection(
-                    self.u,
-                    self.k,
-                    self.m,
-                    proxy_mode=self.proxy_mode,
-                    proxy_bypass_suffixes=self.suffixes,
-                )
+                try:
+                    self.ok, self.msg = TextPolisher.test_connection(
+                        self.u,
+                        self.k,
+                        self.m,
+                        proxy_mode=self.proxy_mode,
+                        proxy_bypass_suffixes=self.suffixes,
+                    )
+                except Exception as exc:
+                    log.warning("AI 接口连接测试异常: %s", exc)
+                    self.ok, self.msg = False, f"连接测试失败：{exc}"
+
+        import weakref
+        from PyQt6 import sip
 
         worker = _W(
             url,
@@ -2326,10 +2580,19 @@ class SettingsWindow(QWidget):
             model,
             self._config.get("llm.proxy_mode", "system"),
             str(self._config.get("llm.proxy_bypass_suffixes", "") or ""),
-            self,
+            None,
         )
         self._test_workers.append(worker)
-        worker.finished.connect(lambda w=worker: self._on_test_done(w, btn, status, ok_text))
+        _track_settings_worker(worker)
+        self_ref = weakref.ref(self)
+
+        def _deliver_test(w=worker) -> None:
+            win = self_ref()
+            if win is None or sip.isdeleted(win):
+                return
+            win._on_test_done(w, btn, status, ok_text)
+
+        worker.finished.connect(_deliver_test)
         self._release_button_without_shifting_focus(btn)
         btn.setText("测试中…")
         self._set_llm_status(status, "正在测试连接…", "busy")
@@ -2373,7 +2636,17 @@ class SettingsWindow(QWidget):
 
     # ── Cleanup & Lifecycle ────────────────────────────────
 
+    def ensure_heavy_pages_loaded(self) -> None:
+        """Populate deferred engine cards and about runtime rows if not yet built."""
+        if not self.model_page.cards_match_config(self._config):
+            self._rebuild_model_cards()
+        if self._heavy_pages_deferred:
+            self._heavy_pages_deferred = False
+            self._refresh_about_info()
+
     def reload_settings(self, *, refresh_devices: bool = True, heavy: bool = True) -> None:
+        if heavy:
+            self._heavy_pages_deferred = False
         self._load_settings(refresh_devices=refresh_devices, heavy=heavy)
 
     def cancel_hotkey_capture(self) -> None:
@@ -2381,7 +2654,12 @@ class SettingsWindow(QWidget):
 
     @property
     def running_workers(self):
-        workers = [*self._download_threads, *self._move_workers, *self.findChildren(QThread)]
+        workers = [
+            *self._download_threads,
+            *self._move_workers,
+            *self._test_workers,
+            *self.findChildren(QThread),
+        ]
         return tuple(worker for worker in dict.fromkeys(workers) if worker.isRunning())
 
     def cancel_all_downloads(self) -> None:

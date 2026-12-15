@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS meetings (
   deleted_at    INTEGER,
   audio_path    TEXT NOT NULL DEFAULT '',
   capture_notice TEXT NOT NULL DEFAULT '',
-  created_at    INTEGER NOT NULL DEFAULT 0
+  created_at    INTEGER NOT NULL DEFAULT 0,
+  local_only    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_started ON meetings(started_at);
 CREATE TABLE IF NOT EXISTS meeting_marks (
@@ -101,6 +102,22 @@ CREATE TABLE IF NOT EXISTS meeting_notes (
   user_metadata     TEXT NOT NULL DEFAULT '',
   user_transcript_changed INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS meeting_note_versions (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  meeting_id         TEXT    NOT NULL,
+  artifact_kind      TEXT    NOT NULL DEFAULT 'minutes',
+  template_id        TEXT    NOT NULL DEFAULT '',
+  model              TEXT    NOT NULL DEFAULT '',
+  json_payload       TEXT    NOT NULL DEFAULT '',
+  markdown           TEXT    NOT NULL DEFAULT '',
+  user_edited        INTEGER NOT NULL DEFAULT 0,
+  generated_at       INTEGER NOT NULL DEFAULT 0,
+  duration_ms        INTEGER NOT NULL DEFAULT 0,
+  chunked            INTEGER NOT NULL DEFAULT 0,
+  transcript_changed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_meeting_note_versions_lookup
+  ON meeting_note_versions(meeting_id, artifact_kind, id DESC);
 CREATE TABLE IF NOT EXISTS meeting_generation_cache (
   meeting_id TEXT NOT NULL,
   fingerprint TEXT NOT NULL,
@@ -111,15 +128,16 @@ CREATE TABLE IF NOT EXISTS meeting_generation_cache (
 -- Minutes jobs waiting, running or failed; a row outlives a restart so the
 -- job resumes (docs/meeting-generation-reliability.md「排队与自动生成」).
 CREATE TABLE IF NOT EXISTS meeting_generation_queue (
-  meeting_id  TEXT PRIMARY KEY,
-  template_id TEXT    NOT NULL DEFAULT '',
-  priority    INTEGER NOT NULL DEFAULT 0,
-  enqueued_at INTEGER NOT NULL DEFAULT 0,
-  attempts    INTEGER NOT NULL DEFAULT 0,
-  not_before  INTEGER NOT NULL DEFAULT 0,
-  state       TEXT    NOT NULL DEFAULT 'pending',
-  last_error  TEXT    NOT NULL DEFAULT '',
-  include_notes INTEGER
+  meeting_id    TEXT PRIMARY KEY,
+  template_id   TEXT    NOT NULL DEFAULT '',
+  priority      INTEGER NOT NULL DEFAULT 0,
+  enqueued_at   INTEGER NOT NULL DEFAULT 0,
+  attempts      INTEGER NOT NULL DEFAULT 0,
+  not_before    INTEGER NOT NULL DEFAULT 0,
+  state         TEXT    NOT NULL DEFAULT 'pending',
+  last_error    TEXT    NOT NULL DEFAULT '',
+  include_notes INTEGER,
+  target_origin TEXT    NOT NULL DEFAULT ''
 );
 """
 
@@ -158,6 +176,8 @@ def _ensure_meeting_note_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE meetings ADD COLUMN capture_notice TEXT NOT NULL DEFAULT ''")
     if meeting_columns and "created_at" not in meeting_columns:
         conn.execute("ALTER TABLE meetings ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
+    if meeting_columns and "local_only" not in meeting_columns:
+        conn.execute("ALTER TABLE meetings ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0")
     if meeting_columns:
         conn.execute("UPDATE meetings SET created_at = started_at WHERE created_at = 0 AND started_at > 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_meetings_created ON meetings(created_at)")
@@ -184,12 +204,55 @@ def _ensure_meeting_note_columns(conn: sqlite3.Connection) -> None:
           AND (user_markdown IS NULL OR user_markdown = '')
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS meeting_note_versions (
+          id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+          meeting_id         TEXT    NOT NULL,
+          artifact_kind      TEXT    NOT NULL DEFAULT 'minutes',
+          template_id        TEXT    NOT NULL DEFAULT '',
+          model              TEXT    NOT NULL DEFAULT '',
+          json_payload       TEXT    NOT NULL DEFAULT '',
+          markdown           TEXT    NOT NULL DEFAULT '',
+          user_edited        INTEGER NOT NULL DEFAULT 0,
+          generated_at       INTEGER NOT NULL DEFAULT 0,
+          duration_ms        INTEGER NOT NULL DEFAULT 0,
+          chunked            INTEGER NOT NULL DEFAULT 0,
+          transcript_changed INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_meeting_note_versions_lookup "
+        "ON meeting_note_versions(meeting_id, artifact_kind, id DESC)"
+    )
+    conn.execute(
+        """
+        INSERT INTO meeting_note_versions (
+          meeting_id, artifact_kind, template_id, model, json_payload, markdown,
+          user_edited, generated_at, duration_ms, chunked, transcript_changed
+        )
+        SELECT
+          n.meeting_id,
+          CASE WHEN n.template_id = 'refine' OR n.json_payload LIKE '%"kind": "refine"%' OR n.json_payload LIKE '%"kind":"refine"%'
+               THEN 'refine' ELSE 'minutes' END,
+          n.template_id, n.model, n.json_payload, n.markdown,
+          n.user_edited, n.generated_at, n.duration_ms, n.chunked, n.transcript_changed
+        FROM meeting_notes n
+        WHERE n.markdown != ''
+          AND NOT EXISTS (
+            SELECT 1 FROM meeting_note_versions v WHERE v.meeting_id = n.meeting_id
+          )
+        """
+    )
 
 
 def _ensure_generation_queue_columns(conn: sqlite3.Connection) -> None:
     present = {row[1] for row in conn.execute("PRAGMA table_info(meeting_generation_queue)")}
     if present and "include_notes" not in present:
         conn.execute("ALTER TABLE meeting_generation_queue ADD COLUMN include_notes INTEGER")
+    if present and "target_origin" not in present:
+        conn.execute("ALTER TABLE meeting_generation_queue ADD COLUMN target_origin TEXT NOT NULL DEFAULT ''")
 
 
 _PAGED_SESSION_SUMMARY_SQL = """
@@ -744,6 +807,49 @@ class HistoryStore:
 
         return self.enqueue_write(_relabel, failure_notice=failure_notice)
 
+    def enqueue_update_raw(
+        self,
+        session_id: str,
+        raw_by_seq: dict[int, str],
+        *,
+        failure_notice: str = WRITE_FAILED_NOTICE,
+    ) -> int:
+        """Update ``raw_text`` for ``seq`` rows in ``session_id``.
+
+        Rows whose raw text actually changed have any stale ``polished_text`` /
+        ``corrected_text`` cleared so list summaries, exports, and meeting promotion
+        never read an outdated number or phrase from an earlier polish pass.
+        """
+        if self.disabled or self._closed or not session_id or not raw_by_seq:
+            return 0
+        suppressed_rows: list[tuple[str, str, int]] = []
+        updated_rows: list[tuple[str, str, str, str, int]] = []
+        for seq, val in raw_by_seq.items():
+            text = str(val)
+            if text == _SUPPRESSED_POLISHED_MARKER:
+                suppressed_rows.append((_SUPPRESSED_POLISHED_MARKER, session_id, int(seq)))
+            else:
+                updated_rows.append((text, text, text, session_id, int(seq)))
+
+        def _update(conn: sqlite3.Connection) -> None:
+            if suppressed_rows:
+                conn.executemany(
+                    "UPDATE history SET raw_text = '', polished_text = ?, corrected_text = '' "
+                    "WHERE session_id = ? AND seq = ?",
+                    suppressed_rows,
+                )
+            if updated_rows:
+                conn.executemany(
+                    "UPDATE history SET "
+                    "polished_text = CASE WHEN raw_text != ? THEN '' ELSE polished_text END, "
+                    "corrected_text = CASE WHEN raw_text != ? THEN '' ELSE corrected_text END, "
+                    "raw_text = ? "
+                    "WHERE session_id = ? AND seq = ?",
+                    updated_rows,
+                )
+
+        return self.enqueue_write(_update, failure_notice=failure_notice)
+
     def enqueue_update_polished(
         self,
         session_id: str,
@@ -788,23 +894,34 @@ class HistoryStore:
 
         def _merge(conn: sqlite3.Connection) -> None:
             placeholders = ",".join("?" for _ in ids)
-            ordered_ids = [
-                row[0]
-                for row in conn.execute(
-                    f"""
-                    SELECT id FROM history
-                    WHERE session_id IN ({placeholders})
-                      AND trigger_mode != ?
-                    ORDER BY created_at ASC, seq ASC, id ASC
-                    """,
-                    (*ids, MEETING_TRIGGER_MODE),
-                ).fetchall()
-            ]
-            if not ordered_ids:
+            ordered_rows = conn.execute(
+                f"""
+                SELECT id, session_id, speaker_id FROM history
+                WHERE session_id IN ({placeholders})
+                  AND trigger_mode != ?
+                ORDER BY created_at ASC, seq ASC, id ASC
+                """,
+                (*ids, MEETING_TRIGGER_MODE),
+            ).fetchall()
+            if not ordered_rows:
                 return
+            speaker_map: dict[tuple[str, int], int] = {}
+            next_sid = 1
+            updates: list[tuple[str, int, int, int]] = []
+            for new_seq, (row_id, orig_session_id, raw_sid) in enumerate(ordered_rows):
+                old_sid = int(raw_sid or 0)
+                if old_sid > 0:
+                    key = (str(orig_session_id), old_sid)
+                    if key not in speaker_map:
+                        speaker_map[key] = next_sid
+                        next_sid += 1
+                    new_sid = speaker_map[key]
+                else:
+                    new_sid = 0
+                updates.append((target_session_id, new_seq, new_sid, int(row_id)))
             conn.executemany(
-                "UPDATE history SET session_id = ?, seq = ? WHERE id = ?",
-                [(target_session_id, new_seq, row_id) for new_seq, row_id in enumerate(ordered_ids)],
+                "UPDATE history SET session_id = ?, seq = ?, speaker_id = ? WHERE id = ?",
+                updates,
             )
 
         return self.enqueue_write(_merge, failure_notice=failure_notice)

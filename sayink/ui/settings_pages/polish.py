@@ -113,6 +113,8 @@ class PolishSettingsPage(SettingsPage):
     minutes_auto_reset_requested = pyqtSignal()
     manage_templates_requested = pyqtSignal()
     proxy_settings_requested = pyqtSignal()
+    secret_retry_migration_requested = pyqtSignal()
+    secret_clear_legacy_requested = pyqtSignal()
 
     # Explicitly typed widget/control fields (eliminating 23 dynamic win._* injections)
     llm_url_edit: QLineEdit
@@ -121,6 +123,9 @@ class PolishSettingsPage(SettingsPage):
     llm_model_edit: QLineEdit
     llm_test_btn: QPushButton
     llm_test_status: QLabel
+    secret_recovery_row: QWidget
+    secret_retry_btn: QPushButton
+    secret_clear_file_btn: QPushButton
     proxy_summary_label: QLabel
     proxy_jump_btn: QPushButton
     llm_connection_section: QWidget
@@ -265,6 +270,26 @@ class PolishSettingsPage(SettingsPage):
         conn_lay.addWidget(stacked_field_row("模型名称", model_wrap))
         self.llm_test_status = _status_label()
         conn_lay.addWidget(self.llm_test_status)
+
+        self.secret_recovery_row = QWidget()
+        sec_lay = QHBoxLayout(self.secret_recovery_row)
+        sec_lay.setContentsMargins(16, 0, 16, 10)
+        sec_lay.setSpacing(8)
+        self.secret_retry_btn = _ghost_button(
+            "重试存入凭据管理器",
+            self.secret_retry_migration_requested.emit,
+            tooltip="重新尝试将当前 API 密钥写入 Windows 凭据管理器，并在成功后清理配置文件中的旧明文",
+        )
+        self.secret_clear_file_btn = _ghost_button(
+            "清理配置文件明文",
+            self.secret_clear_legacy_requested.emit,
+            tooltip="从 config.json 中移除遗留的明文 API 密钥（本次运行内存中的密钥保持有效）",
+        )
+        sec_lay.addWidget(self.secret_retry_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        sec_lay.addWidget(self.secret_clear_file_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        sec_lay.addStretch(1)
+        self.secret_recovery_row.hide()
+        conn_lay.addWidget(self.secret_recovery_row)
 
         proxy_row = QWidget()
         proxy_lay = QHBoxLayout(proxy_row)
@@ -479,13 +504,13 @@ class PolishSettingsPage(SettingsPage):
         lay.addWidget(group_divider())
         self.minutes_auto_row = ToggleOptionRow(
             "会议结束后自动生成纪要",
-            "用默认模板在后台生成，连续多场按顺序排队；会将完整文字稿、会议标题、参会人、议程、标记、自定义词汇与说话人称呼发送到上方配置的服务（不发送音频）。「我的笔记」是否发送由下方开关决定。",
+            "用默认模板在后台生成，连续多场按顺序排队；会将完整文字稿、会议标题、参会人、议程、标记、自定义词汇与说话人称呼发送到上方配置的服务（不发送音频）。发送「我的笔记」需开启下方开关并确认该服务的发送范围。",
         )
         self.minutes_auto_row.toggled.connect(self.minutes_auto_toggled.emit)
         lay.addWidget(self.minutes_auto_row)
         self.minutes_send_notes_row = ToggleOptionRow(
             "向远端模型发送「我的笔记」",
-            "关闭后，生成纪要不会上传我的笔记。本机模型不受影响。可随时在这里改，也会记住会议页确认框里的选择。",
+            "关闭后，排队中的远端任务也不会上传笔记。开启后需按服务确认，仅影响新任务。本机模型不受影响。",
         )
         self.minutes_send_notes_row.toggled.connect(self.minutes_send_notes_toggled.emit)
         lay.addWidget(self.minutes_send_notes_row)
@@ -602,6 +627,11 @@ class PolishSettingsPage(SettingsPage):
             f" font-weight: {weight}; border-radius: 6px; padding: {pad};"
         )
 
+    def sync_secret_recovery_actions(self, *, show_retry: bool, show_clear_file: bool) -> None:
+        self.secret_retry_btn.setVisible(bool(show_retry))
+        self.secret_clear_file_btn.setVisible(bool(show_clear_file))
+        self.secret_recovery_row.setVisible(bool(show_retry or show_clear_file))
+
     def sync_proxy_summary(self, config: Config | None) -> None:
         mode = str(config.get("llm.proxy_mode", "system") or "system") if config is not None else "system"
         if mode in ("direct", "none"):
@@ -714,15 +744,20 @@ class PolishSettingsPage(SettingsPage):
             populate_template_combo(self.minutes_template_combo, config, selected_id)
 
     def open_templates_dialog(self, config: Config, parent: QWidget | None = None) -> bool:
+        from sayink.ui.prompts import retire_modal_dialog
+
         dialog = MinutesTemplatesDialog(
             config,
             self.minutes_template_combo.currentData(),
             parent or self.window(),
         )
-        if dialog.exec() == dialog.DialogCode.Accepted:
-            populate_template_combo(self.minutes_template_combo, config, dialog.selected_template_id)
-            return True
-        return False
+        try:
+            if dialog.exec() == dialog.DialogCode.Accepted:
+                populate_template_combo(self.minutes_template_combo, config, dialog.selected_template_id)
+                return True
+            return False
+        finally:
+            retire_modal_dialog(dialog)
 
     def load_config(self, config: Config) -> None:
         llm_on = bool(config.get("llm.enabled", False))

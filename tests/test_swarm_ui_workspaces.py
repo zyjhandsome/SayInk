@@ -317,8 +317,9 @@ def test_meeting_time_dialog_has_40px_themed_datetime_edit_and_persists(qapp, me
         assert dlg.datetime_edit.size() == before_size
         assert tok.INPUT_BG in dlg.styleSheet()
         assert tok.CONTROL_BORDER in dlg.styleSheet()
-        assert dlg.cancel_btn.styleSheet() == ss.BTN_GHOST_SM
+        assert dlg.cancel_btn.styleSheet() == ss.BTN_GHOST
         assert dlg.save_btn.styleSheet() == ss.BTN_PRIMARY
+        assert dlg.cancel_btn.height() == dlg.save_btn.height()
         dlg.datetime_edit.setDateTime(target_dt)
         dlg.close()
         return QDialog.DialogCode.Accepted

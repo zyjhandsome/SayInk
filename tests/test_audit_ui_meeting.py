@@ -721,7 +721,7 @@ def test_h55_m16_m30_l03_history_improvements(tmp_path):
         )
         assert same_session_item is first_session_item
 
-        # Editing in 原文 view updates raw_text without overwriting polished_text, even with extra blank lines
+        # Editing in 原文 view invalidates stale polished_text, even with extra blank lines
         win._session_list.clearSelection()
         first_session_item.setSelected(True)
         win._session_list.setCurrentItem(first_session_item)
@@ -733,7 +733,7 @@ def test_h55_m16_m30_l03_history_improvements(tmp_path):
         store.flush()
         seg0 = store.get_session_segments("sess-000")[0]
         assert "修正后的原文第一行" in seg0.raw_text
-        assert seg0.polished_text == "润色后文本 0"
+        assert seg0.polished_text == ""
 
         # Export passes prefer_raw=True when viewing 原文
         win._on_view_toggled(False)
@@ -745,7 +745,7 @@ def test_h55_m16_m30_l03_history_improvements(tmp_path):
 
         # Search reset unsticks _view_polished back to user preference when switched to polished first
         win._on_view_toggled(True)
-        win._search_edit.setText("修正后的原文第一行")
+        win._search_edit.setText("未润色原话 12")
         win._perform_search()
         assert win._view_polished is False
         win._search_edit.clear()

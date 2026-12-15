@@ -232,6 +232,7 @@ class AudioRecorder(QObject):
         self._last_system_open_error: Optional[Exception] = None
         self._recovery_root = None
         self._recovery_keep_completed: bool = False
+        self._recovery_kept_retention_days: int = 0
         self._recovery_session_id: str = ""
         self._last_session_journal: tuple[str, object] | None = None
         self._mute_system_until: float = 0.0
@@ -548,6 +549,14 @@ class AudioRecorder(QObject):
     def set_recovery_keep_completed(self, enabled: bool) -> None:
         """Mark whether completed journals in ``_recovery_root`` should be retained long-term."""
         self._recovery_keep_completed = bool(enabled)
+
+    def set_recovery_kept_retention_days(self, days: int) -> None:
+        """Set optional retention days (0 = long-term) for completed saved meeting recordings."""
+        try:
+            parsed = int(days or 0)
+        except (TypeError, ValueError):
+            parsed = 0
+        self._recovery_kept_retention_days = max(0, parsed)
 
     @property
     def recovery_available(self) -> bool:
@@ -1681,6 +1690,7 @@ class AudioRecorder(QObject):
                         getattr(self, "_recovery_keep_completed", False)
                         or self._meeting_profile
                     )
+                    kept_days = int(getattr(self, "_recovery_kept_retention_days", 0) or 0)
                     try:
                         self._journal = RecordingJournal(
                             self._recovery_root,
@@ -1688,14 +1698,24 @@ class AudioRecorder(QObject):
                             on_error=self.warning.emit,
                             resume_dir=resume_dir,
                             keep_completed=keep_completed,
+                            kept_retention_days=kept_days,
                         )
                     except TypeError:
-                        self._journal = RecordingJournal(
-                            self._recovery_root,
-                            metadata=journal_meta,
-                            on_error=self.warning.emit,
-                            resume_dir=resume_dir,
-                        )
+                        try:
+                            self._journal = RecordingJournal(
+                                self._recovery_root,
+                                metadata=journal_meta,
+                                on_error=self.warning.emit,
+                                resume_dir=resume_dir,
+                                keep_completed=keep_completed,
+                            )
+                        except TypeError:
+                            self._journal = RecordingJournal(
+                                self._recovery_root,
+                                metadata=journal_meta,
+                                on_error=self.warning.emit,
+                                resume_dir=resume_dir,
+                            )
                     if self._recovery_session_id:
                         self._last_session_journal = (
                             self._recovery_session_id,

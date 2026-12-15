@@ -452,7 +452,7 @@ def test_single_shot_freezes_utterance_context_across_mid_hold_mode_and_destinat
     timers: list[tuple[int, object]] = []
     monkeypatch.setattr("sayink.app.QTimer.singleShot", lambda ms, fn: timers.append((ms, fn)))
 
-    app, cfg, hotkey, recorder, recognizer, _polisher, paster, _floating, _tray, _sound = _make_bundle(
+    _app, cfg, hotkey, recorder, recognizer, _polisher, paster, _floating, _tray, _sound = _make_bundle(
         tmp_path,
         {"audio.trigger_mode": TRIGGER_MODE_HOTKEY, "output.mode": OUTPUT_MODE_PASTE},
     )
@@ -496,7 +496,7 @@ def test_hold_b_during_sentence_a_polish_preserves_a_target_and_cancels_only_b(
     monkeypatch.setattr("sayink.app.capture_paste_target_snapshot", lambda _hwnd=None: snaps.pop(0))
     monkeypatch.setattr("sayink.app.QTimer.singleShot", lambda _ms, _fn: None)
 
-    app, _cfg, hotkey, recorder, recognizer, polisher, paster, floating, _tray, _sound = _make_bundle(
+    _app, _cfg, hotkey, recorder, recognizer, polisher, paster, floating, _tray, _sound = _make_bundle(
         tmp_path,
         {
             "llm.enabled": True,
@@ -538,7 +538,7 @@ def test_async_history_settlement_waits_for_sqlite_and_recovers_unsaved_idempote
 
     store = HistoryStore(db_path=tmp_path / "history.db")
     try:
-        app, cfg, hotkey, recorder, recognizer, _polisher, _paster, floating, _tray, _sound = _make_bundle(
+        _app, cfg, hotkey, recorder, recognizer, _polisher, _paster, floating, _tray, _sound = _make_bundle(
             tmp_path,
             {"output.mode": OUTPUT_MODE_HISTORY, "history.enabled": True},
             history=store,
@@ -674,7 +674,7 @@ def test_continuous_start_staging_non_clobbered_decode_error_empty_speech_hint_a
     pending_timers: list[tuple[int, object]] = []
     monkeypatch.setattr("sayink.app.QTimer.singleShot", lambda ms, fn: pending_timers.append((ms, fn)))
 
-    app, _cfg, hotkey, recorder, recognizer, _polisher, paster, floating, tray, sound = _make_bundle(
+    _app, _cfg, hotkey, recorder, recognizer, _polisher, paster, floating, tray, sound = _make_bundle(
         tmp_path, {"audio.trigger_mode": TRIGGER_MODE_CONTINUOUS}
     )
 
@@ -750,7 +750,7 @@ def test_llm_remote_consent_raw_isolation_hwnd_isolation_and_rewrite_refusal_gua
     win_backend.foreground_target.return_value = (700, "Word.exe")
     win_backend.read_selected_text.return_value = "需要润色的原始段落"
 
-    app, cfg, _hotkey, recorder, recognizer, polisher, paster, floating, tray, _sound = _make_bundle(
+    app, cfg, _hotkey, _recorder, _recognizer, polisher, paster, _floating, tray, _sound = _make_bundle(
         tmp_path,
         {
             "llm.enabled": True,

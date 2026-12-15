@@ -105,4 +105,5 @@ def apply_split(conn, split: TurnSplit, *, undo: bool = False) -> bool:
             (*(getattr(right, name) for name in names), order + 1),
         )
     conn.execute("UPDATE meeting_notes SET transcript_changed=1 WHERE meeting_id=? AND markdown!=''", (mid,))
+    conn.execute("UPDATE meeting_note_versions SET transcript_changed=1 WHERE meeting_id=?", (mid,))
     return True

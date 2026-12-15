@@ -18,9 +18,17 @@ select = [
     "PIE807", # prefer list/dict over lambda: []
     "PIE808", # unnecessary start=0 in range
     "PIE810", # multiple startswith/endswith
+    "A001",   # variable shadowing a Python builtin
     "RUF012", # mutable class default without ClassVar
+    "RUF021", # parenthesize chained and/or expressions
+    "RUF022", # keep __all__ sorted
+    "RUF036", # None placed at end of type union
+    "RUF059", # unused unpacked variable
     "RUF100", # unused noqa directive
+    "SIM114", # combine identical if/elif branches
     "SIM115", # open() without context manager
+    "SIM300", # avoid Yoda conditions
+    "SIM910", # avoid redundant dict.get(key, None)
 ]
 ignore = [
     "PT006",  # existing tuple/csv parametrize argnames style

@@ -117,6 +117,7 @@ class MeetingRecord:
     audio_path: str = ""
     created_at: int = 0
     capture_notice: str = ""
+    local_only: bool = False
 
     @property
     def integrity_notice(self) -> str:
@@ -278,6 +279,133 @@ class MeetingNotes:
 
 
 @dataclass(frozen=True)
+class NoteVersionRecord:
+    id: int
+    meeting_id: str
+    artifact_kind: str = "minutes"
+    template_id: str = ""
+    model: str = ""
+    json_payload: str = ""
+    markdown: str = ""
+    user_edited: bool = False
+    generated_at: int = 0
+    duration_ms: int = 0
+    chunked: bool = False
+    transcript_changed: bool = False
+
+
+def note_artifact_kind(template_id: str, json_payload: str = "", custom_templates: list[dict[str, Any]] | None = None) -> str:
+    tid = str(template_id or "").strip()
+    if tid == "refine":
+        return "refine"
+    if custom_templates:
+        for item in custom_templates:
+            if isinstance(item, dict) and str(item.get("id") or "").strip() == tid:
+                if str(item.get("mode") or item.get("kind") or "").strip() == "refine" or bool(item.get("is_refinement")):
+                    return "refine"
+    if json_payload:
+        try:
+            data = json.loads(json_payload)
+            if isinstance(data, dict) and data.get("kind") == "refine":
+                return "refine"
+        except (ValueError, TypeError):
+            pass
+    return "minutes"
+
+
+_MAX_NOTE_VERSIONS_PER_MEETING = 30
+
+
+def _record_note_version_row(
+    conn: sqlite3.Connection,
+    meeting_id: str,
+    *,
+    template_id: str,
+    model: str,
+    json_payload: str,
+    markdown: str,
+    user_edited: bool,
+    generated_at: int,
+    duration_ms: int,
+    chunked: bool,
+    transcript_changed: bool = False,
+    in_place: bool = False,
+) -> None:
+    if not (markdown or "").strip():
+        return
+    kind = note_artifact_kind(template_id, json_payload)
+    if in_place:
+        existing = conn.execute(
+            "SELECT id FROM meeting_note_versions "
+            "WHERE meeting_id = ? AND template_id = ? AND generated_at = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (meeting_id, template_id, int(generated_at)),
+        ).fetchone()
+        if existing is not None:
+            conn.execute(
+                "UPDATE meeting_note_versions SET artifact_kind = ?, model = ?, json_payload = ?, "
+                "markdown = ?, user_edited = ?, duration_ms = ?, chunked = ? WHERE id = ?",
+                (
+                    kind,
+                    model,
+                    json_payload,
+                    markdown,
+                    1 if user_edited else 0,
+                    int(duration_ms),
+                    1 if chunked else 0,
+                    int(existing[0]),
+                ),
+            )
+            return
+    latest_same = conn.execute(
+        "SELECT id, markdown, template_id, user_edited FROM meeting_note_versions "
+        "WHERE meeting_id = ? ORDER BY id DESC LIMIT 1",
+        (meeting_id,),
+    ).fetchone()
+    if (
+        latest_same is not None
+        and str(latest_same[1] or "") == markdown
+        and str(latest_same[2] or "") == template_id
+        and bool(latest_same[3]) == bool(user_edited)
+    ):
+        return
+    conn.execute(
+        """
+        INSERT INTO meeting_note_versions (
+          meeting_id, artifact_kind, template_id, model, json_payload, markdown,
+          user_edited, generated_at, duration_ms, chunked, transcript_changed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            meeting_id,
+            kind,
+            template_id,
+            model,
+            json_payload,
+            markdown,
+            1 if user_edited else 0,
+            int(generated_at),
+            int(duration_ms),
+            1 if chunked else 0,
+            1 if transcript_changed else 0,
+        ),
+    )
+    conn.execute(
+        """
+        DELETE FROM meeting_note_versions
+        WHERE meeting_id = ?
+          AND id NOT IN (
+            SELECT id FROM meeting_note_versions
+            WHERE meeting_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+          )
+        """,
+        (meeting_id, meeting_id, _MAX_NOTE_VERSIONS_PER_MEETING),
+    )
+
+
+@dataclass(frozen=True)
 class QueuedGeneration:
     meeting_id: str
     template_id: str = ""
@@ -289,6 +417,7 @@ class QueuedGeneration:
     last_error: str = ""
     # None: queued before the flag existed, follow the saved notes preference.
     include_notes: bool | None = None
+    target_origin: str = ""
 
     @property
     def automatic(self) -> bool:
@@ -300,16 +429,18 @@ class QueuedGeneration:
 
 
 _QUEUE_COLUMNS = (
-    "meeting_id, template_id, priority, enqueued_at, attempts, not_before, state, last_error, include_notes"
+    "meeting_id, template_id, priority, enqueued_at, attempts, not_before, state, last_error, include_notes, target_origin"
 )
 
 
 def _row_to_queued(r: tuple) -> QueuedGeneration:
     include = r[8] if len(r) > 8 else None
+    target_origin = str(r[9] or "") if len(r) > 9 else ""
     return QueuedGeneration(
         meeting_id=r[0], template_id=r[1] or "", priority=int(r[2] or 0), enqueued_at=int(r[3] or 0),
         attempts=int(r[4] or 0), not_before=int(r[5] or 0), state=r[6] or QUEUE_PENDING, last_error=r[7] or "",
         include_notes=None if include is None else bool(int(include)),
+        target_origin=target_origin,
     )
 
 
@@ -565,6 +696,29 @@ def _attribution_rows(segments: list[SegmentRecord]) -> list[tuple[int, int, str
     return sorted(rows)
 
 
+def _snapshot_rows(payload: str) -> list[tuple[int, int, str, str]] | None:
+    try:
+        data = json.loads(payload) if payload else {}
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("_attribution_snapshot"), list):
+        return None
+    rows: list[tuple[int, int, str, str]] = []
+    for item in data["_attribution_snapshot"]:
+        if not isinstance(item, dict):
+            return None
+        try:
+            rows.append((
+                int(item.get("seq")),
+                int(item.get("speaker_id")),
+                str(item.get("review") or ""),
+                str(item.get("text_hash") or ""),
+            ))
+        except (TypeError, ValueError):
+            return None
+    return sorted(rows)
+
+
 def snapshot_payload(segments: list[SegmentRecord], payload: str) -> str:
     try:
         data = json.loads(payload) if payload else {}
@@ -610,6 +764,7 @@ def _row_to_meeting(r: tuple) -> MeetingRecord:
         audio_path=(r[13] or "") if len(r) > 13 else "",
         created_at=raw_created if raw_created > 0 else started,
         capture_notice=str(r[15] or "") if len(r) > 15 else "",
+        local_only=bool(int(r[16] or 0)) if len(r) > 16 and r[16] is not None else False,
     )
 
 
@@ -790,6 +945,7 @@ class MeetingStore:
         started_at: int | None = None,
         meeting_id: str | None = None,
         audio_path: str = "",
+        local_only: bool = False,
     ) -> MeetingRecord:
         now = now_ms()
         started = now if started_at is None else int(started_at)
@@ -810,17 +966,18 @@ class MeetingStore:
             status=STATUS_LIVE,
             audio_path=str(audio_path or ""),
             created_at=created,
+            local_only=bool(local_only),
         )
 
         def _insert(conn: sqlite3.Connection) -> None:
             conn.execute(
-                f"INSERT INTO meetings ({_MEETING_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                f"INSERT INTO meetings ({_MEETING_COLUMNS}, local_only) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     record.id, record.title, record.participants, record.agenda,
                     record.notes_user, record.source, record.model_id, record.vad,
                     json.dumps(record.glossary, ensure_ascii=False),
                     record.started_at, None, record.status, None, record.audio_path,
-                    record.created_at,
+                    record.created_at, 1 if record.local_only else 0,
                 ),
             )
 
@@ -843,12 +1000,12 @@ class MeetingStore:
         if not ids:
             return None
 
-        segments: list[SegmentRecord] = []
+        all_segments: list[SegmentRecord] = []
         for sid in ids:
-            segments.extend(self._history.get_session_segments(sid))
-        segments.sort(key=lambda s: (int(s.created_at), int(s.seq)))
+            all_segments.extend(self._history.get_session_segments(sid))
+        all_segments.sort(key=lambda s: (int(s.created_at), int(s.seq)))
         segments = [
-            s for s in segments
+            s for s in all_segments
             if (
                 (s.corrected_text or "").strip()
                 or (("" if s.polished_text == "\u200b" else s.polished_text)
@@ -875,9 +1032,10 @@ class MeetingStore:
                 remapped.append(replace(seg, speaker_id=mapping[key]))
             segments = remapped
 
+        origin_pool = all_segments or segments
         started_candidates = [
             int(s.captured_at) if int(s.captured_at or 0) > 0 else int(s.created_at)
-            for s in segments
+            for s in origin_pool
         ]
         ended_candidates = [
             int(s.captured_at) + max(0, int(s.duration_ms or 0))
@@ -1276,9 +1434,10 @@ class MeetingStore:
         agenda: str | None = None,
         notes_user: str | None = None,
         audio_path: str | None = None,
+        local_only: bool | None = None,
         after_commit: Callable[[], None] | None = None,
     ) -> int:
-        fields: dict[str, str] = {}
+        fields: dict[str, Any] = {}
         if title is not None:
             fields["title"] = title
         if participants is not None:
@@ -1289,6 +1448,8 @@ class MeetingStore:
             fields["notes_user"] = notes_user
         if audio_path is not None:
             fields["audio_path"] = audio_path
+        if local_only is not None:
+            fields["local_only"] = 1 if local_only else 0
         if not fields:
             return 0
         assignments = ", ".join(f"{k} = ?" for k in fields)
@@ -1298,6 +1459,15 @@ class MeetingStore:
             conn.execute(f"UPDATE meetings SET {assignments} WHERE id = ?", values)
 
         return self._write(_update, after_commit=after_commit)
+
+    def set_meeting_local_only(self, meeting_id: str, local_only: bool) -> int:
+        flag = 1 if local_only else 0
+        return self._write(
+            lambda conn: conn.execute(
+                "UPDATE meetings SET local_only = ? WHERE id = ? AND status != ?",
+                (flag, meeting_id, STATUS_DELETED),
+            )
+        )
 
     def delete_meeting(self, meeting_id: str) -> int:
         """Hard-delete the meeting: metadata, transcript rows, marks, speakers, notes, and owned cached audio."""
@@ -1334,6 +1504,7 @@ class MeetingStore:
                 conn.execute(f"DELETE FROM meeting_marks WHERE meeting_id IN ({placeholders})", params)
                 conn.execute(f"DELETE FROM meeting_speakers WHERE meeting_id IN ({placeholders})", params)
                 conn.execute(f"DELETE FROM meeting_notes WHERE meeting_id IN ({placeholders})", params)
+                conn.execute(f"DELETE FROM meeting_note_versions WHERE meeting_id IN ({placeholders})", params)
                 conn.execute(f"DELETE FROM meeting_generation_cache WHERE meeting_id IN ({placeholders})", params)
                 conn.execute(f"DELETE FROM meeting_generation_queue WHERE meeting_id IN ({placeholders})", params)
                 conn.execute(f"DELETE FROM meetings WHERE id IN ({placeholders})", params)
@@ -1342,6 +1513,95 @@ class MeetingStore:
             _cleanup_owned_meetings_audio(db_path, audio_rows)
 
         return self._write(_delete_all, after_commit=_cleanup_audio)
+
+    def clear_meeting_audio(self, meeting_id: str) -> int:
+        """Delete SayInk-owned local recording cache for one ended meeting while keeping transcript and minutes."""
+        mid = str(meeting_id or "").strip()
+        if not mid or self.disabled:
+            return 0
+        db_path = self._history.db_path
+        audio_rows: list[tuple[str, str, str]] = []
+
+        def _clear_one(conn: sqlite3.Connection) -> None:
+            row = conn.execute(
+                "SELECT source, audio_path, status FROM meetings WHERE id = ?",
+                (mid,),
+            ).fetchone()
+            if row is None:
+                return
+            source = str(row[0] or "")
+            audio_path = str(row[1] or "")
+            status = str(row[2] or "")
+            if status == STATUS_LIVE or source in (MEDIA_SOURCE, IMPORT_SOURCE):
+                return
+            audio_rows.append((mid, source, audio_path))
+            conn.execute(
+                "UPDATE meetings SET audio_path = '' WHERE id = ? AND status != ? AND source NOT IN (?, ?)",
+                (mid, STATUS_LIVE, MEDIA_SOURCE, IMPORT_SOURCE),
+            )
+
+        def _cleanup_audio() -> None:
+            if audio_rows:
+                _cleanup_owned_meetings_audio(db_path, audio_rows)
+
+        return self._write(_clear_one, after_commit=_cleanup_audio)
+
+    def clear_all_saved_meeting_audio(
+        self,
+        *,
+        active_meeting_id: str = "",
+        recovery_root: Path | None = None,
+    ) -> tuple[int, int]:
+        """Clear all completed SayInk-owned local meeting recordings without deleting transcripts, notes, or external media."""
+        if self.disabled:
+            return 0, 0
+        from sayink.audio_recovery import clear_saved_meeting_recordings, saved_meeting_recordings_stats
+
+        db_path = self._history.db_path
+        rec_root = recovery_root if recovery_root is not None else (db_path.resolve().parent / "audio-recovery")
+        active_id = str(active_meeting_id or "").strip()
+        excluded_ids = (active_id,) if active_id else ()
+        before_count, before_bytes = saved_meeting_recordings_stats(
+            rec_root, exclude_session_ids=excluded_ids
+        )
+        audio_rows: list[tuple[str, str, str]] = []
+
+        def _clear_many(conn: sqlite3.Connection) -> None:
+            rows = conn.execute(
+                "SELECT id, source, audio_path, status FROM meetings WHERE status != ? AND source NOT IN (?, ?)",
+                (STATUS_LIVE, MEDIA_SOURCE, IMPORT_SOURCE),
+            ).fetchall()
+            target_ids: list[str] = []
+            for row in rows:
+                mid = str(row[0] or "").strip()
+                if not mid or mid == active_id:
+                    continue
+                source = str(row[1] or "")
+                audio_path = str(row[2] or "")
+                audio_rows.append((mid, source, audio_path))
+                if audio_path:
+                    target_ids.append(mid)
+            for start in range(0, len(target_ids), 500):
+                batch = target_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                conn.execute(
+                    f"UPDATE meetings SET audio_path = '' WHERE id IN ({placeholders})",
+                    tuple(batch),
+                )
+
+        def _cleanup_audio() -> None:
+            if audio_rows:
+                _cleanup_owned_meetings_audio(db_path, audio_rows)
+            clear_saved_meeting_recordings(rec_root, exclude_session_ids=excluded_ids)
+
+        self._write(_clear_many, after_commit=_cleanup_audio)
+        self.flush()
+        after_count, after_bytes = saved_meeting_recordings_stats(
+            rec_root, exclude_session_ids=excluded_ids
+        )
+        removed_count = max(0, before_count - after_count)
+        freed_bytes = max(0, before_bytes - after_bytes)
+        return removed_count, freed_bytes
 
     # -- marks / speakers --------------------------------------------------
 
@@ -1475,6 +1735,125 @@ class MeetingStore:
         ticket = self._write(lambda conn: restored.append(undo.restore(conn)))
         return self.flush_ticket(ticket, timeout=5.0) and restored == [True]
 
+    @staticmethod
+    def _speaker_row_display_label(sid: int, info: tuple[str, str, bool] | None) -> str:
+        if info is None:
+            return speaker_label(sid)
+        display_name, suggested_name, name_locked = info
+        return display_name or (suggested_name if not name_locked else "") or speaker_label(sid)
+
+    @staticmethod
+    def _resolve_merged_target_speaker_fields(
+        target_display_name: str | None,
+        src_info: tuple[str, str, bool] | None,
+        dst_info: tuple[str, str, bool] | None,
+    ) -> tuple[str, str, int]:
+        if target_display_name is not None:
+            return target_display_name.strip(), (dst_info[1] if dst_info is not None else ""), 1
+        if dst_info is not None and (dst_info[0] or dst_info[2]):
+            return dst_info[0], dst_info[1], 1
+        if src_info is not None and src_info[0]:
+            return src_info[0], (dst_info[1] if dst_info is not None else ""), 1
+        if dst_info is not None and dst_info[1]:
+            return dst_info[1], dst_info[1], 1
+        suggested = src_info[1] if src_info is not None and src_info[1] and not src_info[2] else ""
+        return "", suggested, 0
+
+    @staticmethod
+    def _apply_inferred_names_after_merge(
+        conn: sqlite3.Connection,
+        meeting_id: str,
+        src: int,
+        inferred_names: dict[int, str],
+    ) -> None:
+        conn.execute(
+            "UPDATE meeting_speakers SET suggested_name = '' "
+            "WHERE meeting_id = ? AND display_name = '' AND name_locked = 0",
+            (meeting_id,),
+        )
+        for inf_sid, inf_name in inferred_names.items():
+            clean_sid = int(inf_sid)
+            clean_inf = (inf_name or "").strip()
+            if clean_sid <= 0 or clean_sid == src or not clean_inf:
+                continue
+            conn.execute(
+                "INSERT INTO meeting_speakers (meeting_id, speaker_id, suggested_name) VALUES (?, ?, ?) "
+                "ON CONFLICT(meeting_id, speaker_id) DO UPDATE SET suggested_name = excluded.suggested_name "
+                "WHERE meeting_speakers.display_name = '' AND meeting_speakers.name_locked = 0",
+                (meeting_id, clean_sid, clean_inf),
+            )
+
+    @staticmethod
+    def _rewrite_notes_after_speaker_merge(
+        conn: sqlite3.Connection,
+        meeting_id: str,
+        *,
+        src: int,
+        dst: int,
+        old_src_label: str,
+        old_dst_label: str,
+        new_dst_label: str,
+        moved_rowcount: int,
+        notes_mode: str,
+        notes_markdown: str | None,
+        notes_json_payload: str | None,
+        notes_user_markdown: str | None,
+    ) -> None:
+        notes_row = conn.execute(
+            "SELECT json_payload, markdown, previous_markdown, user_edited, user_markdown "
+            "FROM meeting_notes WHERE meeting_id = ?",
+            (meeting_id,),
+        ).fetchone()
+        if notes_row is None:
+            return
+        cur_json = str(notes_row[0] or "")
+        cur_md = str(notes_row[1] or "")
+        cur_prev_md = str(notes_row[2] or "")
+        cur_user_edited = bool(notes_row[3])
+        cur_user_md = str(notes_row[4] or "")
+
+        if notes_mode == "rendered" and notes_markdown is not None:
+            next_md = notes_markdown
+            next_json = notes_json_payload if notes_json_payload is not None else cur_json
+            next_user_md = notes_user_markdown if notes_user_markdown is not None else cur_user_md
+        elif notes_mode == "user_edited" and notes_markdown is not None:
+            next_md = notes_markdown
+            next_json = notes_json_payload if notes_json_payload is not None else cur_json
+            next_user_md = notes_user_markdown if notes_user_markdown is not None else notes_markdown
+        else:
+            pairs = [
+                (old_src_label, new_dst_label),
+                (speaker_label(src), new_dst_label),
+                (old_dst_label, new_dst_label),
+            ]
+            next_md = _replace_speaker_pairs_in_text(cur_md, pairs) if cur_md else cur_md
+            next_user_md = _replace_speaker_pairs_in_text(cur_user_md, pairs) if cur_user_md else cur_user_md
+            if cur_user_edited and next_md:
+                next_user_md = next_md
+            next_json = _patch_merged_json_payload(
+                cur_json,
+                source_sid=src,
+                target_sid=dst,
+                old_source_label=old_src_label,
+                new_target_label=new_dst_label,
+            )
+
+        if moved_rowcount:
+            conn.execute(
+                "UPDATE meeting_notes SET json_payload = ?, markdown = ?, user_markdown = ?, "
+                "transcript_changed = 1, "
+                "previous_transcript_changed = CASE WHEN ? != '' THEN 1 ELSE previous_transcript_changed END, "
+                "user_transcript_changed = CASE WHEN ? != '' THEN 1 ELSE user_transcript_changed END "
+                "WHERE meeting_id = ?",
+                (next_json, next_md, next_user_md, cur_prev_md, next_user_md, meeting_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE meeting_notes SET json_payload = ?, markdown = ?, user_markdown = ? "
+                "WHERE meeting_id = ?",
+                (next_json, next_md, next_user_md, meeting_id),
+            )
+
     def merge_speakers(
         self,
         meeting_id: str,
@@ -1502,10 +1881,7 @@ class MeetingStore:
             if expected_scope is not None and MergeScope.read(conn, meeting_id, src, dst) != expected_scope:
                 applied.append(False)
                 return
-            m_row = conn.execute(
-                "SELECT status FROM meetings WHERE id = ?",
-                (meeting_id,),
-            ).fetchone()
+            m_row = conn.execute("SELECT status FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
             if m_row is None or m_row[0] not in (STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED):
                 applied.append(False)
                 return
@@ -1532,39 +1908,11 @@ class MeetingStore:
 
             src_info = existing_rows.get(src)
             dst_info = existing_rows.get(dst)
-            old_src_label = (
-                src_info[0] or (src_info[1] if not src_info[2] else "") or speaker_label(src)
-                if src_info is not None
-                else speaker_label(src)
+            old_src_label = self._speaker_row_display_label(src, src_info)
+            old_dst_label = self._speaker_row_display_label(dst, dst_info)
+            final_dst_display, final_dst_suggested, final_dst_locked = (
+                self._resolve_merged_target_speaker_fields(target_display_name, src_info, dst_info)
             )
-            old_dst_label = (
-                dst_info[0] or (dst_info[1] if not dst_info[2] else "") or speaker_label(dst)
-                if dst_info is not None
-                else speaker_label(dst)
-            )
-
-            if target_display_name is not None:
-                final_dst_display = target_display_name.strip()
-                final_dst_locked = 1
-                final_dst_suggested = dst_info[1] if dst_info is not None else ""
-            elif dst_info is not None and (dst_info[0] or dst_info[2]):
-                final_dst_display = dst_info[0]
-                final_dst_locked = 1
-                final_dst_suggested = dst_info[1]
-            elif src_info is not None and src_info[0]:
-                final_dst_display = src_info[0]
-                final_dst_locked = 1
-                final_dst_suggested = dst_info[1] if dst_info is not None else ""
-            elif dst_info is not None and dst_info[1]:
-                final_dst_display = dst_info[1]
-                final_dst_locked = 1
-                final_dst_suggested = dst_info[1]
-            else:
-                final_dst_display = ""
-                final_dst_locked = 0
-                final_dst_suggested = (
-                    src_info[1] if src_info is not None and src_info[1] and not src_info[2] else ""
-                )
 
             moved = conn.execute(
                 "UPDATE history SET speaker_id = ?, speaker_locked = 1 "
@@ -1589,105 +1937,45 @@ class MeetingStore:
                 )
 
             if inferred_names is not None:
-                conn.execute(
-                    "UPDATE meeting_speakers SET suggested_name = '' "
-                    "WHERE meeting_id = ? AND display_name = '' AND name_locked = 0",
-                    (meeting_id,),
-                )
-                for inf_sid, inf_name in inferred_names.items():
-                    clean_sid = int(inf_sid)
-                    clean_inf = (inf_name or "").strip()
-                    if clean_sid <= 0 or clean_sid == src or not clean_inf:
-                        continue
-                    conn.execute(
-                        "INSERT INTO meeting_speakers (meeting_id, speaker_id, suggested_name) VALUES (?, ?, ?) "
-                        "ON CONFLICT(meeting_id, speaker_id) DO UPDATE SET suggested_name = excluded.suggested_name "
-                        "WHERE meeting_speakers.display_name = '' AND meeting_speakers.name_locked = 0",
-                        (meeting_id, clean_sid, clean_inf),
-                    )
+                self._apply_inferred_names_after_merge(conn, meeting_id, src, inferred_names)
 
             dst_cur = conn.execute(
                 "SELECT display_name, suggested_name, name_locked FROM meeting_speakers "
                 "WHERE meeting_id = ? AND speaker_id = ?",
                 (meeting_id, dst),
             ).fetchone()
-            if dst_cur is not None:
-                new_dst_label = (
-                    str(dst_cur[0] or "")
-                    or (str(dst_cur[1] or "") if not bool(dst_cur[2]) else "")
-                    or speaker_label(dst)
+            cur_info = (str(dst_cur[0] or ""), str(dst_cur[1] or ""), bool(dst_cur[2])) if dst_cur is not None else None
+            new_dst_label = self._speaker_row_display_label(dst, cur_info)
+
+            if moved.rowcount:
+                conn.execute(
+                    "UPDATE meeting_note_versions SET transcript_changed = 1 WHERE meeting_id = ?", (meeting_id,),
                 )
-            else:
-                new_dst_label = speaker_label(dst)
-
-            notes_row = conn.execute(
-                "SELECT json_payload, markdown, previous_markdown, user_edited, user_markdown "
-                "FROM meeting_notes WHERE meeting_id = ?",
-                (meeting_id,),
-            ).fetchone()
-            if notes_row is not None:
-                cur_json = str(notes_row[0] or "")
-                cur_md = str(notes_row[1] or "")
-                cur_prev_md = str(notes_row[2] or "")
-                cur_user_edited = bool(notes_row[3])
-                cur_user_md = str(notes_row[4] or "")
-
-                if notes_mode == "rendered" and notes_markdown is not None:
-                    next_md = notes_markdown
-                    next_json = notes_json_payload if notes_json_payload is not None else cur_json
-                    next_user_md = notes_user_markdown if notes_user_markdown is not None else cur_user_md
-                elif notes_mode == "user_edited" and notes_markdown is not None:
-                    next_md = notes_markdown
-                    next_json = notes_json_payload if notes_json_payload is not None else cur_json
-                    next_user_md = notes_user_markdown if notes_user_markdown is not None else notes_markdown
-                else:
-                    pairs = [
-                        (old_src_label, new_dst_label),
-                        (speaker_label(src), new_dst_label),
-                        (old_dst_label, new_dst_label),
-                    ]
-                    next_md = _replace_speaker_pairs_in_text(cur_md, pairs) if cur_md else cur_md
-                    next_user_md = _replace_speaker_pairs_in_text(cur_user_md, pairs) if cur_user_md else cur_user_md
-                    if cur_user_edited and next_md:
-                        next_user_md = next_md
-                    next_json = _patch_merged_json_payload(
-                        cur_json,
-                        source_sid=src,
-                        target_sid=dst,
-                        old_source_label=old_src_label,
-                        new_target_label=new_dst_label,
-                    )
-
-                if moved.rowcount:
-                    conn.execute(
-                        "UPDATE meeting_notes SET json_payload = ?, markdown = ?, user_markdown = ?, "
-                        "transcript_changed = 1, "
-                        "previous_transcript_changed = CASE WHEN ? != '' THEN 1 ELSE previous_transcript_changed END, "
-                        "user_transcript_changed = CASE WHEN ? != '' THEN 1 ELSE user_transcript_changed END "
-                        "WHERE meeting_id = ?",
-                        (next_json, next_md, next_user_md, cur_prev_md, next_user_md, meeting_id),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE meeting_notes SET json_payload = ?, markdown = ?, user_markdown = ? "
-                        "WHERE meeting_id = ?",
-                        (next_json, next_md, next_user_md, meeting_id),
-                    )
+            self._rewrite_notes_after_speaker_merge(
+                conn,
+                meeting_id,
+                src=src,
+                dst=dst,
+                old_src_label=old_src_label,
+                old_dst_label=old_dst_label,
+                new_dst_label=new_dst_label,
+                moved_rowcount=int(moved.rowcount or 0),
+                notes_mode=notes_mode,
+                notes_markdown=notes_markdown,
+                notes_json_payload=notes_json_payload,
+                notes_user_markdown=notes_user_markdown,
+            )
 
             if undo is not None and undo_out is not None:
                 undo_out.append(replace(undo, after=_merge_version(conn, meeting_id)))
             applied.append(True)
 
         ticket = self._write(_merge)
-        if not self.flush_ticket(ticket, timeout=5.0):
-            return False
-        if not applied or not applied[0]:
+        if not self.flush_ticket(ticket, timeout=5.0) or not applied or not applied[0]:
             return False
         if self.speaker_has_segments(meeting_id, src):
             return False
-        if any(s.speaker_id == src for s in self.get_speakers(meeting_id)):
-            return False
-        return True
+        return not any(s.speaker_id == src for s in self.get_speakers(meeting_id))
 
     def set_segment_speaker(self, meeting_id: str, seq: int, speaker_id: int) -> None:
         """Lock one already-transcribed segment to the user's chosen speaker."""
@@ -1710,6 +1998,10 @@ class MeetingStore:
                     "WHERE meeting_id = ?",
                     (meeting_id,),
                 )
+                conn.execute(
+                    "UPDATE meeting_note_versions SET transcript_changed = 1 WHERE meeting_id = ?",
+                    (meeting_id,),
+                )
 
         self._write(_update)
 
@@ -1725,6 +2017,9 @@ class MeetingStore:
                  meeting_id, STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED),
             )
             if changed.rowcount:
+                conn.execute(
+                    "UPDATE meeting_note_versions SET transcript_changed = 1 WHERE meeting_id = ?", (meeting_id,),
+                )
                 conn.execute(
                     "UPDATE meeting_notes SET transcript_changed = 1 "
                     "WHERE meeting_id = ?",
@@ -1792,6 +2087,9 @@ class MeetingStore:
                  meeting_id, STATUS_LIVE, STATUS_ENDED, STATUS_INTERRUPTED),
             )
             if changed.rowcount:
+                conn.execute(
+                    "UPDATE meeting_note_versions SET transcript_changed = 1 WHERE meeting_id = ?", (meeting_id,),
+                )
                 # The current notes may have been replaced since the correction.
                 # Only a matching snapshot can prove this undo restores them.
                 conn.execute(
@@ -1825,6 +2123,10 @@ class MeetingStore:
                     "user_transcript_changed = CASE WHEN user_markdown != '' THEN 1 "
                     "ELSE user_transcript_changed END "
                     "WHERE meeting_id = ?",
+                    (meeting_id,),
+                )
+                conn.execute(
+                    "UPDATE meeting_note_versions SET transcript_changed = 1 WHERE meeting_id = ?",
                     (meeting_id,),
                 )
 
@@ -1919,26 +2221,29 @@ class MeetingStore:
 
     def enqueue_generation(self, meeting_id: str, template_id: str, *, priority: int,
                            enqueued_at: int | None = None,
-                           include_notes: bool | None = None) -> None:
+                           include_notes: bool | None = None,
+                           target_origin: str = "") -> None:
         """Queue an ended meeting. A user request replaces any earlier job for
         the meeting (failed ones included); an automatic job never displaces
         an existing one."""
         stamp = now_ms() if enqueued_at is None else int(enqueued_at)
         user = priority != QUEUE_PRIORITY_AUTO
         notes_flag = None if include_notes is None else (1 if include_notes else 0)
+        clean_target = str(target_origin or "").strip()
 
         def _enqueue(conn: sqlite3.Connection) -> None:
             row = conn.execute("SELECT status FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
             if row is None or row[0] not in (STATUS_ENDED, STATUS_INTERRUPTED):
                 return
             conn.execute(
-                f"INSERT INTO meeting_generation_queue ({_QUEUE_COLUMNS}) VALUES (?, ?, ?, ?, 0, 0, ?, '', ?) "
+                f"INSERT INTO meeting_generation_queue ({_QUEUE_COLUMNS}) VALUES (?, ?, ?, ?, 0, 0, ?, '', ?, ?) "
                 + ("ON CONFLICT(meeting_id) DO UPDATE SET template_id = excluded.template_id, "
                    "priority = excluded.priority, enqueued_at = excluded.enqueued_at, attempts = 0, "
                    "not_before = 0, state = excluded.state, last_error = '', "
-                   "include_notes = excluded.include_notes" if user else
+                   "include_notes = excluded.include_notes, "
+                   "target_origin = excluded.target_origin" if user else
                    "ON CONFLICT(meeting_id) DO NOTHING"),
-                (meeting_id, template_id, int(priority), stamp, QUEUE_PENDING, notes_flag),
+                (meeting_id, template_id, int(priority), stamp, QUEUE_PENDING, notes_flag, clean_target),
             )
 
         self._write(_enqueue)
@@ -2055,6 +2360,19 @@ class MeetingStore:
                     user_markdown,
                 ),
             )
+            _record_note_version_row(
+                conn,
+                meeting_id,
+                template_id=template_id,
+                model=model,
+                json_payload=json_payload,
+                markdown=markdown,
+                user_edited=False,
+                generated_at=stamp,
+                duration_ms=int(duration_ms),
+                chunked=bool(chunked),
+                in_place=bool(keep_previous),
+            )
 
         self._write(_upsert)
 
@@ -2127,6 +2445,18 @@ class MeetingStore:
                     ) VALUES (?, ?, 1, ?, ?, ?, 0)
                     """,
                     (meeting_id, markdown, stamp, markdown, user_meta),
+                )
+                _record_note_version_row(
+                    conn,
+                    meeting_id,
+                    template_id="",
+                    model="",
+                    json_payload="",
+                    markdown=markdown,
+                    user_edited=True,
+                    generated_at=stamp,
+                    duration_ms=0,
+                    chunked=False,
                 )
                 return
 
@@ -2203,6 +2533,20 @@ class MeetingStore:
             if updated is not None:
                 conn.execute("UPDATE meeting_notes SET json_payload = ? WHERE meeting_id = ?",
                              (updated, meeting_id))
+            _record_note_version_row(
+                conn,
+                meeting_id,
+                template_id=str(user_version.get("template_id") or ""),
+                model=str(user_version.get("model") or ""),
+                json_payload=str(user_version.get("json_payload") or ""),
+                markdown=markdown,
+                user_edited=True,
+                generated_at=int(user_version.get("generated_at") or stamp),
+                duration_ms=int(user_version.get("duration_ms") or 0),
+                chunked=bool(user_version.get("chunked")),
+                transcript_changed=bool(kept_flag),
+                in_place=bool(keep_backup),
+            )
 
         self._write(_update)
 
@@ -2351,7 +2695,7 @@ class MeetingStore:
         def _q(conn: sqlite3.Connection) -> list[MeetingRecord]:
             rows = conn.execute(
                 f"""
-                SELECT {_MEETING_COLUMNS}, capture_notice FROM meetings
+                SELECT {_MEETING_COLUMNS}, capture_notice, local_only FROM meetings
                 WHERE status != ?
                 ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
@@ -2394,7 +2738,7 @@ class MeetingStore:
         def _q(conn: sqlite3.Connection) -> list[MeetingRecord]:
             rows = conn.execute(
                 f"""
-                SELECT {_MEETING_COLUMNS}, capture_notice FROM meetings m
+                SELECT {_MEETING_COLUMNS}, capture_notice, local_only FROM meetings m
                 WHERE m.status != ?
                   AND (
                     m.title LIKE ? ESCAPE '\\' OR m.participants LIKE ? ESCAPE '\\' OR m.agenda LIKE ? ESCAPE '\\'
@@ -2411,7 +2755,16 @@ class MeetingStore:
                           )
                         )
                     )
-                    OR m.id IN (SELECT meeting_id FROM meeting_notes WHERE markdown LIKE ? ESCAPE '\\')
+                    OR m.id IN (
+                      SELECT meeting_id FROM meeting_notes
+                      WHERE markdown LIKE ? ESCAPE '\\'
+                         OR previous_markdown LIKE ? ESCAPE '\\'
+                         OR user_markdown LIKE ? ESCAPE '\\'
+                    )
+                    OR m.id IN (
+                      SELECT meeting_id FROM meeting_note_versions
+                      WHERE markdown LIKE ? ESCAPE '\\'
+                    )
                     OR m.id IN (SELECT meeting_id FROM meeting_marks WHERE note LIKE ? ESCAPE '\\')
                     OR m.id IN (
                       SELECT meeting_id FROM meeting_speakers
@@ -2426,7 +2779,7 @@ class MeetingStore:
                     STATUS_DELETED,
                     pattern, pattern, pattern, pattern,
                     MEETING_TRIGGER_MODE, pattern, pattern, pattern,
-                    pattern, pattern,
+                    pattern, pattern, pattern, pattern, pattern,
                     pattern, pattern,
                     int(limit),
                 ),
@@ -2438,35 +2791,36 @@ class MeetingStore:
     def get_meeting(self, meeting_id: str) -> MeetingRecord | None:
         def _q(conn: sqlite3.Connection) -> MeetingRecord | None:
             row = conn.execute(
-                f"SELECT {_MEETING_COLUMNS}, capture_notice FROM meetings WHERE id = ?", (meeting_id,)
+                f"SELECT {_MEETING_COLUMNS}, capture_notice, local_only FROM meetings WHERE id = ?", (meeting_id,)
             ).fetchone()
             return _row_to_meeting(row) if row else None
 
         return self._history.read(_q, default=None)
 
-    def get_segments(self, meeting_id: str) -> list[SegmentRecord]:
-        def _q(conn: sqlite3.Connection) -> list[SegmentRecord]:
-            rows = conn.execute(
-                """
-                SELECT session_id, seq, created_at, raw_text, polished_text,
-                       source, duration_ms, target_app, trigger_mode, model,
-                       speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
-                       speaker_review, recording_key
-                FROM history
-                WHERE session_id = ? AND trigger_mode = ?
-                ORDER BY COALESCE(display_order, seq), seq
-                """,
-                (meeting_id, MEETING_TRIGGER_MODE),
-            ).fetchall()
-            segments = [row_to_segment(r) for r in rows]
-            # A save time is not a speech timestamp. Keep legacy and imported
-            # paragraphs at their logical positions, sorting only timed turns.
-            timed = sorted((s for s in segments if s.captured_at > 0 and s.source != IMPORT_SOURCE),
-                           key=lambda s: s.captured_at)
-            ordered = iter(timed)
-            return [next(ordered) if s.captured_at > 0 and s.source != IMPORT_SOURCE else s for s in segments]
+    @staticmethod
+    def _read_segments(conn: sqlite3.Connection, meeting_id: str) -> list[SegmentRecord]:
+        rows = conn.execute(
+            """
+            SELECT session_id, seq, created_at, raw_text, polished_text,
+                   source, duration_ms, target_app, trigger_mode, model,
+                   speaker_id, speaker_route, captured_at, corrected_text, speaker_locked,
+                   speaker_review, recording_key
+            FROM history
+            WHERE session_id = ? AND trigger_mode = ?
+            ORDER BY COALESCE(display_order, seq), seq
+            """,
+            (meeting_id, MEETING_TRIGGER_MODE),
+        ).fetchall()
+        segments = [row_to_segment(r) for r in rows]
+        # A save time is not a speech timestamp. Keep legacy and imported
+        # paragraphs at their logical positions, sorting only timed turns.
+        timed = sorted((s for s in segments if s.captured_at > 0 and s.source != IMPORT_SOURCE),
+                       key=lambda s: s.captured_at)
+        ordered = iter(timed)
+        return [next(ordered) if s.captured_at > 0 and s.source != IMPORT_SOURCE else s for s in segments]
 
-        return self._history.read(_q, default=[]) or []
+    def get_segments(self, meeting_id: str) -> list[SegmentRecord]:
+        return self._history.read(lambda conn: self._read_segments(conn, meeting_id), default=[]) or []
 
     @staticmethod
     def _read_segment(conn: sqlite3.Connection, meeting_id: str, seq: int) -> SegmentRecord | None:
@@ -2543,6 +2897,137 @@ class MeetingStore:
             return [MeetingSpeaker(r[0], int(r[1]), r[2] or "", r[3] or "", bool(r[4])) for r in rows]
 
         return self._history.read(_q, default=[]) or []
+
+    def list_note_versions(
+        self,
+        meeting_id: str,
+        *,
+        artifact_kind: str | None = None,
+    ) -> list[NoteVersionRecord]:
+        def _q(conn: sqlite3.Connection) -> list[NoteVersionRecord]:
+            if artifact_kind:
+                rows = conn.execute(
+                    """
+                    SELECT id, meeting_id, artifact_kind, template_id, model, json_payload,
+                           markdown, user_edited, generated_at, duration_ms, chunked, transcript_changed
+                    FROM meeting_note_versions
+                    WHERE meeting_id = ? AND artifact_kind = ? AND markdown != ''
+                    ORDER BY id DESC
+                    """,
+                    (meeting_id, artifact_kind),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, meeting_id, artifact_kind, template_id, model, json_payload,
+                           markdown, user_edited, generated_at, duration_ms, chunked, transcript_changed
+                    FROM meeting_note_versions
+                    WHERE meeting_id = ? AND markdown != ''
+                    ORDER BY id DESC
+                    """,
+                    (meeting_id,),
+                ).fetchall()
+            return [
+                NoteVersionRecord(
+                    id=int(r[0]),
+                    meeting_id=str(r[1]),
+                    artifact_kind=str(r[2] or "minutes"),
+                    template_id=str(r[3] or ""),
+                    model=str(r[4] or ""),
+                    json_payload=str(r[5] or ""),
+                    markdown=str(r[6] or ""),
+                    user_edited=bool(r[7]),
+                    generated_at=int(r[8] or 0),
+                    duration_ms=int(r[9] or 0),
+                    chunked=bool(r[10]),
+                    transcript_changed=bool(r[11]),
+                )
+                for r in rows
+            ]
+
+        return self._history.read(_q, default=[]) or []
+
+    def get_latest_artifact(self, meeting_id: str, artifact_kind: str) -> NoteVersionRecord | None:
+        versions = self.list_note_versions(meeting_id, artifact_kind=artifact_kind)
+        return versions[0] if versions else None
+
+    def has_artifact(self, meeting_id: str, artifact_kind: str) -> bool:
+        if self.get_latest_artifact(meeting_id, artifact_kind) is not None:
+            return True
+        notes = self.get_notes(meeting_id)
+        if notes is None or not notes.markdown.strip():
+            return False
+        return note_artifact_kind(notes.template_id, notes.json_payload) == artifact_kind
+
+    def activate_note_version(self, meeting_id: str, version_id: int) -> bool:
+        """Load a historical ``meeting_note_versions`` row into active ``meeting_notes``."""
+        applied: list[bool] = []
+
+        def _activate(conn: sqlite3.Connection) -> None:
+            vrow = conn.execute(
+                """
+                SELECT template_id, model, json_payload, markdown, user_edited,
+                       generated_at, duration_ms, chunked, transcript_changed
+                FROM meeting_note_versions
+                WHERE meeting_id = ? AND id = ?
+                """,
+                (meeting_id, int(version_id)),
+            ).fetchone()
+            if vrow is None or not str(vrow[3] or "").strip():
+                applied.append(False)
+                return
+            # Check the selected version against the current turns in the SAME
+            # transaction. An archived flag can predate a split, merge or undo.
+            baseline = _snapshot_rows(vrow[2])
+            stale = bool(vrow[8]) if baseline is None else (
+                baseline != _attribution_rows(self._read_segments(conn, meeting_id))
+            )
+            conn.execute(
+                "UPDATE meeting_note_versions SET transcript_changed = ? WHERE id = ? AND meeting_id = ?",
+                (int(stale), int(version_id), meeting_id),
+            )
+            current_meta = json.dumps(_note_metadata(conn, meeting_id), ensure_ascii=False)
+            conn.execute(
+                """
+                INSERT INTO meeting_notes (
+                  meeting_id, template_id, model, json_payload, markdown,
+                  previous_markdown, user_edited, generated_at, duration_ms, chunked, transcript_changed
+                ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+                ON CONFLICT(meeting_id) DO UPDATE SET
+                  previous_markdown = CASE WHEN meeting_notes.markdown != '' AND meeting_notes.markdown != excluded.markdown
+                                           THEN meeting_notes.markdown ELSE meeting_notes.previous_markdown END,
+                  previous_transcript_changed = CASE WHEN meeting_notes.markdown != '' AND meeting_notes.markdown != excluded.markdown
+                                                     THEN meeting_notes.transcript_changed ELSE meeting_notes.previous_transcript_changed END,
+                  previous_metadata = CASE WHEN meeting_notes.markdown != '' AND meeting_notes.markdown != excluded.markdown
+                                           THEN ? ELSE meeting_notes.previous_metadata END,
+                  template_id = excluded.template_id,
+                  model = excluded.model,
+                  json_payload = excluded.json_payload,
+                  markdown = excluded.markdown,
+                  user_edited = excluded.user_edited,
+                  generated_at = excluded.generated_at,
+                  duration_ms = excluded.duration_ms,
+                  chunked = excluded.chunked,
+                  transcript_changed = excluded.transcript_changed
+                """,
+                (
+                    meeting_id,
+                    str(vrow[0] or ""),
+                    str(vrow[1] or ""),
+                    str(vrow[2] or ""),
+                    str(vrow[3] or ""),
+                    1 if vrow[4] else 0,
+                    int(vrow[5] or 0),
+                    int(vrow[6] or 0),
+                    1 if vrow[7] else 0,
+                    int(stale),
+                    current_meta,
+                ),
+            )
+            applied.append(True)
+
+        ticket = self._write(_activate)
+        return self.flush_ticket(ticket, timeout=2.0) and bool(applied and applied[0])
 
     def get_notes(self, meeting_id: str) -> MeetingNotes | None:
         def _q(conn: sqlite3.Connection) -> MeetingNotes | None:

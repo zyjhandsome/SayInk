@@ -31,12 +31,24 @@ MIN_FREE_BYTES = 128 * 1024**2
 # the real 256 MB reserve shrinks with the cap.
 QUOTA_HEADROOM_BYTES = 256 * 1024**2
 RETENTION_SECONDS = 7 * 86400
+MEETING_AUDIO_RETENTION_OPTIONS = (0, 7, 30, 90)
 # Super-aged incomplete crash fragments are cleaned up after 30 days, and
 # fragments older than 24h are eligible for rolling quota eviction so
 # abandoned fragments can never permanently lock out future recordings while
 # fresh (<24h) crash recordings remain untouched.
 INCOMPLETE_RETENTION_SECONDS = 30 * 86400
 INCOMPLETE_QUOTA_GRACE_SECONDS = 24 * 3600
+
+
+def normalize_meeting_audio_retention_days(value: object) -> int:
+    """Return ``0`` (long-term retention until meeting deletion) or a positive day count."""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        days = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return days if days > 0 else 0
 
 def quota_headroom(max_bytes: int) -> int:
     return min(QUOTA_HEADROOM_BYTES, max(0, int(max_bytes) // 8))
@@ -454,6 +466,120 @@ def delete_sessions_recovery_files(
     return removed_files
 
 
+def _journal_matches_session_ids(meta: dict, session_ids: set[str]) -> bool:
+    if not session_ids or not isinstance(meta, dict):
+        return False
+    lower_ids = {s.lower() for s in session_ids}
+    for key in ("session_id", "meeting_id", "history_id", "id"):
+        val = str(meta.get(key) or "").strip()
+        if val and (val in session_ids or val.lower() in lower_ids):
+            return True
+    return False
+
+
+def saved_meeting_recordings_stats(
+    root: Path,
+    *,
+    exclude_paths: tuple[Path, ...] = (),
+    exclude_session_ids: Iterable[str] = (),
+    older_than_days: int = 0,
+    now: float | None = None,
+) -> tuple[int, int]:
+    """Return ``(count, total_bytes)`` of completed journals in ``root`` matching the filter."""
+    if not root.exists() or not root.is_dir() or root.is_symlink():
+        return 0, 0
+    excluded_keys = {_path_key(p) for p in exclude_paths}
+    excluded_sids = {str(s).strip() for s in (exclude_session_ids or ()) if str(s or "").strip()}
+    days = normalize_meeting_audio_retention_days(older_than_days)
+    cutoff_sec = days * 86400 if days > 0 else 0
+    ts_now = time.time() if now is None else float(now)
+    count = 0
+    total_bytes = 0
+    for item in recordings(root):
+        if _path_key(item.path) in excluded_keys or _is_held(item.path):
+            continue
+        meta = item.metadata
+        if meta.get("complete") is not True:
+            continue
+        if _journal_matches_session_ids(meta, excluded_sids) or item.path.name.lower() in {s.lower() for s in excluded_sids}:
+            continue
+        if cutoff_sec > 0:
+            age = ts_now - float(meta.get("started_at", 0) or 0)
+            if age <= cutoff_sec:
+                continue
+        count += 1
+        total_bytes += item.cache_bytes
+    return count, total_bytes
+
+
+def purge_expired_saved_recordings(
+    root: Path,
+    *,
+    retention_days: int,
+    now: float | None = None,
+    exclude_paths: tuple[Path, ...] = (),
+    exclude_session_ids: Iterable[str] = (),
+) -> int:
+    """Remove completed meeting recordings older than ``retention_days`` (no-op when ``<= 0``)."""
+    days = normalize_meeting_audio_retention_days(retention_days)
+    if days <= 0 or not root.exists() or not root.is_dir() or root.is_symlink():
+        return 0
+    excluded_keys = {_path_key(p) for p in exclude_paths}
+    excluded_sids = {str(s).strip() for s in (exclude_session_ids or ()) if str(s or "").strip()}
+    cutoff_sec = days * 86400
+    ts_now = time.time() if now is None else float(now)
+    removed = 0
+    with _EVICT_LOCK:
+        for item in recordings(root):
+            if _path_key(item.path) in excluded_keys or _is_held(item.path):
+                continue
+            meta = item.metadata
+            if meta.get("complete") is not True:
+                continue
+            if _journal_matches_session_ids(meta, excluded_sids) or item.path.name.lower() in {s.lower() for s in excluded_sids}:
+                continue
+            age = ts_now - float(meta.get("started_at", 0) or 0)
+            if age > cutoff_sec:
+                try:
+                    delete_recording(root, item)
+                    removed += 1
+                except OSError:
+                    continue
+    return removed
+
+
+def clear_saved_meeting_recordings(
+    root: Path,
+    *,
+    exclude_paths: tuple[Path, ...] = (),
+    exclude_session_ids: Iterable[str] = (),
+) -> tuple[int, int]:
+    """Delete all completed recording journals in ``root`` while keeping incomplete crash fragments."""
+    if not root.exists() or not root.is_dir() or root.is_symlink():
+        return 0, 0
+    excluded_keys = {_path_key(p) for p in exclude_paths}
+    excluded_sids = {str(s).strip() for s in (exclude_session_ids or ()) if str(s or "").strip()}
+    removed_count = 0
+    freed_bytes = 0
+    with _EVICT_LOCK:
+        for item in recordings(root):
+            if _path_key(item.path) in excluded_keys or _is_held(item.path):
+                continue
+            meta = item.metadata
+            if meta.get("complete") is not True:
+                continue
+            if _journal_matches_session_ids(meta, excluded_sids) or item.path.name.lower() in {s.lower() for s in excluded_sids}:
+                continue
+            size = item.cache_bytes
+            try:
+                delete_recording(root, item)
+                removed_count += 1
+                freed_bytes += size
+            except OSError:
+                continue
+    return removed_count, freed_bytes
+
+
 def delete_session_recovery_files(session_id: str, base_dir: Path | None = None) -> int:
     """Delete plaintext ``.f32`` recovery journals associated with ``session_id``."""
     target_id = str(session_id or "").strip()
@@ -465,10 +591,12 @@ def delete_session_recovery_files(session_id: str, base_dir: Path | None = None)
 class RecordingJournal:
     def __init__(self, root: Path, *, metadata: dict | None = None,
                  max_bytes: int = MAX_RECOVERY_BYTES, on_error=None,
-                 resume_dir: Path | None = None, keep_completed: bool = False):
+                 resume_dir: Path | None = None, keep_completed: bool = False,
+                 kept_retention_days: int = 0):
         self.root = root
         self._append_mode = False
         self._keep_completed = bool(keep_completed)
+        self._kept_retention_seconds = normalize_meeting_audio_retention_days(kept_retention_days) * 86400
         self._max_bytes = max_bytes
         self._on_error = on_error
         self._error = ""
@@ -546,14 +674,17 @@ class RecordingJournal:
         self._thread.start()
 
     def _purge_expired(self, now: float) -> None:
-        # Expire completed recordings past 7 days (unless keep_completed=True)
+        # Expire completed recordings past 7 days (unless keep_completed=True with
+        # long-term retention; when kept_retention_days > 0, apply that window)
         # AND super-aged (>30d) incomplete fragments.
         for item in recordings(self.root):
-            if self._append_mode and item.path == self.path:
-                continue
-            if _is_kept_completed(item.metadata):
+            if (self._append_mode and item.path == self.path) or _is_held(item.path):
                 continue
             age = now - float(item.metadata.get("started_at", 0) or 0)
+            if _is_kept_completed(item.metadata):
+                if self._kept_retention_seconds > 0 and age > self._kept_retention_seconds:
+                    delete_recording(self.root, item)
+                continue
             is_complete = item.metadata.get("complete") is True
             expired = (
                 (is_complete and age > RETENTION_SECONDS)

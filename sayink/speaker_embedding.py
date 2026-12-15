@@ -149,8 +149,8 @@ def make_embedder(
     *,
     enabled: bool = True,
     activity_enabled: bool = False,
-    activity_path: str | Path | None | object = _UNSET,
-    activity_model_path: str | Path | None | object = _UNSET,
+    activity_path: str | Path | object | None = _UNSET,
+    activity_model_path: str | Path | object | None = _UNSET,
     activity_mode: str = ACTIVITY_MODE_ON_DEMAND,
 ) -> SpeakerEmbedder:
     """CAM++ when enabled and available, otherwise the mel summary.

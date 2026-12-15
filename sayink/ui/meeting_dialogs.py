@@ -131,20 +131,9 @@ class _MeetingTimeDialog(QDialog):
 
     def __init__(self, started_at_ms: int, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        from sayink.ui import design_tokens as tok
-        from sayink.ui import settings_styles as ss
-
         self.setWindowTitle("修改会议时间")
         self.setObjectName("meetingTimeDialog")
         self.setMinimumWidth(400)
-        self.setStyleSheet(
-            ss.WINDOW_CSS
-            + build_meeting_datetime_edit_css()
-            + f"""
-            QDialog#meetingTimeDialog {{ background: {tok.SURFACE}; color: {tok.TEXT}; }}
-            QLabel {{ background: transparent; color: {tok.TEXT_SEC}; font-size: {tok.TYPE_BODY_SM}px; }}
-            """
-        )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(12)
@@ -158,21 +147,41 @@ class _MeetingTimeDialog(QDialog):
         self.datetime_edit.setMaximumDateTime(QDateTime.fromString("2099-12-31 23:59:59", "yyyy-MM-dd HH:mm:ss"))
         self.datetime_edit.setAccessibleName("会议时间")
         from sayink.ui.app_styles import install_spinbox_wheel_guard
+
         install_spinbox_wheel_guard(self.datetime_edit)
         layout.addWidget(self.datetime_edit)
         buttons = QHBoxLayout()
+        buttons.setSpacing(8)
         buttons.addStretch(1)
         self.cancel_btn = QPushButton("取消")
-        self.cancel_btn.setStyleSheet(ss.BTN_GHOST_SM)
         self.cancel_btn.clicked.connect(self.reject)
         self.save_btn = QPushButton("保存")
-        self.save_btn.setStyleSheet(ss.BTN_PRIMARY)
         self.save_btn.setDefault(True)
         self.save_btn.clicked.connect(self.accept)
         buttons.addWidget(self.cancel_btn)
         buttons.addWidget(self.save_btn)
         layout.addLayout(buttons)
+        self.reapply_theme()
         self.datetime_edit.setFocus()
+
+    def reapply_theme(self) -> None:
+        from sayink.ui import design_tokens as tok
+        from sayink.ui import settings_styles as ss
+        from sayink.ui.theme import sync_window_dark_titlebar
+
+        self.setStyleSheet(
+            ss.WINDOW_CSS
+            + build_meeting_datetime_edit_css()
+            + f"""
+            QDialog#meetingTimeDialog {{ background: {tok.SURFACE}; color: {tok.TEXT}; }}
+            QLabel {{ background: transparent; color: {tok.TEXT_SEC}; font-size: {tok.TYPE_BODY_SM}px; }}
+            """
+        )
+        self.cancel_btn.setStyleSheet(ss.BTN_GHOST)
+        self.save_btn.setStyleSheet(ss.BTN_PRIMARY)
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        sync_window_dark_titlebar(self, getattr(tok, "ACTIVE_THEME", "light") == "dark")
 
     @property
     def started_ms(self) -> int:
@@ -184,16 +193,10 @@ class _SegmentSpeakerDialog(QDialog):
         super().__init__(parent)
         self._save_speaker = save_speaker
         self._confirm_speaker = confirm_speaker
-        from sayink.ui import design_tokens as tok
-        from sayink.ui import settings_styles as ss
 
         self.setWindowTitle("修改本段说话人")
         self.setObjectName("meetingSpeakerCorrection")
         self.setFixedWidth(420)
-        self.setStyleSheet(ss.WINDOW_CSS + f"""
-            QDialog#meetingSpeakerCorrection {{ background: {tok.SURFACE}; color: {tok.TEXT}; }}
-            QLabel {{ background: transparent; color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; }}
-        """)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(12)
@@ -213,27 +216,47 @@ class _SegmentSpeakerDialog(QDialog):
             "更正这一段，人工更正会保留。清晰的声音会帮助判断后续发言；其他已有段落保持原归属。" if live else
             "仅更改这一段的归属。现有纪要中的发言人需要核对，或重新生成纪要。"
         )
+        hint.setObjectName("meetingSpeakerHint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
         self.error = QLabel()
         self.error.setWordWrap(True)
-        self.error.setStyleSheet(f"color: {tok.RED}; font-weight: 700; background: transparent;")
         self.error.hide()
         lay.addWidget(self.error)
         buttons = QHBoxLayout()
+        buttons.setSpacing(8)
         buttons.addStretch(1)
-        cancel = QPushButton("取消")
-        cancel.setStyleSheet(ss.BTN_GHOST_SM)
-        cancel.clicked.connect(self.reject)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.clicked.connect(self.reject)
         self.save_btn = QPushButton("确认归属")
-        self.save_btn.setStyleSheet(ss.BTN_PRIMARY)
         self.save_btn.setDefault(True)
         self.save_btn.clicked.connect(self._save)
-        buttons.addWidget(cancel)
+        buttons.addWidget(self.cancel_btn)
         buttons.addWidget(self.save_btn)
         lay.addLayout(buttons)
         self._current_speaker_id = int(getattr(segment, "speaker_id", 0) or 0)
         self._sync_commit_label()
+        self.reapply_theme()
+
+    def reapply_theme(self) -> None:
+        from sayink.ui import design_tokens as tok
+        from sayink.ui import settings_styles as ss
+        from sayink.ui.theme import sync_window_dark_titlebar
+
+        self.setStyleSheet(
+            ss.WINDOW_CSS
+            + f"""
+            QDialog#meetingSpeakerCorrection {{ background: {tok.SURFACE}; color: {tok.TEXT}; }}
+            QLabel {{ background: transparent; color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; }}
+            QLabel#meetingSpeakerHint {{ color: {tok.TEXT_SEC}; }}
+            """
+        )
+        self.error.setStyleSheet(f"color: {tok.RED}; font-weight: 700; background: transparent;")
+        self.cancel_btn.setStyleSheet(ss.BTN_GHOST)
+        self.save_btn.setStyleSheet(ss.BTN_PRIMARY)
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        sync_window_dark_titlebar(self, getattr(tok, "ACTIVE_THEME", "light") == "dark")
 
     @property
     def speaker_id(self) -> int | None:
@@ -285,6 +308,93 @@ class _SegmentSpeakerDialog(QDialog):
         self.accept()
 
 
+class _SegmentSplitDialog(QDialog):
+    """Themed dialog for splitting a transcript segment between two speakers."""
+
+    def __init__(
+        self,
+        first_text: str,
+        second_text: str,
+        choices: list[tuple[int | None, str]] | tuple[tuple[int | None, str], ...],
+        initial_speaker: int | None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("拆分并指定发言人")
+        self.setObjectName("meetingSegmentSplit")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(10)
+        self.hint_label = QLabel("根据字数估算分界时间。无法确认时可保留待确认。")
+        self.hint_label.setObjectName("meetingSplitHint")
+        self.hint_label.setWordWrap(True)
+        layout.addWidget(self.hint_label)
+        self.combos: list[QComboBox] = []
+        self.previews: list[QPlainTextEdit] = []
+        for i, text in enumerate((first_text, second_text)):
+            title = "前半段" if not i else "后半段"
+            section_label = QLabel(title)
+            section_label.setObjectName("meetingSplitSectionLabel")
+            layout.addWidget(section_label)
+            preview = QPlainTextEdit(text.strip())
+            preview.setReadOnly(True)
+            preview.setAccessibleName(title)
+            preview.setMaximumHeight(94)
+            layout.addWidget(preview)
+            self.previews.append(preview)
+            combo = QComboBox()
+            combo.setAccessibleName(title + "发言人")
+            for sid, label in choices:
+                combo.addItem("待确认" if sid == 0 else label, sid)
+            combo.setCurrentIndex(combo.findData(initial_speaker if not i else 0))
+            layout.addWidget(combo)
+            self.combos.append(combo)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addStretch(1)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.clicked.connect(self.reject)
+        self.submit_btn = QPushButton("确认拆分")
+        self.submit_btn.setDefault(True)
+        self.submit_btn.clicked.connect(self.accept)
+        actions.addWidget(self.cancel_btn)
+        actions.addWidget(self.submit_btn)
+        layout.addLayout(actions)
+        width = min(parent.width() if parent is not None else 480, 480)
+        self.resize(max(380, width), 420)
+        self.reapply_theme()
+
+    def reapply_theme(self) -> None:
+        from sayink.ui import design_tokens as tok
+        from sayink.ui import settings_styles as ss
+        from sayink.ui.theme import sync_window_dark_titlebar
+
+        self.setStyleSheet(
+            ss.WINDOW_CSS
+            + f"""
+            QDialog#meetingSegmentSplit {{ background: {tok.SURFACE}; color: {tok.TEXT}; }}
+            QLabel {{ background: transparent; color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; }}
+            QLabel#meetingSplitHint {{ color: {tok.TEXT_SEC}; }}
+            QLabel#meetingSplitSectionLabel {{ color: {tok.TEXT_SEC}; font-size: {tok.TYPE_FOOTNOTE}px; font-weight: 700; }}
+            QPlainTextEdit {{
+                background: {tok.SURFACE_PEARL};
+                color: {tok.TEXT};
+                border: 1px solid {tok.HAIRLINE};
+                border-radius: {tok.RADIUS_MD}px;
+                padding: 8px;
+                font-size: {tok.READING_FONT_PX}px;
+                selection-background-color: {tok.ACCENT_SOFT};
+                selection-color: {tok.TEXT};
+            }}
+            """
+        )
+        self.cancel_btn.setStyleSheet(ss.BTN_GHOST)
+        self.submit_btn.setStyleSheet(ss.BTN_PRIMARY)
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.submit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        sync_window_dark_titlebar(self, getattr(tok, "ACTIVE_THEME", "light") == "dark")
+
+
 class _SegmentTextDialog(QDialog):
     """Keep a segment draft open until its write has been verified."""
 
@@ -302,8 +412,6 @@ class _SegmentTextDialog(QDialog):
         split_choices=(),
     ):
         super().__init__(parent)
-        from sayink.ui import design_tokens as tok
-        from sayink.ui import settings_styles as ss
 
         self._save_text = save_text
         self._original = (segment.polished_text or segment.raw_text).strip()
@@ -311,14 +419,6 @@ class _SegmentTextDialog(QDialog):
         self._read_only = read_only
         self.setWindowTitle("修改详情" if details else "编辑本段文字稿")
         self.setObjectName("meetingTextCorrection")
-        self.setStyleSheet(ss.WINDOW_CSS + f"""
-            QDialog#meetingTextCorrection {{ background: {tok.SURFACE}; color: {tok.TEXT}; }}
-            QLabel {{ background: transparent; color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; }}
-            QPlainTextEdit {{ background: {tok.SURFACE_PEARL}; color: {tok.TEXT};
-                border: 1px solid {tok.HAIRLINE}; border-radius: {tok.RADIUS_MD}px;
-                padding: 8px; font-size: {tok.READING_FONT_PX}px;
-                selection-background-color: {tok.ACCENT_SOFT}; selection-color: {tok.TEXT}; }}
-        """)
         self.setMinimumSize(320, 300)
         screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
@@ -345,6 +445,7 @@ class _SegmentTextDialog(QDialog):
             "当前只能查看。生成或收尾结束后可以再改这一段。" if read_only else
             "仅修改这一段。保存后用于纪要、原文精整、复制和导出，时间与发言人保持不变。"
         )
+        hint.setObjectName("meetingTextHint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
         self.editor = QPlainTextEdit()
@@ -362,49 +463,44 @@ class _SegmentTextDialog(QDialog):
         self.error = QLabel()
         self.error.setWordWrap(True)
         self.error.setAccessibleName("文字稿保存状态")
-        self.error.setStyleSheet(f"color: {tok.RED}; font-weight: 700; background: transparent;")
         self.error.hide()
         lay.addWidget(self.error)
-        buttons = QHBoxLayout()
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
         self.original_btn = QPushButton("查看原文")
         self.original_btn.setCheckable(True)
-        self.original_btn.setStyleSheet(ss.BTN_GHOST_SM)
         self.original_btn.toggled.connect(self.original_view.setVisible)
         self.original_btn.toggled.connect(lambda shown: self.original_btn.setText("收起原文" if shown else "查看原文"))
-        buttons.addWidget(self.original_btn)
+        toolbar.addWidget(self.original_btn)
         self.restore_btn = QPushButton("恢复原文")
-        self.restore_btn.setStyleSheet(ss.BTN_GHOST_SM)
         self.restore_btn.setToolTip("将本段恢复为修改前的文字，点击「保存修改」后生效")
         self.restore_btn.clicked.connect(self._restore_original)
-        buttons.addWidget(self.restore_btn)
+        toolbar.addWidget(self.restore_btn)
         self.did_split = False
         self._split_at = split_at
         if split_at is not None and not read_only:
             self._split_choices = split_choices
             self._initial_speaker = segment.speaker_id
             self.split_btn = QPushButton("在光标处拆分")
-            self.split_btn.setStyleSheet(ss.BTN_GHOST_SM)
             self.split_btn.clicked.connect(self._choose_split)
             self.editor.cursorPositionChanged.connect(self._sync_split)
             self.editor.textChanged.connect(self._sync_split)
             self._sync_split()
-            buttons.addWidget(self.split_btn)
-        buttons.addStretch(1)
-        lay.insertLayout(lay.indexOf(self.original_view), buttons)
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        cancel = QPushButton("取消")
-        if read_only:
-            cancel.setText("关闭")
-        cancel.setStyleSheet(ss.BTN_GHOST_SM)
-        cancel.clicked.connect(self.reject)
-        buttons.addWidget(cancel)
+            toolbar.addWidget(self.split_btn)
+        toolbar.addStretch(1)
+        lay.insertLayout(lay.indexOf(self.original_view), toolbar)
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        footer.addStretch(1)
+        self.cancel_btn = QPushButton("关闭" if read_only else "取消")
+        self.cancel_btn.clicked.connect(self.reject)
+        footer.addWidget(self.cancel_btn)
         self.save_btn = QPushButton("保存修改")
-        self.save_btn.setStyleSheet(ss.BTN_PRIMARY)
         self.save_btn.clicked.connect(self._save)
         self.save_btn.setDefault(True)
-        buttons.addWidget(self.save_btn)
-        lay.addLayout(buttons)
+        footer.addWidget(self.save_btn)
+        lay.addLayout(footer)
+        self.reapply_theme()
         self.editor.textChanged.connect(self._sync_actions)
         self._sync_actions()
         self.restore_btn.setVisible(not read_only)
@@ -413,6 +509,38 @@ class _SegmentTextDialog(QDialog):
             self.original_btn.setChecked(True)
         self.editor.setFocus()
         self.editor.installEventFilter(self)
+
+    def reapply_theme(self) -> None:
+        from sayink.ui import design_tokens as tok
+        from sayink.ui import settings_styles as ss
+        from sayink.ui.theme import sync_window_dark_titlebar
+
+        self.setStyleSheet(
+            ss.WINDOW_CSS
+            + f"""
+            QDialog#meetingTextCorrection {{ background: {tok.SURFACE}; color: {tok.TEXT}; }}
+            QLabel {{ background: transparent; color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; }}
+            QLabel#meetingTextHint {{ color: {tok.TEXT_SEC}; }}
+            QPlainTextEdit {{ background: {tok.SURFACE_PEARL}; color: {tok.TEXT};
+                border: 1px solid {tok.HAIRLINE}; border-radius: {tok.RADIUS_MD}px;
+                padding: 8px; font-size: {tok.READING_FONT_PX}px;
+                selection-background-color: {tok.ACCENT_SOFT}; selection-color: {tok.TEXT}; }}
+            """
+        )
+        self.error.setStyleSheet(f"color: {tok.RED}; font-weight: 700; background: transparent;")
+        self.original_btn.setStyleSheet(ss.BTN_GHOST_SM)
+        self.restore_btn.setStyleSheet(ss.BTN_GHOST_SM)
+        self.original_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.restore_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        split_btn = getattr(self, "split_btn", None)
+        if split_btn is not None:
+            split_btn.setStyleSheet(ss.BTN_GHOST_SM)
+            split_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.setStyleSheet(ss.BTN_GHOST)
+        self.save_btn.setStyleSheet(ss.BTN_PRIMARY)
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        sync_window_dark_titlebar(self, getattr(tok, "ACTIVE_THEME", "light") == "dark")
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.editor and event.type() == QEvent.Type.KeyPress:
@@ -441,45 +569,30 @@ class _SegmentTextDialog(QDialog):
         self.split_btn.setToolTip("将光标放在两位发言人之间。已修改的文字需先保存。" if not valid
                                   else "为前后两段分别指定发言人")
 
+    def _build_split_dialog(self, cut: int) -> _SegmentSplitDialog:
+        return _SegmentSplitDialog(
+            self._initial[:cut],
+            self._initial[cut:],
+            self._split_choices,
+            self._initial_speaker,
+            self,
+        )
+
     def _choose_split(self) -> None:
         cut = self._cursor_cut()
-        if not self.split_btn.isEnabled() or not cut:
+        if not getattr(self, "split_btn", None) or not self.split_btn.isEnabled() or not cut:
             return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("拆分并指定发言人")
-        layout = QVBoxLayout(dialog)
-        hint = QLabel("根据字数估算分界时间。无法确认时可保留待确认。")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        combos = []
-        for i, text in enumerate((self._initial[:cut], self._initial[cut:])):
-            title = "前半段" if not i else "后半段"
-            preview = QPlainTextEdit(text.strip())
-            preview.setReadOnly(True)
-            preview.setAccessibleName(title)
-            preview.setMaximumHeight(94)
-            layout.addWidget(preview)
-            combo = QComboBox()
-            combo.setAccessibleName(title + "发言人")
-            for sid, label in self._split_choices:
-                combo.addItem("待确认" if sid == 0 else label, sid)
-            combo.setCurrentIndex(combo.findData(self._initial_speaker if not i else 0))
-            layout.addWidget(combo)
-            combos.append(combo)
-        actions = QHBoxLayout()
-        cancel = QPushButton("取消")
-        cancel.clicked.connect(dialog.reject)
-        submit = QPushButton("确认拆分")
-        submit.setDefault(True)
-        submit.clicked.connect(dialog.accept)
-        actions.addStretch()
-        actions.addWidget(cancel)
-        actions.addWidget(submit)
-        layout.addLayout(actions)
-        dialog.resize(min(self.width(), 480), 380)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        if self._split_at(cut, combos[0].currentData(), combos[1].currentData()):
+        dialog = self._build_split_dialog(cut)
+        from sayink.ui.prompts import retire_modal_dialog
+
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            first_choice = dialog.combos[0].currentData()
+            second_choice = dialog.combos[1].currentData()
+        finally:
+            retire_modal_dialog(dialog)
+        if self._split_at(cut, first_choice, second_choice):
             self.did_split = True
             self.accept()
         else:
@@ -518,6 +631,7 @@ class _SegmentTextDialog(QDialog):
 __all__ = [
     "_MeetingTimeDialog",
     "_SegmentSpeakerDialog",
+    "_SegmentSplitDialog",
     "_SegmentTextDialog",
     "_quiet_tooltips",
     "_style_dialog_box",

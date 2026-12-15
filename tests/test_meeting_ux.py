@@ -1556,7 +1556,7 @@ def test_live_controls_put_pause_and_end_ahead_of_marking(meeting):
 def test_renaming_a_long_transcript_does_not_rebuild_the_document(meeting, monkeypatch):
     import time
 
-    page, controller, history, record = meeting
+    page, _controller, history, record = meeting
     for index in range(1000):
         history.enqueue(SegmentRecord(
             record.id, 100 + index, record.started_at + index * 1000,
@@ -1635,7 +1635,7 @@ def test_batch_mode_switch_clears_status_from_the_other_view(meeting):
 
 
 def test_opening_a_meeting_leaves_batch_mode(meeting):
-    page, controller, _history, record = meeting
+    page, controller, _history, _record = meeting
     other = _second_meeting(controller, page)
     page.show()
     _enter_batch_with_all(page)
@@ -1647,7 +1647,7 @@ def test_opening_a_meeting_leaves_batch_mode(meeting):
 
 
 def test_single_meeting_generation_notices_stay_out_of_batch_view(meeting):
-    page, controller, _history, record = meeting
+    page, controller, _history, _record = meeting
     other = _second_meeting(controller, page)
     page.show()
     _enter_batch_with_all(page)
@@ -1661,7 +1661,7 @@ def test_single_meeting_generation_notices_stay_out_of_batch_view(meeting):
 
 
 def test_failed_media_import_restores_the_open_meeting(meeting, monkeypatch):
-    page, controller, _history, record = meeting
+    page, controller, _history, _record = meeting
     page.show()
     monkeypatch.setattr(type(controller), "importing_media", property(lambda _self: True), raising=False)
     page._media_import_title = "录音"

@@ -357,9 +357,14 @@ class TestBuildEnvironmentAndStaticGates:
 
     def test_ci_workflow_runs_ruff_check_and_ruff_toml_caps_complexity(self):
         workflow = (REPO_ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
-        assert "python -m pytest" in workflow
+        test_runner = (
+            "python tools/run_tests_parallel.py"
+            if "python tools/run_tests_parallel.py" in workflow
+            else "python -m pytest"
+        )
+        assert test_runner in workflow
         if "python -m ruff check" in workflow:
-            assert workflow.index("python -m ruff check") < workflow.index("python -m pytest")
+            assert workflow.index("python -m ruff check") < workflow.index(test_runner)
         else:
             # Push tokens without GitHub `workflow` scope keep tests.yml unchanged and
             # enforce ruff in CI via tests/test_release_gate.py::test_workspace_passes_ruff.

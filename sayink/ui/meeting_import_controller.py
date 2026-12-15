@@ -8,7 +8,10 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from sayink.ui.meeting_host_protocol import MeetingWorkspaceHostProtocol
 
 from PyQt6.QtCore import QEvent, QTimer, Qt
 from PyQt6.QtGui import QTextCursor
@@ -87,8 +90,8 @@ def _format_progress_display(
 class MeetingImportController:
     """Composed import dialog orchestration, media queue UI, and file drop handler."""
 
-    def __init__(self, host: Any) -> None:
-        self._host = host
+    def __init__(self, host: MeetingWorkspaceHostProtocol) -> None:
+        self._host: Any = host
         self._eta = ImportEtaEstimator()
         self._eta_view = None
         self._has_timeline = False
@@ -112,6 +115,9 @@ class MeetingImportController:
 
     def imported_status_message(self, meeting_id: str, kind_label: str) -> str:
         h = self._host
+        multi_ids = getattr(h._ctrl, "last_imported_meeting_ids", ()) or ()
+        if kind_label == "文字稿" and len(multi_ids) > 1:
+            return f"已拆分并导入 {len(multi_ids)} 场独立会议记录。"
         if h._ctrl.generating_for == meeting_id:
             return f"已导入{kind_label}，正在自动生成纪要。"
         job = h._ctrl.queued_generation(meeting_id)
@@ -154,18 +160,23 @@ class MeetingImportController:
         from sayink.ui.transcript_import_dialog import TranscriptImportDialog
 
         h = self._host
+        from sayink.ui.prompts import retire_modal_dialog
+
         dialog = TranscriptImportDialog(h)
-        with _quiet_tooltips(h):
-            accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        if not accepted:
-            return None
-        return (
-            dialog.transcript_text(),
-            dialog.meeting_title(),
-            dialog.detect_structure(),
-            dialog.meeting_started_ms(),
-            dialog.parsed(),
-        )
+        try:
+            with _quiet_tooltips(h):
+                accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            if not accepted:
+                return None
+            return (
+                dialog.transcript_text(),
+                dialog.meeting_title(),
+                dialog.detect_structure(),
+                dialog.meeting_started_ms(),
+                dialog.parsed(),
+            )
+        finally:
+            retire_modal_dialog(dialog)
 
     def _import_transcript_via_hook(self) -> None:
         h = self._host
@@ -194,39 +205,44 @@ class MeetingImportController:
         if "_ask_import" in h.__dict__:
             self._import_transcript_via_hook()
             return
+        from sayink.ui.prompts import retire_modal_dialog
+
         dialog = TranscriptImportDialog(
             h,
             commit_fn=self._commit_transcript_payload,
             commit_error_fn=self._transcript_commit_error,
         )
-        draft = getattr(h, "_unsaved_transcript_draft", None)
-        if isinstance(draft, tuple) and len(draft) >= 3 and str(draft[0]).strip():
-            dialog._edit.setPlainText(str(draft[0]))
-            if str(draft[1]).strip():
-                dialog._title.setText(str(draft[1]))
-            dialog._detect.setChecked(bool(draft[2]))
-        with _quiet_tooltips(h):
-            accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        if not accepted:
-            return
-        record = dialog.committed_record()
-        if record is None:
-            record = self._commit_transcript_payload(
-                dialog.transcript_text(),
-                dialog.meeting_title(),
-                dialog.detect_structure(),
-                dialog.meeting_started_ms(),
-                dialog.parsed(),
-            )
-        if record is None:
-            h._unsaved_transcript_draft = (
-                dialog.transcript_text(),
-                dialog.meeting_title(),
-                dialog.detect_structure(),
-                dialog.meeting_started_ms(),
-            )
-            h._set_status(getattr(h._ctrl, "transcript_import_notice", "") or "没有可导入的文字", tone="error")
-            return
+        try:
+            draft = getattr(h, "_unsaved_transcript_draft", None)
+            if isinstance(draft, tuple) and len(draft) >= 3 and str(draft[0]).strip():
+                dialog._edit.setPlainText(str(draft[0]))
+                if str(draft[1]).strip():
+                    dialog._title.setText(str(draft[1]))
+                dialog._detect.setChecked(bool(draft[2]))
+            with _quiet_tooltips(h):
+                accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            if not accepted:
+                return
+            record = dialog.committed_record()
+            if record is None:
+                record = self._commit_transcript_payload(
+                    dialog.transcript_text(),
+                    dialog.meeting_title(),
+                    dialog.detect_structure(),
+                    dialog.meeting_started_ms(),
+                    dialog.parsed(),
+                )
+            if record is None:
+                h._unsaved_transcript_draft = (
+                    dialog.transcript_text(),
+                    dialog.meeting_title(),
+                    dialog.detect_structure(),
+                    dialog.meeting_started_ms(),
+                )
+                h._set_status(getattr(h._ctrl, "transcript_import_notice", "") or "没有可导入的文字", tone="error")
+                return
+        finally:
+            retire_modal_dialog(dialog)
         h._unsaved_transcript_draft = None
         h.show_meeting(record.id)
         h._set_status(self.imported_status_message(record.id, "文字稿"))
@@ -497,11 +513,16 @@ class MeetingImportController:
             queueing=bool(getattr(h._ctrl, "importing_media", False)),
             parent=h,
         )
-        with _quiet_tooltips(h):
-            accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        if not accepted:
-            return False, ""
-        requests = dialog.import_requests()
+        from sayink.ui.prompts import retire_modal_dialog
+
+        try:
+            with _quiet_tooltips(h):
+                accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            if not accepted:
+                return False, ""
+            requests = dialog.import_requests()
+        finally:
+            retire_modal_dialog(dialog)
         if not requests:
             return False, ""
         return True, self.begin_media_requests(requests)
@@ -721,10 +742,15 @@ class MeetingImportController:
         stop = box.addButton("停止并保留已识别的文字", QMessageBox.ButtonRole.DestructiveRole)
         box.setDefaultButton(stay)
         box.setEscapeButton(stay)
+        from sayink.ui.prompts import retire_modal_dialog
+
         _style_dialog_box(box, danger_btn=stop)
-        with _quiet_tooltips(h):
-            box.exec()
-        return box.clickedButton() is stop
+        try:
+            with _quiet_tooltips(h):
+                box.exec()
+            return box.clickedButton() is stop
+        finally:
+            retire_modal_dialog(box)
 
     def confirm_cancel_queued_import(self, queued_count: int) -> str:
         from sayink.ui import meeting_page as mp
@@ -745,10 +771,15 @@ class MeetingImportController:
         )
         box.setDefaultButton(stay)
         box.setEscapeButton(stay)
+        from sayink.ui.prompts import retire_modal_dialog
+
         _style_dialog_box(box, danger_btn=stop_all)
-        with _quiet_tooltips(h):
-            box.exec()
-        clicked = box.clickedButton()
+        try:
+            with _quiet_tooltips(h):
+                box.exec()
+            clicked = box.clickedButton()
+        finally:
+            retire_modal_dialog(box)
         if clicked is skip_one:
             return "skip_current"
         if clicked is stop_all:
@@ -901,13 +932,19 @@ class MeetingImportController:
         )
         box.setInformativeText("放弃后本次已识别的文字将被清除，后续若仍需要须重新识别音视频文件。")
         stay = box.addButton("保留并稍后重试", QMessageBox.ButtonRole.RejectRole)
+        from sayink.ui.prompts import retire_modal_dialog
+
         discard = box.addButton("放弃未保存结果", QMessageBox.ButtonRole.DestructiveRole)
         box.setDefaultButton(stay)
         box.setEscapeButton(stay)
         _style_dialog_box(box, danger_btn=discard)
-        with _quiet_tooltips(h):
-            box.exec()
-        if box.clickedButton() is not discard:
+        try:
+            with _quiet_tooltips(h):
+                box.exec()
+            confirmed_media_discard = box.clickedButton() is discard
+        finally:
+            retire_modal_dialog(box)
+        if not confirmed_media_discard:
             return
         discard_fn = getattr(h._ctrl, "discard_unsaved_media", None)
         if callable(discard_fn):
@@ -987,13 +1024,19 @@ class MeetingImportController:
         )
         box.setInformativeText("已落盘的会议文字稿仍会保留在列表中，但本次结束时间与说话人整理将不再重试写入。")
         stay = box.addButton("保留并稍后重试", QMessageBox.ButtonRole.RejectRole)
+        from sayink.ui.prompts import retire_modal_dialog
+
         discard = box.addButton("放弃", QMessageBox.ButtonRole.DestructiveRole)
         box.setDefaultButton(stay)
         box.setEscapeButton(stay)
         _style_dialog_box(box, danger_btn=discard)
-        with _quiet_tooltips(h):
-            box.exec()
-        if box.clickedButton() is not discard:
+        try:
+            with _quiet_tooltips(h):
+                box.exec()
+            confirmed_fin_discard = box.clickedButton() is discard
+        finally:
+            retire_modal_dialog(box)
+        if not confirmed_fin_discard:
             return False
         discard_fn = getattr(h._ctrl, "discard_unsaved_finalize", None)
         ok = bool(self._invoke_ctrl_finalize_op(discard_fn, target_id)) if callable(discard_fn) else False
@@ -1063,11 +1106,16 @@ class MeetingImportController:
             preset=preset,
             parent=h,
         )
-        with _quiet_tooltips(h):
-            accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        if not accepted:
-            return
-        requests = dialog.import_requests()
+        from sayink.ui.prompts import retire_modal_dialog
+
+        try:
+            with _quiet_tooltips(h):
+                accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            if not accepted:
+                return
+            requests = dialog.import_requests()
+        finally:
+            retire_modal_dialog(dialog)
         h._failed_media_path = ""
         h._failed_media_options = {}
         err = self.begin_media_requests(requests) if requests else ""
@@ -1209,32 +1257,37 @@ class MeetingImportController:
             commit_fn=self._commit_transcript_payload,
             commit_error_fn=self._transcript_commit_error,
         )
-        loaded = dialog._load_file_path(path)
-        if loaded and ignored:
-            dialog._extra_note = f"一次只能导入一个文件，已忽略其余 {ignored} 个。"
-            dialog._refresh()
-        with _quiet_tooltips(h):
-            accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        if not accepted:
-            return
-        record = dialog.committed_record()
-        if record is None:
-            record = self._commit_transcript_payload(
-                dialog.transcript_text(),
-                dialog.meeting_title(),
-                dialog.detect_structure(),
-                dialog.meeting_started_ms(),
-                dialog.parsed(),
-            )
-        if record is None:
-            h._unsaved_transcript_draft = (
-                dialog.transcript_text(),
-                dialog.meeting_title(),
-                dialog.detect_structure(),
-                dialog.meeting_started_ms(),
-            )
-            h._set_status(getattr(h._ctrl, "transcript_import_notice", "") or "没有可导入的文字", tone="error")
-            return
+        from sayink.ui.prompts import retire_modal_dialog
+
+        try:
+            loaded = dialog._load_file_path(path)
+            if loaded and ignored:
+                dialog._extra_note = f"一次只能导入一个文件，已忽略其余 {ignored} 个。"
+                dialog._refresh()
+            with _quiet_tooltips(h):
+                accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            if not accepted:
+                return
+            record = dialog.committed_record()
+            if record is None:
+                record = self._commit_transcript_payload(
+                    dialog.transcript_text(),
+                    dialog.meeting_title(),
+                    dialog.detect_structure(),
+                    dialog.meeting_started_ms(),
+                    dialog.parsed(),
+                )
+            if record is None:
+                h._unsaved_transcript_draft = (
+                    dialog.transcript_text(),
+                    dialog.meeting_title(),
+                    dialog.detect_structure(),
+                    dialog.meeting_started_ms(),
+                )
+                h._set_status(getattr(h._ctrl, "transcript_import_notice", "") or "没有可导入的文字", tone="error")
+                return
+        finally:
+            retire_modal_dialog(dialog)
         h._unsaved_transcript_draft = None
         h.show_meeting(record.id)
         h._set_status(self.imported_status_message(record.id, "文字稿"), tone="ok")

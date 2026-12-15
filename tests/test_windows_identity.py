@@ -81,11 +81,11 @@ class TestLauncherTarget:
     def test_frozen_uses_executable(self, monkeypatch):
         monkeypatch.setattr(wi.sys, "frozen", True, raising=False)
         monkeypatch.setattr(wi.sys, "executable", r"C:\app\SayInk.exe")
-        target, args, workdir = wi._launcher_target()
+        target, args, _workdir = wi._launcher_target()
         assert target.endswith("SayInk.exe")
         assert args == ""
 
     def test_dev_uses_run_py(self, monkeypatch):
         monkeypatch.setattr(wi.sys, "frozen", False, raising=False)
-        target, args, workdir = wi._launcher_target()
+        _target, args, _workdir = wi._launcher_target()
         assert "run.py" in args

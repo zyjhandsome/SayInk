@@ -238,7 +238,7 @@ def reapply_theme(page: object) -> None:
     page._tab_bar.setFixedHeight(tab_h)
     no_indicator = "QPushButton::menu-indicator { image: none; width: 0px; }"
     page._more_btn.setStyleSheet(ss.BTN_GHOST_SM + no_indicator)
-    page._template_menu_btn.setStyleSheet(ss.BTN_GHOST_SM + no_indicator)
+    page._template_menu_btn.setStyleSheet(ss.BTN_GHOST_SM)
     page._speaker_btn.setStyleSheet(ss.BTN_GHOST_SM + no_indicator + disabled_sm)
     page._live_speaker_btn.setStyleSheet(ss.BTN_GHOST_SM + no_indicator + disabled_sm)
     page._end_btn.setStyleSheet(ss.BTN_DANGER_SOLID_SM)
@@ -539,9 +539,14 @@ def confirm_export_overwrite_if_adjusted(page, raw_path: str, final_path: str) -
             cancel="取消",
             destructive=True,
         )
-        with mp._quiet_tooltips(page):
-            box.exec()
-        return box.clickedButton() == overwrite
+        from sayink.ui.prompts import retire_modal_dialog
+
+        try:
+            with mp._quiet_tooltips(page):
+                box.exec()
+            return box.clickedButton() == overwrite
+        finally:
+            retire_modal_dialog(box)
     return True
 
 
@@ -568,8 +573,10 @@ def export_selected_meetings(page) -> None:
     path = mp._with_export_suffix(raw_path, kind)
     if not page._confirm_export_overwrite_if_adjusted(raw_path, path):
         return
+    include_cb = getattr(page, "_batch_include_notes_cb", None)
+    include_notes = bool(include_cb.isChecked()) if include_cb is not None else False
     try:
-        body_md = page._ctrl.export_meetings_markdown(ids)
+        body_md = page._ctrl.export_meetings_markdown(ids, include_user_notes=include_notes)
         if kind == "docx":
             from sayink.docx_io import write_docx_document
 
@@ -582,7 +589,8 @@ def export_selected_meetings(page) -> None:
     except OSError as exc:
         mp.alert_error(page, "导出失败", f"无法写入文件：{exc}")
         return
-    page._set_status(f"已导出 {len(ids)} 场会议")
+    notes_tail = "（含我的笔记）" if include_notes else "（已过滤我的笔记）"
+    page._set_status(f"已导出 {len(ids)} 场会议{notes_tail}")
 
 
 def _notes_text_for_export(page, record) -> str:
@@ -590,30 +598,58 @@ def _notes_text_for_export(page, record) -> str:
         text = page._outgoing_notes_text()
     else:
         notes = page._store.get_notes(record.id)
-        text = notes.markdown if notes is not None else ""
+        rendered_fn = getattr(page._ctrl, "rendered_minutes_markdown", None)
+        rendered = rendered_fn(record.id) if callable(rendered_fn) else None
+        text = (rendered or notes.markdown) if notes is not None else ""
         banner = page._ctrl.stale_minutes_banner(record.id)
         if banner and text.strip() and not text.lstrip().startswith("> 待核对：文字稿已更正"):
             text = banner + text
         if text.strip() and record.integrity_notice:
             text = f"> 完整性提醒：{record.integrity_notice}\n\n" + text
+        names_notice_fn = getattr(page._ctrl, "unconfirmed_names_notice", None)
+        names_notice = names_notice_fn(record.id, markdown=True) if callable(names_notice_fn) else ""
+        if text.strip() and names_notice and names_notice not in text:
+            text = f"{names_notice}\n\n" + text
     return text
 
 
-def _markdown_for_record_export_scope(page, record, scope: str) -> str:
-    if record.id == page._detail_id and scope in ("notes", "transcript", "all"):
-        return page._markdown_for_export_scope(record, scope)
+def _markdown_for_record_export_scope(
+    page,
+    record,
+    scope: str,
+    *,
+    include_user_notes: bool | None = None,
+) -> str:
+    eff_notes = (
+        False
+        if scope == "share"
+        else (
+            (not bool(getattr(record, "local_only", False)))
+            if include_user_notes is None
+            else bool(include_user_notes)
+        )
+    )
+    if record.id == page._detail_id and scope in ("notes", "transcript", "all", "share"):
+        return page._markdown_for_export_scope(record, scope, include_user_notes=eff_notes)
     if scope == "transcript":
         return page._ctrl.export_transcript_markdown(record.id)
     if scope == "notes":
         return _notes_text_for_export(page, record)
-    return page._ctrl.export_markdown(record.id)
+    return page._ctrl.export_markdown(record.id, include_user_notes=eff_notes)
 
 
-def export_meeting_to_path(page, meeting_id: str, path, *, scope: str = "all") -> bool:
+def export_meeting_to_path(
+    page,
+    meeting_id: str,
+    path,
+    *,
+    scope: str = "all",
+    include_user_notes: bool | None = None,
+) -> bool:
     from pathlib import Path
     from sayink.ui import meeting_page as mp
 
-    if scope not in ("notes", "transcript", "all", "srt"):
+    if scope not in ("notes", "transcript", "all", "share", "srt"):
         return False
     record = page._store.get_meeting(meeting_id)
     if record is None:
@@ -621,13 +657,27 @@ def export_meeting_to_path(page, meeting_id: str, path, *, scope: str = "all") -
     target = Path(path)
     kind = mp._export_kind(str(target), "")
     effective_scope = "transcript" if scope == "srt" else scope
+    eff_notes = (
+        False
+        if effective_scope == "share"
+        else (
+            (not bool(getattr(record, "local_only", False)))
+            if include_user_notes is None
+            else bool(include_user_notes)
+        )
+    )
     if kind == "srt" and effective_scope == "notes":
         return False
     try:
         if kind == "docx":
             from sayink.docx_io import write_docx_document
 
-            body_md = _markdown_for_record_export_scope(page, record, effective_scope)
+            body_md = _markdown_for_record_export_scope(
+                page,
+                record,
+                effective_scope,
+                include_user_notes=eff_notes,
+            )
             write_docx_document(
                 target,
                 title=record.display_title,
@@ -651,7 +701,10 @@ def export_meeting_to_path(page, meeting_id: str, path, *, scope: str = "all") -
                 text = page._ctrl.transcript_text(record.id)
             else:
                 notes_txt = _notes_text_for_export(page, record).rstrip()
-                supplement = page._ctrl.supplements_markdown(record.id).strip()
+                supplement = page._ctrl.supplements_markdown(
+                    record.id,
+                    include_user_notes=eff_notes,
+                ).strip()
                 chunks = [
                     part
                     for part in (notes_txt, supplement, page._ctrl.transcript_text(record.id).rstrip())
@@ -662,7 +715,12 @@ def export_meeting_to_path(page, meeting_id: str, path, *, scope: str = "all") -
                     text += "\n"
             mp.atomic_write_text(target, text, encoding="utf-8")
             return True
-        body_md = _markdown_for_record_export_scope(page, record, effective_scope)
+        body_md = _markdown_for_record_export_scope(
+            page,
+            record,
+            effective_scope,
+            include_user_notes=eff_notes,
+        )
         mp.atomic_write_text(target, body_md, encoding="utf-8")
         return True
     except OSError:
@@ -689,7 +747,12 @@ def export_single_meeting(page, scope: str = "all") -> None:
         )
         filters = "SRT 字幕 (*.srt)"
     else:
-        label = {"notes": page._result_label(), "transcript": "文字稿", "all": "完整会议记录"}[scope]
+        label = {
+            "notes": page._result_label(),
+            "transcript": "文字稿",
+            "share": "对外分享版",
+            "all": "完整会议记录",
+        }[scope]
         default = mp.export_save_path(
             f"{mp.safe_filename(record.display_title)}-{label}-{mp._safe_dt(record.started_at).strftime('%Y%m%d')}.md"
         )
@@ -715,14 +778,16 @@ def export_single_meeting(page, scope: str = "all") -> None:
         return
     srt_note = ""
     try:
+        is_local_only = bool(getattr(record, "local_only", False))
         if kind == "docx":
             from sayink.docx_io import write_docx_document
 
+            keep_notes = (not is_local_only) if eff_scope == "all" else (False if eff_scope == "share" else None)
             write_docx_document(
                 path,
                 title=record.display_title,
                 metadata_rows=page._docx_metadata_rows(record),
-                markdown_body=page._markdown_for_export_scope(record, eff_scope),
+                markdown_body=page._markdown_for_export_scope(record, eff_scope, include_user_notes=keep_notes),
             )
         elif kind == "srt":
             text = page._ctrl.export_transcript_srt(record.id)
@@ -738,14 +803,19 @@ def export_single_meeting(page, scope: str = "all") -> None:
                 text = page._ctrl.transcript_text(record.id)
             else:
                 notes = page._outgoing_notes_text().rstrip()
-                supplement = page._ctrl.supplements_markdown(record.id).strip()
+                keep_notes = (eff_scope != "share") and (not is_local_only)
+                supplement = page._ctrl.supplements_markdown(
+                    record.id,
+                    include_user_notes=keep_notes,
+                ).strip()
                 chunks = [part for part in (notes, supplement, page._ctrl.transcript_text(record.id).rstrip()) if part]
                 text = "\n\n".join(chunks)
                 if text and not text.endswith("\n"):
                     text += "\n"
             mp.atomic_write_text(path, text, encoding="utf-8")
         else:
-            text = page._markdown_for_export_scope(record, eff_scope)
+            keep_notes = (not is_local_only) if eff_scope == "all" else (False if eff_scope == "share" else None)
+            text = page._markdown_for_export_scope(record, eff_scope, include_user_notes=keep_notes)
             mp.atomic_write_text(path, text, encoding="utf-8")
     except PermissionError as exc:
         mp.alert_error(page, "导出失败", f"目标文件可能正被其他程序占用，无法写入：{exc}")
@@ -806,13 +876,18 @@ def confirm_remote_ai_consent(
     ok = box.addButton("发送并生成", mp.QMessageBox.ButtonRole.AcceptRole)
     cancel = box.addButton("取消", mp.QMessageBox.ButtonRole.RejectRole)
     box.setDefaultButton(cancel)
+    from sayink.ui.prompts import retire_modal_dialog
+
     mp._style_dialog_box(box)
-    with mp._quiet_tooltips(page):
-        box.exec()
-    if box.clickedButton() != ok:
-        return (False, None)
-    include_notes = bool(notes_cb.isChecked()) if notes_cb is not None else None
-    return (True, include_notes)
+    try:
+        with mp._quiet_tooltips(page):
+            box.exec()
+        if box.clickedButton() != ok:
+            return (False, None)
+        include_notes = bool(notes_cb.isChecked()) if notes_cb is not None else None
+        return (True, include_notes)
+    finally:
+        retire_modal_dialog(box)
 
 
 def splice_asr_gaps_into_html(base_html: str, lines, gap_lines) -> str:

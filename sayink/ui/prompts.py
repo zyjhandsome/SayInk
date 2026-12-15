@@ -133,6 +133,24 @@ def confirm_box(
     return box, accept_btn
 
 
+def retire_modal_dialog(dialog: object) -> None:
+    """Detach and schedule deletion of a finished modal dialog (no-op on test doubles)."""
+    if dialog is None:
+        return
+    from PyQt6 import sip
+    from PyQt6.QtCore import QObject
+
+    if isinstance(dialog, QObject):
+        try:
+            if not sip.isdeleted(dialog):
+                set_parent = getattr(dialog, "setParent", None)
+                if callable(set_parent):
+                    set_parent(None)
+                dialog.deleteLater()
+        except RuntimeError:
+            pass
+
+
 def alert_error(parent: QWidget | None, title: str, text: str) -> None:
     """Show a themed error dialog with a Chinese 确定 button."""
     box = QMessageBox(parent)
@@ -143,7 +161,10 @@ def alert_error(parent: QWidget | None, title: str, text: str) -> None:
     box.setDefaultButton(ok_btn)
     box.setEscapeButton(ok_btn)
     style_message_box(box, primary=ok_btn)
-    box.exec()
+    try:
+        box.exec()
+    finally:
+        retire_modal_dialog(box)
 
 
 def confirm(
@@ -161,8 +182,11 @@ def confirm(
         accept=accept, cancel=cancel,
         default_accept=default_accept, destructive=destructive,
     )
-    box.exec()
-    return box.clickedButton() is accept_btn
+    try:
+        box.exec()
+        return box.clickedButton() is accept_btn
+    finally:
+        retire_modal_dialog(box)
 
 
 def text_prompt_box(
@@ -184,6 +208,7 @@ def text_prompt_box(
     dialog.setStyleSheet(
         settings_styles.WINDOW_CSS
         + f"\nQDialog {{ background: {tok.BG}; color: {tok.TEXT}; }}"
+        + "\nQDialogButtonBox { button-layout: 1; }"
     )
     layout = QVBoxLayout(dialog)
     message = QLabel(label, dialog)
@@ -205,10 +230,13 @@ def text_prompt_box(
     layout.addWidget(error_label)
     dialog._error_label = error_label  # type: ignore[attr-defined]
     buttons = QDialogButtonBox(dialog)
+    buttons.setStyleSheet("QDialogButtonBox { button-layout: 1; }")
     save = buttons.addButton("确认姓名" if suggested_name else "保存", QDialogButtonBox.ButtonRole.AcceptRole)
     cancel = buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
     save.setStyleSheet(settings_styles.BTN_PRIMARY)
     cancel.setStyleSheet(settings_styles.BTN_GHOST)
+    save.setCursor(Qt.CursorShape.PointingHandCursor)
+    cancel.setCursor(Qt.CursorShape.PointingHandCursor)
     save.setDefault(True)
     cancel.setAutoDefault(False)
 
@@ -241,8 +269,12 @@ def text_prompt_box(
 
     edit.textChanged.connect(lambda _txt: _set_validation_error("") if error_label.isVisible() else None)
     buttons.accepted.connect(_on_accept)
+    reject_name = None
     if suggested_name:
         reject_name = buttons.addButton("驳回并恢复编号", QDialogButtonBox.ButtonRole.ActionRole)
+        reject_name.setStyleSheet(settings_styles.BTN_GHOST)
+        reject_name.setCursor(Qt.CursorShape.PointingHandCursor)
+        reject_name.setAutoDefault(False)
         reject_name.clicked.connect(edit.clear)
         reject_name.clicked.connect(_on_accept)
     buttons.rejected.connect(dialog.reject)
@@ -254,6 +286,7 @@ def text_prompt_box(
         dialog.setStyleSheet(
             settings_styles.WINDOW_CSS
             + f"\nQDialog {{ background: {tok.BG}; color: {tok.TEXT}; }}"
+            + "\nQDialogButtonBox { button-layout: 1; }"
         )
         error_label.setStyleSheet(
             f"color: {tok.RED_TEXT}; font-size: {tok.TYPE_CAPTION}px;"
@@ -261,6 +294,8 @@ def text_prompt_box(
         )
         save.setStyleSheet(settings_styles.BTN_PRIMARY)
         cancel.setStyleSheet(settings_styles.BTN_GHOST)
+        if reject_name is not None:
+            reject_name.setStyleSheet(settings_styles.BTN_GHOST)
         if error_label.isVisible():
             edit.setStyleSheet(
                 f"QLineEdit {{ background: {tok.SURFACE}; color: {tok.TEXT};"
@@ -286,6 +321,9 @@ def prompt_text(
 ) -> str | None:
     """Return the entered text, including "", or None when cancelled."""
     dialog, edit = text_prompt_box(parent, title, label, text, validator=validator, suggested_name=suggested_name)
-    if dialog.exec() != QDialog.DialogCode.Accepted:
-        return None
-    return edit.text()
+    try:
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return edit.text()
+    finally:
+        retire_modal_dialog(dialog)

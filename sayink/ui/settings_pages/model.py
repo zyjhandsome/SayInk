@@ -52,6 +52,7 @@ class ModelSettingsPage(SettingsPage):
     model_notice_label: QLabel
     cards_container: QWidget
     cards_layout: QVBoxLayout
+    benchmark_note_label: QLabel
     model_cards: dict[str, ModelCard]
     model_cards_for_id: str | None
     model_cards_downloaded: bool | None
@@ -112,6 +113,13 @@ class ModelSettingsPage(SettingsPage):
         self.cards_layout.setContentsMargins(0, 0, 0, 0)
         self.cards_layout.setSpacing(24)
         self.add(self.cards_container)
+        self.benchmark_note_label = footnote(
+            "评测说明：当前默认推荐基于单通道远场真实会议语料实测（Fun-ASR-Nano 与 FireRedASR2 已完成同语料基线对照，"
+            "支持热词的模型在自定义专业术语场景更具优势）；其余模型评分反映参数规模与离线推理延迟定位，"
+            "麦克风 + 电脑声音双路线上会议受声卡环回与外放环境影响较大，建议结合实际设备试说后选用。"
+        )
+        self.benchmark_note_label.setObjectName("engineBenchmarkFootnote")
+        self.add(self.benchmark_note_label)
         chain_tab_order([self.change_dir_btn, self.download_source_combo])
 
     def _emit_download_source_changed(self, _index: int = 0) -> None:

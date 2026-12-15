@@ -139,9 +139,7 @@ def _score_utf16_text(decoded: str) -> float:
     score = 0.0
     for ch in decoded:
         cp = ord(ch)
-        if cp in (0x09, 0x0A, 0x0D) or 0x20 <= cp <= 0x7E:
-            score += 3.0
-        elif (
+        if cp in (0x09, 0x0A, 0x0D) or 0x20 <= cp <= 0x7E or (
             0x4E00 <= cp <= 0x9FFF
             or 0x3400 <= cp <= 0x4DBF
             or 0x3000 <= cp <= 0x303F
@@ -261,6 +259,227 @@ def read_transcript_file(path: str | Path, *, max_bytes: int | None = None) -> s
     return decode_transcript(data)
 
 
+@dataclass(frozen=True)
+class ExportedMeetingSection:
+    title: str
+    transcript: ImportedTranscript
+    started_at_ms: int | None = None
+    participants: str = ""
+    agenda: str = ""
+    notes_user: str = ""
+    marks: tuple[tuple[int, str], ...] = ()
+    notes_markdown: str = ""
+
+
+_H2 = re.compile(r"^##\s+(.+?)\s*$")
+_EXPORT_META_LINE = re.compile(r"^(?:[-*•]\s*)?(时间|时长|参会人|建议姓名)\s*[：:]\s*(.+?)\s*$")
+_EXPORT_WRAPPER_TITLE = re.compile(r"^会议导出[（(]\s*\d+\s*场\s*[）)]$")
+_EXPORT_MARK_LINE = re.compile(
+    r"^(?:[-*•]\s*)?\[(?P<a>\d{1,3}):(?P<b>\d{2})(?::(?P<c>\d{2}))?\]\s*(?P<note>.*)$"
+)
+_SAYINK_SUPPLEMENT_HEADINGS = frozenset({"议程", "我的笔记", "标记", "文字稿"})
+_SAYINK_KNOWN_H2_HEADINGS = _SAYINK_SUPPLEMENT_HEADINGS | frozenset({
+    "概要", "会议结论", "核心结论", "讨论要点", "关键讨论", "决定", "决议",
+    "行动项", "待办事项", "待办与决议", "待确认事项", "风险与阻塞", "下次安排", "精整正文",
+})
+
+
+def _parse_export_started_ms(raw_time: str) -> int | None:
+    import time as _time
+
+    cleaned = raw_time.strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M"):
+        try:
+            st = _time.strptime(cleaned, fmt)
+            return int(_time.mktime(st) * 1000)
+        except (ValueError, OverflowError, OSError):
+            continue
+    return None
+
+
+def _parse_transcript_body_only(body_text: str, *, title: str = "", detect_structure: bool = True) -> ImportedTranscript:
+    normalized = (body_text or "").strip()
+    if not normalized:
+        return ImportedTranscript(title, (), "导出记录")
+    if not detect_structure:
+        _t, turns = _plain_turns(normalized, extract_title=False)
+        return ImportedTranscript(title, turns, "纯文本")
+    for parser in (_parse_blocks, _parse_timed_dialogue, _parse_dialogue):
+        parsed = parser(normalized)
+        if parsed is not None:
+            return replace(parsed, title=title or parsed.title)
+    extracted_title, turns = _plain_turns(normalized, extract_title=not bool(title))
+    return ImportedTranscript(title or extracted_title, turns, "纯文本")
+
+
+_EXPORT_ALERT_PREFIXES = ("> 完整性提醒：", "> 待核对：", "> 建议姓名")
+
+
+def _split_exported_meeting_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
+    h1_indices: list[tuple[int, str]] = []
+    in_fence = False
+    has_sayink_cue = False
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m_h1 = _H1.match(stripped)
+        if m_h1:
+            h1_indices.append((idx, m_h1.group(1).strip()))
+            continue
+        m_h2 = _H2.match(stripped)
+        if (m_h2 and m_h2.group(1).strip() in _SAYINK_KNOWN_H2_HEADINGS) or _EXPORT_META_LINE.match(stripped):
+            has_sayink_cue = True
+    if not has_sayink_cue:
+        return []
+    if not h1_indices:
+        has_supp = any(
+            (m := _H2.match(ln.strip())) is not None and m.group(1).strip() in _SAYINK_SUPPLEMENT_HEADINGS
+            for ln in lines
+        )
+        return [("", lines)] if has_supp else []
+    blocks: list[tuple[str, list[str]]] = []
+    for pos, (start_idx, heading_title) in enumerate(h1_indices):
+        end_idx = h1_indices[pos + 1][0] if pos + 1 < len(h1_indices) else len(lines)
+        block_lines = lines[start_idx + 1 : end_idx]
+        if _EXPORT_WRAPPER_TITLE.match(heading_title) and not any(ln.strip() for ln in block_lines):
+            continue
+        blocks.append((heading_title, block_lines))
+    return blocks
+
+
+def _split_block_h2_sections(
+    block_lines: list[str],
+) -> tuple[int | None, str, list[str], list[str], list[tuple[str, list[str]]]]:
+    started_at_ms: int | None = None
+    participants = ""
+    meta_raw_lines: list[str] = []
+    preamble_lines: list[str] = []
+    sub_sections: list[tuple[str, list[str]]] = []
+    current_h2: str | None = None
+    current_buf: list[str] = []
+    fence = False
+    for raw_ln in block_lines:
+        st = raw_ln.strip()
+        if st.startswith("```"):
+            fence = not fence
+        if not fence:
+            m2 = _H2.match(st)
+            if m2:
+                if current_h2 is not None:
+                    sub_sections.append((current_h2, list(current_buf)))
+                current_h2 = m2.group(1).strip()
+                current_buf = []
+                continue
+        if current_h2 is None:
+            m_meta = _EXPORT_META_LINE.match(st)
+            if m_meta and not preamble_lines:
+                key, val = m_meta.group(1), m_meta.group(2).strip()
+                meta_raw_lines.append(raw_ln)
+                if key == "时间":
+                    started_at_ms = _parse_export_started_ms(val)
+                elif key == "参会人":
+                    participants = val
+                continue
+            if st.startswith(_EXPORT_ALERT_PREFIXES):
+                continue
+            preamble_lines.append(raw_ln)
+        else:
+            current_buf.append(raw_ln)
+    if current_h2 is not None:
+        sub_sections.append((current_h2, list(current_buf)))
+    return started_at_ms, participants, meta_raw_lines, preamble_lines, sub_sections
+
+
+def _parse_single_exported_block(
+    sec_title: str,
+    block_lines: list[str],
+    *,
+    detect_structure: bool,
+) -> ExportedMeetingSection | None:
+    started_at_ms, participants, meta_raw_lines, preamble_lines, sub_sections = _split_block_h2_sections(block_lines)
+    agenda_parts: list[str] = []
+    notes_user_parts: list[str] = []
+    marks_list: list[tuple[int, str]] = []
+    transcript_raw_parts: list[str] = []
+    minutes_chunks: list[str] = []
+    preamble_body = "\n".join(preamble_lines).strip()
+
+    has_explicit_transcript_section = any(h == "文字稿" for h, _ in sub_sections)
+    for h2_name, body_lines in sub_sections:
+        joined = "\n".join(body_lines).strip()
+        if h2_name == "议程":
+            if joined:
+                agenda_parts.append(joined)
+        elif h2_name == "我的笔记":
+            if joined:
+                notes_user_parts.append(joined)
+        elif h2_name == "标记":
+            for mk_ln in body_lines:
+                mm = _EXPORT_MARK_LINE.match(mk_ln.strip())
+                if mm:
+                    off = _clock_ms(mm.group("a"), mm.group("b"), mm.group("c"), wall_clock=False)
+                    if off is not None:
+                        marks_list.append((off, (mm.group("note") or "").strip()))
+        elif h2_name == "文字稿":
+            if joined:
+                transcript_raw_parts.append(joined)
+        else:
+            minutes_chunks.append(f"## {h2_name}\n\n{joined}" if joined else f"## {h2_name}")
+
+    if preamble_body and (sub_sections or meta_raw_lines):
+        if has_explicit_transcript_section or any(h in _SAYINK_SUPPLEMENT_HEADINGS for h, _ in sub_sections):
+            minutes_chunks.insert(0, preamble_body)
+        else:
+            transcript_raw_parts.append(preamble_body)
+
+    notes_md = ""
+    if minutes_chunks:
+        header_bits: list[str] = []
+        if sec_title:
+            header_bits.append(f"# {sec_title}")
+        if meta_raw_lines:
+            header_bits.append("\n".join(ln.strip() for ln in meta_raw_lines if ln.strip()))
+        notes_md = "\n\n".join([*header_bits, *minutes_chunks]).strip() + "\n"
+
+    tx_source = "\n\n".join(transcript_raw_parts).strip()
+    parsed_tx = _parse_transcript_body_only(tx_source, title=sec_title, detect_structure=detect_structure)
+    if not (parsed_tx.turns or notes_md or agenda_parts or notes_user_parts or marks_list):
+        return None
+    return ExportedMeetingSection(
+        title=sec_title,
+        transcript=parsed_tx,
+        started_at_ms=started_at_ms,
+        participants=participants,
+        agenda="\n\n".join(agenda_parts),
+        notes_user="\n\n".join(notes_user_parts),
+        marks=tuple(marks_list),
+        notes_markdown=notes_md,
+    )
+
+
+def parse_sayink_exported_meetings(
+    text: str,
+    *,
+    detect_structure: bool = True,
+) -> list[ExportedMeetingSection]:
+    """Parse one or more SayInk-exported Markdown / Word meeting sections without
+    mixing ``## 我的笔记`` / ``## 议程`` / ``## 标记`` into the spoken transcript."""
+    normalized = (text or "").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized or "## " not in normalized:
+        return []
+    blocks = _split_exported_meeting_blocks(normalized.split("\n"))
+    sections: list[ExportedMeetingSection] = []
+    for sec_title, block_lines in blocks:
+        section = _parse_single_exported_block(sec_title, block_lines, detect_structure=detect_structure)
+        if section is not None:
+            sections.append(section)
+    return sections
+
+
 def parse_transcript(text: str, *, detect_structure: bool = True) -> ImportedTranscript:
     normalized = (text or "").replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not normalized:
@@ -277,6 +496,25 @@ def parse_transcript(text: str, *, detect_structure: bool = True) -> ImportedTra
         cues = _parse_cues(normalized, vtt=False)
         if cues.turns or (cues.discarded and _LOOSE_CUE_ARROW.search(normalized)):
             return cues
+    exported_sections = parse_sayink_exported_meetings(normalized, detect_structure=True)
+    if len(exported_sections) == 1 and (
+        exported_sections[0].notes_user
+        or exported_sections[0].agenda
+        or exported_sections[0].marks
+        or exported_sections[0].notes_markdown
+        or "## 文字稿" in normalized
+    ):
+        return exported_sections[0].transcript
+    if len(exported_sections) >= 2:
+        combined_turns: list[ImportedTurn] = []
+        for sec in exported_sections:
+            combined_turns.extend(sec.transcript.turns)
+        if combined_turns:
+            return ImportedTranscript(
+                exported_sections[0].title,
+                tuple(combined_turns),
+                f"SayInk 会议导出（{len(exported_sections)} 场）",
+            )
     for parser in (_parse_blocks, _parse_timed_dialogue, _parse_dialogue):
         parsed = parser(normalized)
         if parsed is not None:

@@ -131,10 +131,10 @@ def _get_ole32():
 def _ensure_prototypes(mfplat, mfreadwrite) -> None:
     global _PROTOS_SIG
     sig = (id(mfplat), id(mfreadwrite))
-    if _PROTOS_SIG == sig:
+    if sig == _PROTOS_SIG:
         return
     with _PROTO_LOCK:
-        if _PROTOS_SIG == sig:
+        if sig == _PROTOS_SIG:
             return
         mfplat.MFStartup.argtypes = [c_ulong, c_ulong]
         mfplat.MFStartup.restype = HRESULT

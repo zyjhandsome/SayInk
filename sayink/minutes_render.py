@@ -210,7 +210,12 @@ def _transcript_review_lines(transcript_text: str) -> list[tuple[str, str, str, 
         if match is None:
             continue
         speaker = match.group("speaker").strip()
-        uncertain = "归属待核对" in speaker or "归属已调整" in speaker
+        uncertain = (
+            "归属待核对" in speaker
+            or "归属已调整" in speaker
+            or "说话人待确认" in speaker
+            or "待确认" in speaker
+        )
         rows.append((
             match.group("ts") or "",
             _REVIEW_MARK.sub("", speaker).strip(),
@@ -278,8 +283,49 @@ def _line_clearly_assigns(owner: str, task: str, speaker: str, text: str) -> boo
     return False
 
 
+def _line_conflicts_with_owner(owner: str, task: str, speaker: str, text: str) -> bool:
+    """Detect explicit denial, cancellation, or reassignment away from ``owner`` for ``task``."""
+    compact_task = re.sub(r"\s+", "", task or "")
+    compact_owner = re.sub(r"\s+", "", owner or "")
+    if len(compact_task) < 2 or not compact_owner:
+        return False
+    compact_speaker = re.sub(r"\s+", "", speaker or "")
+    name = re.escape(compact_owner)
+    actor = rf"(?:{name}|我)" if compact_owner == compact_speaker else name
+    neg_actor = re.compile(
+        rf"{actor}(?:并|也|已|就|都|先|暂|本来)?(?:不(?:再|用|必|会|能|要|该|由|负责|参与|跟进|处理)?|没(?:有)?负责|并非负责)"
+        rf"|(?:不是|并非|不由|不用|无需|别让|不让|不请|不归|不交给|禁止|拒绝(?:让)?){actor}"
+    )
+    cancel_task = re.compile(r"取消|撤销|作罢|不用再")
+    reassign_other = re.compile(r"(?:改由|改为|换由|另请|交给|分配给|指派给)([^，,；;。.!！?？]{1,12})")
+    compact = re.sub(r"\s+", "", text or "")
+    for clause in _ASSIGNMENT_CLAUSE.findall(compact):
+        if not _task_mentioned(compact_task, clause):
+            continue
+        if neg_actor.search(clause):
+            return True
+        if cancel_task.search(clause):
+            return True
+        for m in reassign_other.finditer(clause):
+            target = m.group(1)
+            if compact_owner not in target and not (
+                compact_owner == compact_speaker and target.startswith("我")
+            ):
+                return True
+    clean_speaker = (speaker or "").strip()
+    if (
+        clean_speaker
+        and compact_speaker != compact_owner
+        and clean_speaker not in _GENERIC_OWNER_PLACEHOLDERS
+        and not clean_speaker.startswith("说话人待确认")
+        and _line_clearly_assigns(clean_speaker, compact_task, clean_speaker, text)
+    ):
+        return True
+    return False
+
+
 def _owner_needs_confirmation(owner: str, task: str, timestamp: str, transcript_text: str) -> bool:
-    """A named owner is not certain when no separate sentence clearly assigns the task."""
+    """A named owner is not certain when source attribution is disputed or conflicted."""
     clean = (owner or "").strip()
     if clean.endswith(UNVERIFIED_MARK):
         clean = clean[: -len(UNVERIFIED_MARK)].strip()
@@ -287,18 +333,27 @@ def _owner_needs_confirmation(owner: str, task: str, timestamp: str, transcript_
         return False
     lines = _transcript_review_lines(transcript_text)
     cited = [row for row in lines if timestamp and row[0] == timestamp]
-    disputed = any(row[3] for row in cited) if cited else any(
-        row[3] and _task_mentioned(task, row[2]) for row in lines
+    task_rows = [row for row in lines if _task_mentioned(task, row[2])]
+    disputed = any(row[3] for row in cited) or any(row[3] for row in task_rows)
+    has_conflict = any(
+        _line_conflicts_with_owner(clean, task, row[1], row[2]) for row in task_rows
     )
-    if not disputed:
+    only_questions = bool(task_rows) and all(
+        bool(re.search(r"[?？]|[吗么呢]$|谁|哪位|是否|能否|可否|要不要", row[2]))
+        for row in task_rows
+    )
+    if not disputed and not has_conflict and not only_questions:
         return False
-    # A later revocation or reassignment invalidates an earlier commitment.
+    # A later clear, non-uncertain commitment resolves earlier doubt/negation;
+    # a later revocation or reassignment invalidates an earlier commitment.
     for _ts, speaker, text, uncertain in reversed(lines):
         if not _task_mentioned(task, text):
             continue
         if not uncertain and _line_clearly_assigns(clean, task, speaker, text):
             return False
-        if re.search(r"改由|改为|取消|撤销|不再|不用|不负责|另行安排|换人|交给|负责", text):
+        if _line_conflicts_with_owner(clean, task, speaker, text):
+            return True
+        if disputed and re.search(r"改由|改为|取消|撤销|不再|不用|不负责|另行安排|换人|交给|负责", text):
             return True
     return True
 

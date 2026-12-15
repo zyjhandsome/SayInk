@@ -1530,6 +1530,12 @@ def test_win32_live_resize_top_right_grow_and_shrink_syncs_surface_and_restores_
         for _ in range(6):
             qapp.processEvents()
 
+        # On a small or high-DPI desktop showEvent caps the requested
+        # logical size to the work area before the native resize begins.
+        available = win.screen().availableGeometry()
+        expected_size = min(900, available.width()), min(600, available.height())
+        assert (win.width(), win.height()) == expected_size
+
         hwnd = int(win.winId())
         rect = wintypes.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
@@ -1550,7 +1556,7 @@ def test_win32_live_resize_top_right_grow_and_shrink_syncs_surface_and_restores_
         upd = wintypes.RECT()
         assert bool(user32.GetUpdateRect(hwnd, ctypes.byref(upd), False)) is True
         user32.UpdateWindow(hwnd)
-        assert (win.width(), win.height()) == (900, 600)
+        assert (win.width(), win.height()) == expected_size
 
         user32.SendMessageW(hwnd, _WM_EXITSIZEMOVE, 0, 0)
         qapp.processEvents()

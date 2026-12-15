@@ -1135,9 +1135,7 @@ class FloatingWindow(QWidget):
             self.resize(BAR_WIDTH, target_h)
 
     def _on_close_clicked(self) -> None:
-        if self._capture_active and not self._listening_active:
-            self.cancel_requested.emit()
-        elif self._listening_active and not self._meeting_active:
+        if (self._capture_active and not self._listening_active) or (self._listening_active and not self._meeting_active):
             self.cancel_requested.emit()
         else:
             self.dismiss_if_idle()

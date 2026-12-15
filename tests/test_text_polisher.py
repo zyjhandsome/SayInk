@@ -981,7 +981,7 @@ class TestApiInputNormalization:
 
 class TestTestConnectionRun:
     def test_local_http_accepted(self):
-        fake, client = _fake_httpx_module(_make_response(_CHAT_OK))
+        fake, _client = _fake_httpx_module(_make_response(_CHAT_OK))
         with patch.dict(sys.modules, {"httpx": fake}):
             ok, msg = TextPolisher.test_connection(
                 "http://localhost:11434/v1", "k", "m"
@@ -1014,7 +1014,7 @@ class TestTestConnectionRun:
     def test_https_success(self):
         fake, _ = _fake_httpx_module(_make_response(_CHAT_OK))
         with patch.dict(sys.modules, {"httpx": fake}):
-            ok, msg = TextPolisher.test_connection(
+            ok, _msg = TextPolisher.test_connection(
                 "https://api.example.com/v1", "k", "m"
             )
         assert ok is True

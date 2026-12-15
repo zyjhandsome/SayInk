@@ -352,7 +352,7 @@ class TestTrailingSilence:
         seg = SpeechSegmenter(speech_threshold=0.002, short_speech_sec=0.0, adaptive=False)
         onset = np.full(BLOCK, 0.001, dtype=np.float32)
         audio = np.concatenate([_tone(1.0, 0.3), _silence(1.3), onset, _tone(1.0, 0.3), _silence(2.0)])
-        first, second = _feed_blocks(seg, audio)
+        _first, second = _feed_blocks(seg, audio)
         assert np.count_nonzero(second[:BLOCK * 3] == np.float32(0.001)) == BLOCK
 
     def test_flush_trims_the_silent_tail_too(self):
@@ -505,6 +505,12 @@ class TestDynamicQuietAutoGain:
         # Normal loud talker (0.05 RMS >= 0.025) does not need 4x input gain.
         for _ in range(15):
             seg.feed(_tone(0.1, 0.05))
+        assert seg.dynamic_input_gain < 1.25
+
+        # Close-talk headset pause: during the 1.5 s trailing hold and a 3 s turn
+        # gap, voice memory must NOT decay into 4x whisper boost on faint breath.
+        for _ in range(45):
+            seg.feed(_tone(0.1, 0.0003))
         assert seg.dynamic_input_gain < 1.25
 
         # Explicit True / False overrides remain deterministic for debug/tests.

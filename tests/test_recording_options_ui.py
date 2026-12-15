@@ -30,7 +30,7 @@ def test_optional_recording_controls_save_without_discarding_runtime_queue(setti
     settings._separate_lanes_row.setChecked(True)
     assert config.get("meeting.save_audio") is False
     assert config.get("audio.separate_lanes") is True
-    assert len(changes) == 1 and len(runtime) == 0
+    assert len(changes) == 2 and len(runtime) == 0
 
 
 def test_quiet_speech_switch_is_hidden_and_not_in_recording_or_recognition_sections(settings):

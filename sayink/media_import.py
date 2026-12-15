@@ -64,6 +64,8 @@ class RecognitionResult:
     audio_ms: int = 0
     error: str = ""
     audio_path: str = ""
+    model_id: str = ""
+    fallback_notice: str = ""
 
 
 def file_dialog_filter() -> str:
@@ -851,7 +853,7 @@ def recognize_file(
     resume_checkpoint: dict | None = None,
     speaker_model_enabled: bool = True,
     speaker_activity_enabled: bool = False,
-    activity_path: str | Path | None | object = _UNSET,
+    activity_path: str | Path | object | None = _UNSET,
 ) -> RecognitionResult:
     """Stream ``path`` in place and recognize it with bounded chunk memory."""
     from sayink.audio_file_decoder import AudioDecodeError

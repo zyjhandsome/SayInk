@@ -19,9 +19,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import inspect
-import ipaddress
 import logging
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -38,6 +38,7 @@ from sayink.config import Config
 from sayink.history_store import MEETING_TRIGGER_MODE, HistoryStore, SegmentRecord
 from sayink.meeting_split import TurnSplit, prepare_split
 from sayink.meeting_store import (
+    MEDIA_SOURCE,
     QUEUE_PRIORITY_AUTO,
     QUEUE_PRIORITY_USER,
     STATUS_ENDED,
@@ -50,6 +51,7 @@ from sayink.meeting_store import (
     MergeUndo,
     QueuedGeneration,
     _attribution_rows,
+    _snapshot_rows,
     _patch_merged_json_payload,
     snapshot_payload,
     coerce_speaker_id,
@@ -71,7 +73,7 @@ from sayink.minutes_prompts import (
     speaker_label,
     transcript_lines,
 )
-from sayink.transcript_import import IMPORT_SOURCE, parse_transcript
+from sayink.transcript_import import IMPORT_SOURCE, parse_sayink_exported_meetings, parse_transcript
 from sayink.minutes_render import apply_speaker_names, clear_timeline, render_markdown, replace_names_in_markdown
 from sayink.recognition_settings import (
     ADVANCED_RECOGNITION_PATH,
@@ -97,29 +99,6 @@ class _LegacySpeakerUndo:
     rows: list[tuple[int, int, str, str]]
 
 
-def _snapshot_rows(payload: str) -> list[tuple[int, int, str, str]] | None:
-    try:
-        data = json.loads(payload) if payload else {}
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(data, dict) or not isinstance(data.get("_attribution_snapshot"), list):
-        return None
-    rows: list[tuple[int, int, str, str]] = []
-    for item in data["_attribution_snapshot"]:
-        if not isinstance(item, dict):
-            return None
-        try:
-            rows.append((
-                int(item.get("seq")),
-                int(item.get("speaker_id")),
-                str(item.get("review") or ""),
-                str(item.get("text_hash") or ""),
-            ))
-        except (TypeError, ValueError):
-            return None
-    return sorted(rows)
-
-
 from sayink.speaker_embedding import SpeakerEmbedder, make_embedder
 from sayink.meeting_speakers import MeetingSpeakerSession
 from sayink.speaker_clustering import bounded_final_assignments
@@ -130,7 +109,18 @@ from sayink.speech_recognizer import (
     AUX_MODEL_SPEAKER,
     AUX_MODEL_SPEAKER_ACTIVITY,
 )
-from sayink.text_polisher import _url_parts, is_local_endpoint, polish_settings_complete
+from sayink.llm.endpoint import (
+    confirm_remote_origin,
+    confirmed_remote_origins,
+    format_remote_origin,
+    is_loopback_endpoint,
+    remote_origin_for_url,
+    remote_origin_needing_confirmation,
+)
+
+_confirmed_remote_origins = confirmed_remote_origins
+_format_remote_origin = format_remote_origin
+from sayink.text_polisher import polish_settings_complete
 from sayink.vad_segmenter import VAD_ENERGY, VAD_SILERO
 
 log = logging.getLogger("SayInk")
@@ -164,6 +154,7 @@ class MeetingOptions:
     language: str = "auto"
     audio_path: str = ""
     save_audio: bool | None = None
+    local_only: bool = False
 
     @classmethod
     def from_config(cls, config: Config) -> "MeetingOptions":
@@ -280,147 +271,97 @@ def minutes_settings_complete(config: Config) -> bool:
     return polish_settings_complete(*minutes_settings(config))
 
 
-_DEFAULT_SCHEME_PORTS: dict[str, int] = {"http": 80, "https": 443}
-
-
-def _effective_port(scheme: str, port: int | None) -> int:
-    if port is not None:
-        return int(port)
-    return _DEFAULT_SCHEME_PORTS.get(scheme.lower(), 443)
-
-
-def _format_remote_origin(scheme: str, host: str, port: int | None = None) -> str:
-    norm_scheme = scheme.lower()
-    clean_host = host.strip("[]").lower()
-    eff_port = _effective_port(norm_scheme, port)
-    bracketed = f"[{clean_host}]" if ":" in clean_host else clean_host
-    if eff_port == _DEFAULT_SCHEME_PORTS.get(norm_scheme):
-        return f"{norm_scheme}://{bracketed}"
-    return f"{norm_scheme}://{bracketed}:{eff_port}"
-
-
-def _parse_bare_host_port(item: str) -> tuple[str, int | None] | None:
-    stripped = item.strip()
-    if not stripped:
-        return None
-    unbracketed = stripped.strip("[]")
-    try:
-        ipaddress.ip_address(unbracketed)
-        return unbracketed.lower(), None
-    except ValueError:
-        pass
-    parsed, raw_host, error = _url_parts(f"https://{stripped}")
-    if error or parsed is None:
-        return None
-    hostname = raw_host.strip("[]").lower()
-    if not hostname:
-        return None
-    return hostname, parsed.port
-
-
-def _confirmed_remote_origins(entries) -> set[tuple[str, str, int]]:
-    origins: set[tuple[str, str, int]] = set()
-    for raw in entries or ():
-        item = str(raw or "").strip().lower()
-        if not item:
-            continue
-        if "://" in item:
-            parsed, raw_host, error = _url_parts(item)
-            host = raw_host.strip("[]").lower()
-            if not error and parsed is not None and parsed.scheme in {"http", "https"} and host:
-                scheme = parsed.scheme.lower()
-                origins.add((scheme, host, _effective_port(scheme, parsed.port)))
-        else:
-            # Backward-compatible with legacy bare-hostname entries, scoped to
-            # HTTPS default port (unless an explicit port was included) so
-            # downgrading https://host -> http://host or switching ports requires confirmation.
-            bare = _parse_bare_host_port(item)
-            if bare is not None:
-                hostname, explicit_port = bare
-                origins.add(("https", hostname, _effective_port("https", explicit_port)))
-    return origins
+REMOTE_SCOPE_REFINE = "refine"
+REMOTE_SCOPE_MINUTES = "minutes"
+REMOTE_SCOPE_MINUTES_NOTES = "minutes_notes"
+_VALID_REMOTE_SCOPES = frozenset({REMOTE_SCOPE_REFINE, REMOTE_SCOPE_MINUTES, REMOTE_SCOPE_MINUTES_NOTES})
 
 
 def minutes_remote_origin(config: Config) -> str:
-    """``scheme://host[:port]`` of the minutes endpoint, or "" when it is local."""
+    """``scheme://host[:port]`` of the minutes endpoint, or "" when it runs on loopback."""
     api_url, _key, _model = minutes_settings(config)
-    if not api_url or is_local_endpoint(api_url):
-        return ""
-    parsed, raw_host, error = _url_parts(api_url)
-    if error or parsed is None:
-        return ""
-    scheme = (parsed.scheme or "").lower()
-    host = raw_host.strip("[]").lower()
-    if not host or scheme not in {"http", "https"}:
-        return ""
-    port = _effective_port(scheme, parsed.port)
-    return _format_remote_origin(scheme, host, port)
+    return remote_origin_for_url(api_url)
 
 
-def remote_host_needing_confirmation(config: Config) -> str:
-    """``scheme://host[:port]`` when the minutes endpoint is remote and not yet confirmed."""
-    origin = minutes_remote_origin(config)
-    if not origin:
+def confirmed_remote_scope_for_origin(config: Config, origin: str) -> str:
+    """Return confirmed scope for ``origin`` (``refine``/``minutes``/``minutes_notes``/``legacy``), or ``""``."""
+    clean_origin = remote_origin_for_url(origin)
+    if not clean_origin:
         return ""
-    parsed, raw_host, error = _url_parts(origin)
-    if error or parsed is None:
+    unconfirmed = remote_origin_needing_confirmation(
+        clean_origin,
+        config.get("meeting.confirmed_remote_hosts", []),
+    )
+    if unconfirmed:
+        return ""
+    raw_scopes = config.get("meeting.confirmed_remote_scopes", {})
+    if isinstance(raw_scopes, dict):
+        scope = str(raw_scopes.get(clean_origin) or "").strip()
+        if scope in _VALID_REMOTE_SCOPES:
+            return scope
+    return "legacy"
+
+
+def remote_host_needing_confirmation(
+    config: Config,
+    *,
+    template_id: str | None = None,
+    custom_templates: list[dict[str, Any]] | None = None,
+) -> str:
+    """``scheme://host[:port]`` when the minutes endpoint or requested scope is not yet confirmed."""
+    api_url, _key, _model = minutes_settings(config)
+    origin = remote_origin_needing_confirmation(
+        api_url,
+        config.get("meeting.confirmed_remote_hosts", []),
+    )
+    if origin:
         return origin
-    scheme = (parsed.scheme or "").lower()
-    host = raw_host.strip("[]").lower()
-    port = _effective_port(scheme, parsed.port)
-    confirmed = _confirmed_remote_origins(config.get("meeting.confirmed_remote_hosts", []))
-    return "" if (scheme, host, port) in confirmed else origin
+    resolved_origin = remote_origin_for_url(api_url)
+    if not resolved_origin or not template_id:
+        return ""
+    template = get_template(template_id, custom_templates or [])
+    if not template.is_refinement:
+        scope = confirmed_remote_scope_for_origin(config, resolved_origin)
+        if scope not in (REMOTE_SCOPE_MINUTES, REMOTE_SCOPE_MINUTES_NOTES):
+            return resolved_origin
+    return ""
 
 
-def confirm_remote_host(config: Config, host: str) -> None:
-    item = (host or "").strip().lower()
-    if not item:
+def confirm_remote_host(config: Config, host: str, *, scope: str | None = None) -> None:
+    api_url, _key, _model = minutes_settings(config)
+    canonical = confirm_remote_origin(
+        config,
+        "meeting.confirmed_remote_hosts",
+        host,
+        current_api_url=api_url,
+    )
+    if not canonical:
         return
-    if "://" in item:
-        parsed, raw_host, error = _url_parts(item)
-        if error or parsed is None:
-            return
-        scheme = (parsed.scheme or "").lower()
-        hostname = raw_host.strip("[]").lower()
-        if scheme not in {"http", "https"} or not hostname:
-            return
-        port = _effective_port(scheme, parsed.port)
-        canonical = _format_remote_origin(scheme, hostname, port)
-    else:
-        bare = _parse_bare_host_port(item)
-        if bare is None:
-            return
-        hostname, explicit_port = bare
-        api_url, _key, _model = minutes_settings(config)
-        parsed_api, raw_api_host, api_error = _url_parts(api_url)
-        api_host = "" if api_error else raw_api_host.strip("[]").lower()
-        api_scheme = "" if (api_error or parsed_api is None) else (parsed_api.scheme or "").lower()
-        api_port = None if (api_error or parsed_api is None) else parsed_api.port
-        if api_host == hostname and api_scheme in {"http", "https"}:
-            scheme = api_scheme
-            port = _effective_port(scheme, explicit_port if explicit_port is not None else api_port)
-        else:
-            scheme = "https"
-            port = _effective_port("https", explicit_port)
-        canonical = _format_remote_origin(scheme, hostname, port)
-    hosts = list(config.get("meeting.confirmed_remote_hosts", []) or [])
-    if canonical not in {str(h).strip().lower() for h in hosts}:
-        hosts.append(canonical)
-        config.set("meeting.confirmed_remote_hosts", hosts)
+    # Explicit host-only confirmations permit transcript minutes, never personal notes.
+    if scope is None:
+        scope = REMOTE_SCOPE_MINUTES
+    if scope not in _VALID_REMOTE_SCOPES:
+        return
+    raw_scopes = config.get("meeting.confirmed_remote_scopes", {})
+    scopes = dict(raw_scopes) if isinstance(raw_scopes, dict) else {}
+    existing = str(scopes.get(canonical) or "").strip()
+    if scope == REMOTE_SCOPE_REFINE and existing in (REMOTE_SCOPE_MINUTES, REMOTE_SCOPE_MINUTES_NOTES):
+        return
+    scopes[canonical] = scope
+    config.set("meeting.confirmed_remote_scopes", scopes)
 
 
 def runs_on_this_machine(url: str) -> bool:
-    """A loopback model shares the CPU / GPU with live speech recognition."""
-    _parsed, raw_host, error = _url_parts(url)
-    if error:
-        return False
-    host = raw_host.strip("[]").lower()
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    """A loopback model shares the CPU / GPU with live speech recognition and never leaves this machine."""
+    return is_loopback_endpoint(url)
+
+
+def generation_target_token(config: Config) -> str:
+    """Canonical execution target pinned at queue time: ``'local'`` for loopback, else remote origin."""
+    api_url, _key, _model = minutes_settings(config)
+    if runs_on_this_machine(api_url):
+        return "local"
+    return remote_origin_for_url(api_url)
 
 
 _MAX_CLUSTER_TURNS = 512
@@ -627,6 +568,8 @@ class UnsavedMediaImport:
                 "audio_ms": int(getattr(result, "audio_ms", 0) or 0),
                 "error": str(getattr(result, "error", "") or ""),
                 "audio_path": str(getattr(result, "audio_path", "") or self.audio_path),
+                "model_id": str(getattr(result, "model_id", "") or ""),
+                "fallback_notice": str(getattr(result, "fallback_notice", "") or ""),
             },
         }
 
@@ -653,6 +596,8 @@ class UnsavedMediaImport:
             audio_ms=int(result_raw.get("audio_ms", 0) or 0),
             error=str(result_raw.get("error") or ""),
             audio_path=str(result_raw.get("audio_path") or raw.get("audio_path") or ""),
+            model_id=str(result_raw.get("model_id") or ""),
+            fallback_notice=str(result_raw.get("fallback_notice") or ""),
         )
         return cls(
             result=result,
@@ -1194,6 +1139,7 @@ class MeetingController(QObject):
             vad=capabilities.vad,
             glossary=options.glossary,
             audio_path=options.audio_path,
+            local_only=bool(getattr(options, "local_only", False)),
         )
         # The row must exist before the first transcript segment references it.
         flushed = self._store.flush(timeout=5.0)
@@ -2703,6 +2649,25 @@ class MeetingController(QObject):
             if s.display_name or (s.suggested_name and not s.name_locked)
         }
 
+    def unconfirmed_speaker_names(self, meeting_id: str) -> dict[int, str]:
+        """Auto-inferred self-introduction names that have not been manually confirmed or dismissed."""
+        rows = sorted(self._store.get_speakers(meeting_id), key=lambda r: int(r.speaker_id))
+        return {
+            int(s.speaker_id): str(s.suggested_name).strip()
+            for s in rows
+            if s.suggested_name and not s.display_name and not s.name_locked and str(s.suggested_name).strip()
+        }
+
+    def unconfirmed_names_notice(self, meeting_id: str, *, markdown: bool = False) -> str:
+        """Plain-text or Markdown disclosure for unconfirmed automatic speaker names."""
+        unconfirmed = self.unconfirmed_speaker_names(meeting_id)
+        if not unconfirmed:
+            return ""
+        joined = "、".join(unconfirmed.values())
+        if markdown:
+            return f"> 建议姓名待确认：{joined}（来自原文自报，尚未手动确认）"
+        return f"【建议姓名待确认】{joined}（来自原文自报，尚未手动确认）"
+
     def auto_name_speakers(
         self,
         meeting_id: str,
@@ -3056,6 +3021,135 @@ class MeetingController(QObject):
         self.meeting_changed.emit(meeting_id)
         return True
 
+    def _create_one_exported_meeting(
+        self,
+        sec,
+        *,
+        override_title: str = "",
+        override_started_at: int | None = None,
+    ) -> MeetingRecord | None:
+        eff_title = override_title.strip() or sec.title.strip()
+        eff_started = override_started_at if override_started_at is not None else sec.started_at_ms
+        if sec.transcript.turns:
+            record = self._store.create_meeting_from_transcript(
+                sec.transcript,
+                title=eff_title,
+                started_at=eff_started,
+            )
+        else:
+            record = self._store.create_meeting(
+                title=eff_title or "导入会议",
+                participants=sec.participants,
+                agenda=sec.agenda,
+                source=IMPORT_SOURCE,
+                started_at=eff_started,
+            )
+            self._store.end_meeting(record.id, ended_at=record.started_at)
+        if record is None:
+            return None
+        if sec.participants or sec.agenda or sec.notes_user:
+            self._store.update_meeting(
+                record.id,
+                participants=sec.participants if sec.participants else None,
+                agenda=sec.agenda if sec.agenda else None,
+                notes_user=sec.notes_user if sec.notes_user else None,
+            )
+        for offset_ms, note in sec.marks:
+            self._store.add_mark(record.id, offset_ms, note)
+        if sec.notes_markdown.strip():
+            self._store.save_user_markdown(record.id, sec.notes_markdown)
+        return record
+
+    def import_transcript_bundle(
+        self,
+        text: str | Path,
+        *,
+        title: str = "",
+        detect_structure: bool = True,
+        started_at: int | None = None,
+        parsed=None,
+        auto_generate: bool = False,
+    ) -> list[MeetingRecord]:
+        """Import one or more meetings (including multi-meeting SayInk Markdown/Word exports)."""
+        self.last_imported_meeting_ids: list[str] = []
+        if isinstance(text, Path):
+            if text.suffix.lower() == ".docx":
+                from sayink.docx_io import read_docx_text
+
+                raw_text = read_docx_text(text)
+            else:
+                raw_text = text.read_text(encoding="utf-8-sig")
+        else:
+            raw_text = text or ""
+        if detect_structure and raw_text.strip():
+            sections = parse_sayink_exported_meetings(raw_text, detect_structure=True)
+            if len(sections) >= 2 or (
+                len(sections) == 1
+                and (
+                    sections[0].notes_user
+                    or sections[0].agenda
+                    or sections[0].marks
+                    or sections[0].notes_markdown
+                )
+            ):
+                created_ids: list[str] = []
+                single = len(sections) == 1
+                try:
+                    for sec in sections:
+                        rec = self._create_one_exported_meeting(
+                            sec,
+                            override_title=title if single else "",
+                            override_started_at=started_at if single else None,
+                        )
+                        if rec is not None:
+                            created_ids.append(rec.id)
+                except Exception as exc:
+                    self.transcript_import_notice = f"写入数据库失败：{exc}"
+                    return []
+                if not created_ids or not self._store.flush(timeout=3.0):
+                    self.transcript_import_notice = "文字已经整理好，但写入数据库失败。请再导入一次。"
+                    return []
+                saved_records = [
+                    r for mid in created_ids if (r := self._store.get_meeting(mid)) is not None
+                ]
+                if not saved_records:
+                    self.transcript_import_notice = "文字已经整理好，但写入数据库失败。请再导入一次。"
+                    return []
+                self.transcript_import_notice = ""
+                self.last_imported_meeting_ids = [r.id for r in saved_records]
+                for saved in saved_records:
+                    if auto_generate and saved.status == STATUS_ENDED and not self._shutting_down:
+                        self._enqueue_automatic(saved.id, record=saved, force=True)
+                    self.meeting_changed.emit(saved.id)
+                if auto_generate and not self._shutting_down:
+                    self._pump_queue()
+                return saved_records
+
+        if parsed is None:
+            parsed = parse_transcript(raw_text, detect_structure=detect_structure)
+        if not parsed.turns:
+            self.transcript_import_notice = "没有可导入的文字"
+            return []
+        try:
+            record = self._store.create_meeting_from_transcript(
+                parsed, title=title, started_at=started_at,
+            )
+        except Exception as exc:
+            self.transcript_import_notice = f"写入数据库失败：{exc}"
+            return []
+        saved = self._store.get_meeting(record.id) if (record is not None and self._store.flush(timeout=2.0)) else None
+        if saved is None:
+            self.transcript_import_notice = "文字已经整理好，但写入数据库失败。请再导入一次。"
+            return []
+        self.transcript_import_notice = ""
+        self.last_imported_meeting_ids = [saved.id]
+        if auto_generate and saved.status == STATUS_ENDED and not self._shutting_down:
+            self._enqueue_automatic(saved.id, record=saved, force=True)
+        self.meeting_changed.emit(saved.id)
+        if auto_generate and saved.status == STATUS_ENDED and not self._shutting_down:
+            self._pump_queue()
+        return [saved]
+
     def import_transcript(
         self,
         text: str,
@@ -3066,30 +3160,16 @@ class MeetingController(QObject):
         parsed=None,
         auto_generate: bool = False,
     ) -> MeetingRecord | None:
-        """Save pasted text as an ended meeting (never auto-enqueuing minutes unless opted in)."""
-        if parsed is None:
-            parsed = parse_transcript(text or "", detect_structure=detect_structure)
-        if not parsed.turns:
-            self.transcript_import_notice = "没有可导入的文字"
-            return None
-        try:
-            record = self._store.create_meeting_from_transcript(
-                parsed, title=title, started_at=started_at,
-            )
-        except Exception as exc:
-            self.transcript_import_notice = f"写入数据库失败：{exc}"
-            return None
-        saved = self._store.get_meeting(record.id) if (record is not None and self._store.flush(timeout=2.0)) else None
-        if saved is None:
-            self.transcript_import_notice = "文字已经整理好，但写入数据库失败。请再导入一次。"
-            return None
-        self.transcript_import_notice = ""
-        if auto_generate and saved.status == STATUS_ENDED and not self._shutting_down:
-            self._enqueue_automatic(saved.id, record=saved, force=True)
-        self.meeting_changed.emit(saved.id)
-        if auto_generate and saved.status == STATUS_ENDED and not self._shutting_down:
-            self._pump_queue()
-        return saved
+        """Save pasted or exported text as ended meeting(s), returning the primary created record."""
+        created = self.import_transcript_bundle(
+            text,
+            title=title,
+            detect_structure=detect_structure,
+            started_at=started_at,
+            parsed=parsed,
+            auto_generate=auto_generate,
+        )
+        return created[0] if created else None
 
     @property
     def importing_media(self) -> bool:
@@ -3102,6 +3182,13 @@ class MeetingController(QObject):
     def set_media_runner(self, runner) -> None:
         """``runner(path, cancel, progress) -> RecognitionResult``. The page does not decode."""
         self._media_runner = runner
+
+    def blocks_data_restore(self) -> bool:
+        """An in-flight task or unsaved result would outlive the current database."""
+        return bool(
+            self.is_active or self.importing_media or self.generating_for
+            or self.has_unsaved_media() or self.has_unsaved_finalize() or self.has_unsaved_segments()
+        )
 
     def has_unsaved_media(self) -> bool:
         return self._unsaved_media is not None
@@ -3399,7 +3486,7 @@ class MeetingController(QObject):
         elif error:
             self.media_import_notice = f"已保留前面识别到的文字。后面识别失败：{error}"
         else:
-            self.media_import_notice = ""
+            self.media_import_notice = str(getattr(result, "fallback_notice", "") or "")
         self._advance_media_checkpoint()
         self.media_import_finished.emit(saved.id if saved is not None else "")
         if self._shutting_down:
@@ -3458,7 +3545,7 @@ class MeetingController(QObject):
             return str(exc)
         if saved is None:
             return self.media_import_notice or "没有识别到文字"
-        self.media_import_notice = ""
+        self.media_import_notice = str(getattr(result, "fallback_notice", "") or "")
         self._advance_media_checkpoint()
         self.media_import_finished.emit(saved.id)
         self._kick_media_queue()
@@ -3575,6 +3662,9 @@ class MeetingController(QObject):
         rendered: list[str] = []
         if record.integrity_notice:
             rendered.append(f"【完整性提醒】{record.integrity_notice}")
+        names_notice = self.unconfirmed_names_notice(meeting_id, markdown=False)
+        if names_notice:
+            rendered.append(names_notice)
         for line in lines:
             if line.route == "asr_gap":
                 rendered.append(line.text)
@@ -3604,6 +3694,9 @@ class MeetingController(QObject):
         )
         if subtitles and record.integrity_notice:
             subtitles = subtitles.rstrip() + "\n【完整性提醒】" + record.integrity_notice + "\n"
+        names_notice = self.unconfirmed_names_notice(meeting_id, markdown=False)
+        if subtitles and names_notice:
+            subtitles = subtitles.rstrip() + "\n" + names_notice + "\n"
         return subtitles
 
     def export_transcript_markdown(self, meeting_id: str) -> str:
@@ -3780,15 +3873,37 @@ class MeetingController(QObject):
         self.meeting_changed.emit(meeting_id)
         return True
 
-    def supplements_markdown(self, meeting_id: str) -> str:
-        """Agenda, the user's own notes and marks. Empty when the meeting has none."""
+    def activate_note_version(self, meeting_id: str, version_id: int) -> bool:
+        """Switch active ``meeting_notes`` to a saved historical ``meeting_note_versions`` entry."""
+        if not meeting_id or meeting_id == self._generating_for:
+            return False
+        activate_fn = getattr(self._store, "activate_note_version", None)
+        if not callable(activate_fn) or not activate_fn(meeting_id, int(version_id)):
+            return False
+        notes = self._store.get_notes(meeting_id)
+        if notes is None or not notes.markdown:
+            return False
+        names = self.speaker_names(meeting_id)
+        markdown = apply_speaker_names(notes.markdown, names)
+        if markdown != notes.markdown:
+            if notes.user_edited:
+                self._store.save_user_markdown(meeting_id, markdown, keep_backup=True)
+            else:
+                self._save_rendered_notes(meeting_id, notes, markdown, json_payload=notes.json_payload)
+            if not self._store.flush():
+                return False
+        self.meeting_changed.emit(meeting_id)
+        return True
+
+    def supplements_markdown(self, meeting_id: str, *, include_user_notes: bool = True) -> str:
+        """Agenda, the user's own notes (when ``include_user_notes``) and marks."""
         record = self._store.get_meeting(meeting_id)
         if record is None:
             return ""
         parts: list[str] = []
         if record.agenda.strip():
             parts.append("## 议程\n\n" + record.agenda.strip())
-        if record.notes_user.strip():
+        if include_user_notes and record.notes_user.strip():
             parts.append("## 我的笔记\n\n" + record.notes_user.strip())
         marks = self._store.get_marks(meeting_id)
         if marks:
@@ -3820,6 +3935,30 @@ class MeetingController(QObject):
         if sidecar_changed:
             self._save_pending_sidecar()
 
+    def set_meeting_local_only(self, meeting_id: str, local_only: bool) -> bool:
+        """Toggle per-meeting local-only privacy policy (P11)."""
+        if not meeting_id:
+            return False
+        target = bool(local_only)
+        if target and minutes_remote_origin(self._config):
+            if self._generating_for == meeting_id or self._store.queued_generation(meeting_id) is not None:
+                self.remove_from_queue(meeting_id)
+        set_fn = getattr(self._store, "set_meeting_local_only", None)
+        if callable(set_fn):
+            set_fn(meeting_id, target)
+        else:
+            self._store.update_meeting(meeting_id, local_only=target)
+        if not self._store.flush():
+            return False
+        saved = self._store.get_meeting(meeting_id)
+        if saved is None or bool(getattr(saved, "local_only", False)) != target:
+            return False
+        with self._current_lock:
+            if self._current is not None and self._current.id == meeting_id:
+                self._current = replace(self._current, local_only=target)
+        self.meeting_changed.emit(meeting_id)
+        return True
+
     def delete_meeting(self, meeting_id: str) -> bool:
         if self.is_active and self.current_id == meeting_id:
             return False
@@ -3835,6 +3974,34 @@ class MeetingController(QObject):
         self.meeting_changed.emit(meeting_id)
         self._pump_queue()
         return True
+
+    def clear_meeting_audio(self, meeting_id: str) -> bool:
+        """Delete SayInk-owned local recording cache for ``meeting_id`` while preserving transcript and minutes."""
+        if not meeting_id or (self.is_active and self.current_id == meeting_id):
+            return False
+        record = self._store.get_meeting(meeting_id)
+        if record is None or record.status == STATUS_LIVE or record.source in (MEDIA_SOURCE, IMPORT_SOURCE):
+            return False
+        self._store.clear_meeting_audio(meeting_id)
+        if not self._store.flush():
+            return False
+        updated = self._store.get_meeting(meeting_id)
+        if updated is None or updated.audio_path != "":
+            return False
+        self.meeting_changed.emit(meeting_id)
+        return True
+
+    def clear_all_saved_meeting_audio(self) -> tuple[int, int]:
+        """Clear all completed local meeting recording caches while keeping every meeting's transcript and minutes."""
+        active_id = self.current_id if self.is_active else ""
+        cfg_dir = getattr(self._config, "config_dir", None)
+        rec_root = Path(cfg_dir) / "audio-recovery" if isinstance(cfg_dir, (str, os.PathLike)) else None
+        removed, freed = self._store.clear_all_saved_meeting_audio(
+            active_meeting_id=active_id,
+            recovery_root=rec_root,
+        )
+        self.meeting_changed.emit("")
+        return removed, freed
 
     def delete_meetings(self, meeting_ids: list[str]) -> bool:
         """Delete many meetings, then pump the minutes queue once."""
@@ -3855,10 +4022,38 @@ class MeetingController(QObject):
         self._pump_queue()
         return True
 
-    def export_meetings_markdown(self, meeting_ids: list[str]) -> str:
-        parts = [self.export_markdown(meeting_id).rstrip() for meeting_id in meeting_ids]
+    def export_meetings_markdown(
+        self,
+        meeting_ids: list[str],
+        *,
+        include_user_notes: bool | None = None,
+        include_transcript: bool = True,
+    ) -> str:
+        parts = [
+            self.export_markdown(
+                meeting_id,
+                include_transcript=include_transcript,
+                include_user_notes=include_user_notes,
+            ).rstrip()
+            for meeting_id in meeting_ids
+        ]
         parts = [part for part in parts if part]
         return ("\n\n".join(parts) + "\n") if parts else ""
+
+    def _has_artifact_for_template(self, meeting_id: str, template_id: str) -> bool:
+        target_tpl = get_template(template_id, self._custom_templates())
+        target_kind = "refine" if target_tpl.is_refinement else "minutes"
+        has_artifact_fn = getattr(self._store, "has_artifact", None)
+        if callable(has_artifact_fn):
+            if has_artifact_fn(meeting_id, target_kind):
+                return True
+            notes = self._store.get_notes(meeting_id)
+            if notes is None or not notes.markdown.strip():
+                return False
+            notes_tpl = get_template(notes.template_id or GENERAL_TEMPLATE_ID, self._custom_templates())
+            return bool(notes_tpl.is_refinement) == bool(target_tpl.is_refinement)
+        notes = self._store.get_notes(meeting_id)
+        return bool(notes is not None and notes.markdown.strip())
 
     def enqueue_minutes(
         self,
@@ -3867,9 +4062,9 @@ class MeetingController(QObject):
         template_id: str | None = None,
         include_user_notes: bool | None = None,
     ) -> tuple[int, int]:
-        """Queue minutes for meetings that do not already have them.
+        """Queue minutes (or refinement) for meetings that do not already have that artifact kind.
 
-        Returns ``(queued, skipped)``. Existing notes, a live meeting and an
+        Returns ``(queued, skipped)``. Existing matching artifact, a live meeting and an
         empty transcript are skipped. One running job stays running; the rest wait.
         """
         template = template_id or str(self._config.get("meeting.template_id", GENERAL_TEMPLATE_ID) or GENERAL_TEMPLATE_ID)
@@ -3877,10 +4072,9 @@ class MeetingController(QObject):
         skipped = 0
         for meeting_id in list(dict.fromkeys(meeting_id for meeting_id in meeting_ids if meeting_id)):
             record = self._store.get_meeting(meeting_id)
-            notes = self._store.get_notes(meeting_id)
             if (
                 record is None
-                or (notes is not None and notes.markdown.strip())
+                or self._has_artifact_for_template(meeting_id, template)
                 or self._generation_problem(record, template, None)
             ):
                 skipped += 1
@@ -3893,14 +4087,29 @@ class MeetingController(QObject):
 
     # -- export ----------------------------------------------------------------
 
-    def export_markdown(self, meeting_id: str, *, include_transcript: bool = True) -> str:
+    def export_markdown(
+        self,
+        meeting_id: str,
+        *,
+        include_transcript: bool = True,
+        include_user_notes: bool | None = None,
+    ) -> str:
         record = self._store.get_meeting(meeting_id)
         if record is None:
             return ""
+        eff_notes = (
+            (not bool(getattr(record, "local_only", False)))
+            if include_user_notes is None
+            else bool(include_user_notes)
+        )
         notes = self._store.get_notes(meeting_id)
         parts: list[str] = []
         if not include_transcript and record.integrity_notice:
             parts.append(f"> 完整性提醒：{record.integrity_notice}")
+        if not include_transcript:
+            names_md_notice = self.unconfirmed_names_notice(meeting_id, markdown=True)
+            if names_md_notice:
+                parts.append(names_md_notice)
         if notes is not None and notes.markdown.strip():
             body = self.rendered_minutes_markdown(meeting_id) or notes.markdown
             banner = self.stale_minutes_banner(meeting_id)
@@ -3910,7 +4119,7 @@ class MeetingController(QObject):
         else:
             parts.append(f"# {record.display_title}")
             parts.extend(f"- {line}" for line in self._meeting_meta_lines(record))
-        supplement = self.supplements_markdown(meeting_id)
+        supplement = self.supplements_markdown(meeting_id, include_user_notes=eff_notes)
         if supplement:
             parts.append(supplement)
         if include_transcript:
@@ -3926,28 +4135,34 @@ class MeetingController(QObject):
         custom = self._config.get("meeting.custom_templates", []) or []
         return [t for t in custom if isinstance(t, dict)]
 
-    def remote_host_needing_confirmation(self) -> str:
-        return remote_host_needing_confirmation(self._config)
+    def remote_host_needing_confirmation(self, *, template_id: str | None = None) -> str:
+        return remote_host_needing_confirmation(
+            self._config,
+            template_id=template_id,
+            custom_templates=self._custom_templates() if template_id else None,
+        )
 
-    def confirm_remote_host(self, host: str) -> None:
-        confirm_remote_host(self._config, host)
+    def confirm_remote_host(self, host: str, *, scope: str | None = None) -> None:
+        confirm_remote_host(self._config, host, scope=scope)
 
     def _resolve_include_notes(self, meeting_id: str, include_user_notes: bool | None) -> bool:
         """Whether this job may send 「我的笔记」.
 
-        An explicit choice wins. Otherwise a remote endpoint that the user has
-        not answered the notes checkbox for stays notes-free. Local models keep
-        the notes, because they never leave the machine.
+        Explicit exclusion always wins. Loopback models on this machine keep user
+        notes unless explicitly excluded ("本机模型不受影响"). Any non-loopback
+        endpoint requires a current per-origin grant, even for an explicit request.
         """
-        if include_user_notes is not None:
-            return bool(include_user_notes)
-        if meeting_id in self._exclude_user_notes_ids:
+        if include_user_notes is False:
             return False
-        if bool(self._config.get("meeting.notes_choice_made", False)):
-            return bool(self._config.get("meeting.send_user_notes", True))
-        if minutes_remote_origin(self._config):
+        if meeting_id in self._exclude_user_notes_ids and include_user_notes is not True:
             return False
-        return bool(self._config.get("meeting.send_user_notes", True))
+        origin = minutes_remote_origin(self._config)
+        if not origin:
+            return True
+        return (
+            bool(self._config.get("meeting.send_user_notes", True))
+            and confirmed_remote_scope_for_origin(self._config, origin) == REMOTE_SCOPE_MINUTES_NOTES
+        )
 
     def _glossary_terms_for(self, record: MeetingRecord) -> list[str]:
         """Union of the meeting snapshot and the current custom vocabulary."""
@@ -3999,7 +4214,10 @@ class MeetingController(QObject):
         """One line for the meeting that just ended, when automatic minutes are on."""
         if not meeting_id or not self.auto_generate_enabled() or not minutes_settings_complete(self._config):
             return ""
-        if self.transcript_char_count(meeting_id) < AUTO_MIN_TRANSCRIPT_CHARS:
+        record = self._store.get_meeting(meeting_id)
+        if record is not None and bool(getattr(record, "local_only", False)) and minutes_remote_origin(self._config):
+            return "该会议已设为仅限本机处理，未向远端服务自动生成纪要。"
+        if self.transcript_char_count(meeting_id, record=record) < AUTO_MIN_TRANSCRIPT_CHARS:
             return f"文字稿不足 {AUTO_MIN_TRANSCRIPT_CHARS} 字，未自动生成纪要。"
         job = self.queued_generation(meeting_id)
         if self._generating_for == meeting_id or (job is not None and job.automatic and not job.failed):
@@ -4032,11 +4250,13 @@ class MeetingController(QObject):
         the configuration or the transcript makes it impossible."""
         if self._generating_for == meeting_id:
             return False
-        resolved_notes = self._resolve_include_notes(meeting_id, include_user_notes)
-        if resolved_notes:
-            self._exclude_user_notes_ids.discard(meeting_id)
-        else:
+        if include_user_notes is False:
             self._exclude_user_notes_ids.add(meeting_id)
+        elif include_user_notes is True:
+            self._exclude_user_notes_ids.discard(meeting_id)
+        resolved_notes = self._resolve_include_notes(meeting_id, include_user_notes)
+        # A later change may revoke permission, but must not broaden an existing job.
+        queued_notes = None if resolved_notes else False
         template_id = template_id or record_template_id(self._config, self._store.get_notes(meeting_id))
         if self._generating_for:
             # One worker, and its result is stored against the running id.
@@ -4050,8 +4270,13 @@ class MeetingController(QObject):
         if problem:
             self.generation_failed.emit(meeting_id, problem)
             return False
+        target_token = generation_target_token(self._config)
         self._store.enqueue_generation(
-            meeting_id, template_id, priority=QUEUE_PRIORITY_USER, include_notes=resolved_notes,
+            meeting_id,
+            template_id,
+            priority=QUEUE_PRIORITY_USER,
+            include_notes=queued_notes,
+            target_origin=target_token,
         )
         self._store.flush()
         if self._generating_for != meeting_id:
@@ -4072,15 +4297,26 @@ class MeetingController(QObject):
     ) -> None:
         if (not force and not self.auto_generate_enabled()) or not minutes_settings_complete(self._config):
             return
-        if self.transcript_char_count(meeting_id, record=record, segments=segments) < AUTO_MIN_TRANSCRIPT_CHARS:
+        resolved_record = record if record is not None else self._store.get_meeting(meeting_id)
+        if (
+            resolved_record is not None
+            and bool(getattr(resolved_record, "local_only", False))
+            and minutes_remote_origin(self._config)
+        ):
+            log.info("会议 %s 已设为仅限本机处理，跳过远端自动生成纪要", meeting_id[:8])
+            return
+        if self.transcript_char_count(meeting_id, record=resolved_record, segments=segments) < AUTO_MIN_TRANSCRIPT_CHARS:
             log.info("会议 %s 内容过短，不自动生成纪要", meeting_id[:8])
             return
         if force and not self.auto_generate_enabled():
             self._forced_auto_generate_ids.add(meeting_id)
         template_id = str(self._config.get("meeting.template_id", GENERAL_TEMPLATE_ID) or GENERAL_TEMPLATE_ID)
-        include_notes = self._resolve_include_notes(meeting_id, None)
         self._store.enqueue_generation(
-            meeting_id, template_id, priority=QUEUE_PRIORITY_AUTO, include_notes=include_notes,
+            meeting_id,
+            template_id,
+            priority=QUEUE_PRIORITY_AUTO,
+            include_notes=None if self._resolve_include_notes(meeting_id, None) else False,
+            target_origin=generation_target_token(self._config),
         )
         self._store.flush()
         self.generation_queued.emit(meeting_id)
@@ -4106,15 +4342,31 @@ class MeetingController(QObject):
             if job.not_before > now:
                 wake = min(wake or job.not_before, job.not_before)
                 continue
-            host = self.remote_host_needing_confirmation()
-            problem = (
-                f"文字稿与会议资料未发送：{host} 尚未确认。可在会议页点「生成纪要」确认后发送"
-                if host
-                else self._start(
+            current_target = generation_target_token(self._config)
+            if not job.target_origin and current_target != "local":
+                self._record_failure(
                     job.meeting_id,
-                    job.template_id,
-                    include_user_notes=job.include_notes,
+                    "旧版任务未记录目标服务，文字稿与会议资料未发送。请在会议页重新确认生成。",
+                    transient=False,
                 )
+                continue
+            if job.target_origin and job.target_origin != current_target:
+                target_desc = current_target if current_target and current_target != "local" else "本机模型"
+                if job.target_origin == "local":
+                    mismatch_msg = (
+                        f"文字稿与会议资料未发送：该任务按本机模型排队，当前服务已切换为 {target_desc}。"
+                        "可在会议页重新点击生成确认后发送"
+                    )
+                else:
+                    mismatch_msg = (
+                        f"文字稿与会议资料未发送：AI 服务已从 {job.target_origin} 变更为 {target_desc}。"
+                        "可在会议页重新点击生成确认后发送"
+                    )
+                self._record_failure(job.meeting_id, mismatch_msg, transient=False)
+                continue
+            problem = self._start(
+                job.meeting_id, job.template_id,
+                include_user_notes=False if job.include_notes is False else None,
             )
             if problem is None or not problem:
                 return
@@ -4160,6 +4412,14 @@ class MeetingController(QObject):
         api_url, api_key, default_model = minutes_settings(self._config)
         if not polish_settings_complete(api_url, api_key, (model_name or "").strip() or default_model):
             return "未配置纪要模型：请在 设置 → AI 服务 填写接口地址、密钥与模型"
+        if bool(getattr(record, "local_only", False)) and minutes_remote_origin(self._config):
+            return (
+                "该会议已设为「仅限本机处理」，不会发送到远端或局域网 AI 服务；"
+                "请切换本机回环模型（如 127.0.0.1），或在「更多」菜单中关闭该限制"
+            )
+        host = self.remote_host_needing_confirmation(template_id=template_id)
+        if host:
+            return f"文字稿与会议资料未发送：{host} 尚未确认。可在会议页点「生成纪要」确认后发送"
         template = get_template(template_id, self._custom_templates())
         segs = segments if segments is not None else self._store.get_segments(record.id)
         if not transcript_lines(segs, record.started_at,
@@ -4207,7 +4467,7 @@ class MeetingController(QObject):
             started_at_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(record.started_at) / 1000.0))
         except (OSError, OverflowError, ValueError):
             started_at_text = "1970-01-01 00:00"
-        use_notes = self._resolve_include_notes(meeting_id, include_user_notes)
+        use_notes = False if template.is_refinement else self._resolve_include_notes(meeting_id, include_user_notes)
         context = MeetingContext(
             title=record.title,
             started_at_text=started_at_text,

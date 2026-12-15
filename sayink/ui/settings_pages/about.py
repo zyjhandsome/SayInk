@@ -95,6 +95,8 @@ class AboutSettingsPage(SettingsPage):
     auto_update_toggled = pyqtSignal(bool)
     setting_navigation_requested = pyqtSignal(str, str)
     diagnostics_export_requested = pyqtSignal()
+    backup_export_requested = pyqtSignal()
+    backup_restore_requested = pyqtSignal()
 
     # Explicitly typed widget/control fields (eliminating 16 dynamic win._* injections)
     about_info_group: QFrame
@@ -107,6 +109,11 @@ class AboutSettingsPage(SettingsPage):
     about_runtime_wrap: QFrame
     about_runtime_lay: QVBoxLayout
     about_summary_rows: dict[str, AboutSummaryRow]
+    about_backup_title: QLabel
+    about_backup_desc: QLabel
+    about_backup_status: QLabel
+    about_backup_export_btn: QPushButton
+    about_backup_restore_btn: QPushButton
     about_diagnostics_title: QLabel
     about_diagnostics_desc: QLabel
     about_diagnostics_status: QLabel
@@ -191,6 +198,50 @@ class AboutSettingsPage(SettingsPage):
             self.about_runtime_lay.addWidget(row)
         self.add(settings_section("当前配置", self.about_runtime_wrap))
 
+        backup_group = settings_group()
+        backup_row = QWidget(backup_group)
+        backup_lay = QHBoxLayout(backup_row)
+        backup_lay.setContentsMargins(16, 12, 16, 12)
+        backup_lay.setSpacing(12)
+        backup_text = QVBoxLayout()
+        backup_text.setSpacing(4)
+        self.about_backup_title = QLabel("本机数据备份与恢复", backup_row)
+        self.about_backup_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.about_backup_desc = QLabel(
+            "备份常规配置、词汇、模板、转写历史与会议成果，含个人笔记。请妥善保管。恢复时保留本机 AI 接口与授权。",
+            backup_row,
+        )
+        self.about_backup_desc.setWordWrap(True)
+        self.about_backup_desc.setTextFormat(Qt.TextFormat.PlainText)
+        self.about_backup_status = QLabel(backup_row)
+        self.about_backup_status.setObjectName("aboutBackupStatus")
+        self.about_backup_status.setWordWrap(True)
+        self.about_backup_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.about_backup_status.hide()
+        backup_text.addWidget(self.about_backup_title)
+        backup_text.addWidget(self.about_backup_desc)
+        backup_text.addWidget(self.about_backup_status)
+        backup_lay.addLayout(backup_text, 1)
+        backup_btns = QHBoxLayout()
+        backup_btns.setContentsMargins(0, 0, 0, 0)
+        backup_btns.setSpacing(8)
+        self.about_backup_export_btn = QPushButton("导出备份", backup_row)
+        self.about_backup_export_btn.setObjectName("aboutBackupExportButton")
+        self.about_backup_export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.about_backup_export_btn.clicked.connect(self.backup_export_requested.emit)
+        self.about_backup_restore_btn = QPushButton("从备份恢复…", backup_row)
+        self.about_backup_restore_btn.setObjectName("aboutBackupRestoreButton")
+        self.about_backup_restore_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.about_backup_restore_btn.clicked.connect(self.backup_restore_requested.emit)
+        backup_btns.addWidget(self.about_backup_export_btn)
+        backup_btns.addWidget(self.about_backup_restore_btn)
+        backup_lay.addLayout(backup_btns, 0)
+        backup_group_lay = QVBoxLayout(backup_group)
+        backup_group_lay.setContentsMargins(0, 0, 0, 0)
+        backup_group_lay.setSpacing(0)
+        backup_group_lay.addWidget(backup_row)
+        self.add(settings_section("数据管理", backup_group))
+
         diag_group = settings_group()
         diag_row = QWidget(diag_group)
         diag_lay = QHBoxLayout(diag_row)
@@ -264,6 +315,8 @@ class AboutSettingsPage(SettingsPage):
                 for row in self.about_summary_rows.values()
                 if row.action_button is not None
             ),
+            self.about_backup_export_btn,
+            self.about_backup_restore_btn,
             self.about_diagnostics_btn,
             self.about_paths_toggle,
         ])
@@ -330,6 +383,24 @@ class AboutSettingsPage(SettingsPage):
         btn.setStyleSheet(settings_styles.BTN_GHOST_SM)
         btn.ensurePolished()
         btn.setFixedWidth(max(btn.fontMetrics().horizontalAdvance(t) for t in ("检查更新", "下载并安装")) + 36)
+        self.about_backup_title.setStyleSheet(
+            f"color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; font-weight: 700;"
+            " background: transparent; border: none; padding: 0;"
+        )
+        self.about_backup_desc.setStyleSheet(
+            f"color: {tok.TEXT_SEC}; font-size: {tok.TYPE_CAPTION}px; background: transparent;"
+        )
+        bkp_color = tok.RED if self.about_backup_status.property("errorState") else tok.TEXT_DIM
+        self.about_backup_status.setStyleSheet(
+            f"color: {bkp_color}; font-size: {tok.TYPE_CAPTION}px; background: transparent;"
+        )
+        for bkp_btn, label_txt in (
+            (self.about_backup_export_btn, "导出备份"),
+            (self.about_backup_restore_btn, "从备份恢复…"),
+        ):
+            bkp_btn.setStyleSheet(settings_styles.BTN_GHOST_SM)
+            bkp_btn.ensurePolished()
+            bkp_btn.setFixedWidth(bkp_btn.fontMetrics().horizontalAdvance(label_txt) + 32)
         self.about_diagnostics_title.setStyleSheet(
             f"color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; font-weight: 700;"
             " background: transparent; border: none; padding: 0;"
@@ -354,6 +425,15 @@ class AboutSettingsPage(SettingsPage):
         diag_color = tok.RED if error else tok.TEXT_DIM
         self.about_diagnostics_status.setStyleSheet(
             f"color: {diag_color}; font-size: {tok.TYPE_CAPTION}px; background: transparent;"
+        )
+
+    def set_backup_status(self, text: str, *, error: bool = False) -> None:
+        self.about_backup_status.setProperty("errorState", bool(error))
+        self.about_backup_status.setText(text)
+        self.about_backup_status.setVisible(bool(text))
+        bkp_color = tok.RED if error else tok.TEXT_DIM
+        self.about_backup_status.setStyleSheet(
+            f"color: {bkp_color}; font-size: {tok.TYPE_CAPTION}px; background: transparent;"
         )
 
     def apply_theme(self) -> None:

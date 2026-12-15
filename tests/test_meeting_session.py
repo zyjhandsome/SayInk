@@ -436,8 +436,10 @@ class TestGeneration:
         assert controller.remote_host_needing_confirmation() == "http://api.example.com"
         config.set("llm.api_url", "http://127.0.0.1:11434/v1")
         assert controller.remote_host_needing_confirmation() == ""
-        config.set("llm.api_url", "http://ollama:11434/v1")
+        config.set("llm.api_url", "http://localhost:11434/v1")
         assert controller.remote_host_needing_confirmation() == ""
+        config.set("llm.api_url", "http://ollama:11434/v1")
+        assert controller.remote_host_needing_confirmation() == "http://ollama:11434"
 
     def test_legacy_bare_confirmed_host_stays_valid_for_https_only(self, controller, config):
         config.set("meeting.confirmed_remote_hosts", ["api.example.com"])
@@ -495,11 +497,15 @@ class TestGenerationQueue:
 
     @staticmethod
     def _configure(config, *, url=LAN_URL, auto=True, template="general"):
+        from sayink.meeting_session import confirm_remote_host
+
         config.set("llm.api_url", url)
         config.set("llm.api_key", "k")
         config.set("llm.model_name", "m")
         config.set("meeting.auto_generate", auto)
         config.set("meeting.template_id", template)
+        if url == LAN_URL:
+            confirm_remote_host(config, url)
 
     @staticmethod
     def _ended(controller, history, title, text=LONG_TEXT):
@@ -521,7 +527,11 @@ class TestGenerationQueue:
     def _enqueue_auto(controller, record, template="general"):
         from sayink.meeting_store import QUEUE_PRIORITY_AUTO
 
-        controller.store.enqueue_generation(record.id, template, priority=QUEUE_PRIORITY_AUTO)
+        from sayink.meeting_session import generation_target_token
+
+        controller.store.enqueue_generation(
+            record.id, template, priority=QUEUE_PRIORITY_AUTO, target_origin=generation_target_token(controller._config),
+        )
         controller.store.flush()
 
     def test_meeting_end_queues_default_template_and_starts_it(self, controller, config, history, calls):

@@ -30,6 +30,7 @@ MAX_SETTINGS_LEGACY_ATTRS = 118  # -> target 0 in Phase 2
 STRICT_TYPED_PATHS = (
     SAYINK_DIR / "contracts.py",
     SAYINK_DIR / "asr_correction.py",
+    SAYINK_DIR / "asr_repetition.py",
     SAYINK_DIR / "docx_io.py",
     SAYINK_DIR / "recognition_settings.py",
     SAYINK_DIR / "reload_coordinator.py",

@@ -12,20 +12,23 @@ from typing import Callable
 
 from PyQt6.QtCore import QEvent, QObject, Qt, QThread, QTimer
 from PyQt6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
 from sayink.config import DEFAULT_HOTKEY, format_hotkey
 from sayink.speech_recognizer import DEFAULT_MODEL_ID, get_model_info, is_asr_model
-from sayink.ui.prompts import style_message_box
+from sayink.ui.prompts import retire_modal_dialog, style_message_box
 from sayink.ui.settings_components import CompactPickCard, ThemedCheckBox
 from sayink.ui.theme import sync_window_dark_titlebar
 
@@ -318,9 +321,13 @@ class OnboardingController(QObject):
             download_btn = box.addButton("去下载模型", QMessageBox.ButtonRole.ActionRole)
         ok_btn = box.addButton("知道了", QMessageBox.ButtonRole.AcceptRole)
         style_message_box(box, primary=download_btn or ok_btn)
-        box.exec()
+        try:
+            box.exec()
+            clicked = box.clickedButton()
+        finally:
+            retire_modal_dialog(box)
         self._config.set("first_run_welcome_seen", True)
-        if download_btn is not None and box.clickedButton() is download_btn:
+        if download_btn is not None and clicked is download_btn:
             self._show_main_window("engine")
         # Sequence: history onboarding only after welcome is dismissed.
         if not self._config.get("history.onboarded", False):
@@ -345,8 +352,11 @@ class OnboardingController(QObject):
         box.addButton("暂不开启", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(enable_btn)
         style_message_box(box, primary=enable_btn)
-        box.exec()
-        return box.clickedButton() == enable_btn
+        try:
+            box.exec()
+            return box.clickedButton() == enable_btn
+        finally:
+            retire_modal_dialog(box)
 
     # ── Missing-model setup ────────────────────────────
 
@@ -713,18 +723,34 @@ class OnboardingController(QObject):
             self._resume_global_hotkey()
             dialog.trial_result.setText("识别正忙。请稍后再试说一句。")
             return
-        from sayink.speech_recognizer import TranscribeWorker
+        from sayink.speech_recognizer import (
+            TranscribeWorker,
+            get_model_info,
+            slice_window_for_loader,
+        )
 
-        worker = TranscribeWorker(engine, audio, retry_empty=True, parent=self)
-        worker.native_lock = getattr(speech, "_decode_lock", None)
-        worker.result_ready.connect(self.submit_trial)
-        worker.error.connect(self._on_setup_trial_error)
-        worker.finished.connect(lambda w=worker: self._on_trial_worker_finished(w))
-        self._trial_worker = worker
-        dialog.trial_btn.setText("正在识别…")
-        dialog.trial_btn.setEnabled(False)
-        dialog.trial_result.setText("正在识别试说语音…")
-        worker.start()
+        try:
+            worker = TranscribeWorker(engine, audio, retry_empty=True, parent=self)
+            loaded_id = str(getattr(speech, "current_model_id", "") or "")
+            info = get_model_info(loaded_id) if loaded_id else None
+            window = slice_window_for_loader(info.get("loader", "") if info else "")
+            if window is not None and hasattr(worker, "_max_slice_sec"):
+                worker._max_slice_sec, worker._overlap_sec = window
+            if hasattr(worker, "quiet_speech"):
+                worker.quiet_speech = getattr(speech, "quiet_speech", None)
+            worker.native_lock = getattr(speech, "_decode_lock", None)
+            worker.result_ready.connect(self.submit_trial)
+            worker.error.connect(self._on_setup_trial_error)
+            worker.finished.connect(lambda w=worker: self._on_trial_worker_finished(w))
+            self._trial_worker = worker
+            dialog.trial_btn.setText("正在识别…")
+            dialog.trial_btn.setEnabled(False)
+            dialog.trial_result.setText("正在识别试说语音…")
+            worker.start()
+        except Exception as exc:
+            self._trial_worker = None
+            log.exception("首次引导试说识别启动失败")
+            self._on_setup_trial_error(str(exc))
 
     def _on_setup_trial_error(self, message: str) -> None:
         self._resume_global_hotkey()
@@ -896,15 +922,29 @@ class _SetupDialog(QDialog):
         self.setModal(True)
         if parent is None:
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(440)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 20)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 20, 18, 18)
+        outer.setSpacing(12)
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setObjectName("setupScrollArea")
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_body = QWidget(self._scroll)
+        self._scroll_body.setObjectName("setupScrollBody")
+        layout = QVBoxLayout(self._scroll_body)
+        layout.setContentsMargins(0, 0, 6, 4)
         layout.setSpacing(12)
+        self._scroll.setWidget(self._scroll_body)
+        outer.addWidget(self._scroll, 1)
+
         intro = QLabel(
             "本机还没有语音模型。完成模型下载后即可开始语音输入；"
             "也可以在这里测试麦克风并试说一句（试说文字只留在本页）。",
-            self,
+            self._scroll_body,
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -912,7 +952,7 @@ class _SetupDialog(QDialog):
         configured_id = controller._config.get("stt.model_id", "") or DEFAULT_MODEL_ID
         options, selected_id = _onboarding_model_options(configured_id)
         self._selected_model_id = selected_id
-        self.download_step = QLabel("", self)
+        self.download_step = QLabel("", self._scroll_body)
         self.download_step.setWordWrap(True)
         layout.addWidget(self.download_step)
 
@@ -924,9 +964,9 @@ class _SetupDialog(QDialog):
         choice_lay.setContentsMargins(0, 0, 0, 0)
         choice_lay.setSpacing(8)
         for mid, title, subtitle in options:
-            radio = QRadioButton(self)
+            radio = QRadioButton(self._scroll_body)
             radio.setChecked(mid == selected_id)
-            card = CompactPickCard(title, subtitle, radio, parent=self)
+            card = CompactPickCard(title, subtitle, radio, parent=self._scroll_body)
             card.setObjectName(f"setupModelChoice_{mid}")
             self.model_choice_group.addButton(radio)
             radio.toggled.connect(
@@ -940,14 +980,14 @@ class _SetupDialog(QDialog):
 
         dl_row = QHBoxLayout()
         dl_row.setSpacing(8)
-        self.download_btn = QPushButton("下载模型")
+        self.download_btn = QPushButton("下载模型", self._scroll_body)
         self.download_btn.setAccessibleName("下载模型")
         self.download_btn.setDefault(True)
         self.download_btn.setAutoDefault(True)
         self.download_btn.clicked.connect(controller._start_inline_model_download)
         dl_row.addWidget(self.download_btn, 1)
 
-        self.cancel_download_btn = QPushButton("取消下载")
+        self.cancel_download_btn = QPushButton("取消下载", self._scroll_body)
         self.cancel_download_btn.setAccessibleName("取消下载")
         self.cancel_download_btn.setVisible(False)
         self.cancel_download_btn.setEnabled(False)
@@ -955,39 +995,39 @@ class _SetupDialog(QDialog):
         dl_row.addWidget(self.cancel_download_btn)
         layout.addLayout(dl_row)
 
-        self.download_status = QLabel("")
+        self.download_status = QLabel("", self._scroll_body)
         self.download_status.setObjectName("setupDownloadStatus")
         self.download_status.setAccessibleName("模型下载状态")
         self.download_status.setWordWrap(True)
         self.download_status.setVisible(False)
         layout.addWidget(self.download_status)
 
-        self.engine_btn = QPushButton("在引擎页查看其他模型")
+        self.engine_btn = QPushButton("在引擎页查看其他模型", self._scroll_body)
         self.engine_btn.setAccessibleName("在引擎页查看其他模型")
         self.engine_btn.clicked.connect(controller._open_engine_from_setup)
         layout.addWidget(self.engine_btn)
 
-        mic_step = QLabel("2. 测试麦克风（可选）")
+        mic_step = QLabel("2. 测试麦克风（可选）", self._scroll_body)
         layout.addWidget(mic_step)
-        self.mic_btn = QPushButton("测试麦克风")
+        self.mic_btn = QPushButton("测试麦克风", self._scroll_body)
         self.mic_btn.setAccessibleName("测试麦克风")
         self.mic_btn.setEnabled(True)
         self.mic_btn.clicked.connect(controller._start_setup_mic_test)
         layout.addWidget(self.mic_btn)
-        self.mic_status = QLabel("可以先测试麦克风，不必等模型下载完。")
+        self.mic_status = QLabel("可以先测试麦克风，不必等模型下载完。", self._scroll_body)
         self.mic_status.setObjectName("setupMicStatus")
         self.mic_status.setAccessibleName("麦克风测试状态")
         self.mic_status.setWordWrap(True)
         layout.addWidget(self.mic_status)
 
-        trial_step = QLabel("3. 试说一句（可选）")
+        trial_step = QLabel("3. 试说一句（可选）", self._scroll_body)
         layout.addWidget(trial_step)
-        self.trial_btn = QPushButton("试说一句")
+        self.trial_btn = QPushButton("试说一句", self._scroll_body)
         self.trial_btn.setAccessibleName("试说一句")
         self.trial_btn.setEnabled(False)
         self.trial_btn.clicked.connect(controller._on_trial_btn_clicked)
         layout.addWidget(self.trial_btn)
-        self.trial_result = QLabel("试说结果会留在这里。")
+        self.trial_result = QLabel("试说结果会留在这里。", self._scroll_body)
         self.trial_result.setObjectName("setupTrial")
         self.trial_result.setAccessibleName("试说结果")
         self.trial_result.setWordWrap(True)
@@ -997,14 +1037,15 @@ class _SetupDialog(QDialog):
         hotkey_label = format_hotkey(controller._config.get("hotkey", DEFAULT_HOTKEY))
         self.usage_hint = QLabel(
             f"使用提示：先把光标放到要输入文字的位置，按住 {hotkey_label} 说话、松开上屏；"
-            "点击托盘图标可打开主窗口。"
+            "点击托盘图标可打开主窗口。",
+            self._scroll_body,
         )
         self.usage_hint.setObjectName("setupUsageHint")
         self.usage_hint.setWordWrap(True)
         layout.addWidget(self.usage_hint)
 
         self.history_checkbox = ThemedCheckBox(
-            "在本机保存转写历史（仅存本地，可随时在设置中关闭）", self
+            "在本机保存转写历史（仅存本地，可随时在设置中关闭）", self._scroll_body
         )
         self.history_checkbox.setObjectName("setupHistoryCheckbox")
         self.history_checkbox.setChecked(bool(controller._config.get("history.enabled", True)))
@@ -1013,18 +1054,19 @@ class _SetupDialog(QDialog):
 
         layout.addStretch(1)
         footer_row = QHBoxLayout()
+        footer_row.setContentsMargins(0, 0, 6, 0)
         footer_row.setSpacing(8)
-        self.close_btn = QPushButton("稍后继续")
+        self.close_btn = QPushButton("稍后继续", self)
         self.close_btn.setAccessibleName("稍后继续")
         self.close_btn.clicked.connect(self.reject)
         footer_row.addWidget(self.close_btn)
 
-        self.finish_btn = QPushButton("完成并开始使用")
+        self.finish_btn = QPushButton("完成并开始使用", self)
         self.finish_btn.setAccessibleName("完成并开始使用")
         self.finish_btn.setEnabled(bool(controller._model_installed()))
         self.finish_btn.clicked.connect(self.accept)
         footer_row.addWidget(self.finish_btn, 1)
-        layout.addLayout(footer_row)
+        outer.addLayout(footer_row)
 
         for btn in (
             self.download_btn,
@@ -1038,7 +1080,42 @@ class _SetupDialog(QDialog):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self.apply_theme_styles()
+        self._fit_to_screen()
         self.download_btn.setFocus()
+
+    def _fit_to_screen(self) -> None:
+        target_w = 500
+        body_lay = self._scroll_body.layout()
+        inner_w = max(360, target_w - 54)
+        body_h = (
+            body_lay.totalHeightForWidth(inner_w)
+            if body_lay is not None and body_lay.hasHeightForWidth()
+            else self._scroll_body.sizeHint().height()
+        )
+        footer_h = max(self.close_btn.sizeHint().height(), self.finish_btn.sizeHint().height(), 38)
+        ideal_h = max(540, body_h + footer_h + 120)
+        parent = self.parentWidget()
+        screen = (
+            self.screen()
+            or (parent.screen() if parent is not None else None)
+            or QApplication.primaryScreen()
+        )
+        if screen is None:
+            self.resize(target_w, ideal_h)
+            return
+        avail = screen.availableGeometry()
+        if avail.isEmpty():
+            self.resize(target_w, ideal_h)
+            return
+        max_w = max(380, avail.width() - 32)
+        max_h = max(380, avail.height() - 48)
+        self.setMinimumSize(min(440, max_w), min(420, max_h))
+        self.setMaximumSize(max_w, max_h)
+        self.resize(min(target_w, max_w), min(ideal_h, max_h))
+
+    def showEvent(self, event) -> None:
+        self._fit_to_screen()
+        super().showEvent(event)
 
     @property
     def selected_model_id(self) -> str:
@@ -1083,8 +1160,10 @@ class _SetupDialog(QDialog):
                 ss.WINDOW_CSS
                 + f"""
                 QDialog#setupDialog {{ background: {tok.SURFACE}; color: {tok.TEXT}; }}
+                QWidget#setupScrollBody {{ background: transparent; }}
                 QLabel {{ background: transparent; color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; }}
-                QLabel#setupDownloadStatus, QLabel#setupMicStatus, QLabel#setupTrial, QLabel#setupUsageHint {{
+                QLabel#setupUsageHint {{ color: {tok.TEXT_SEC}; }}
+                QLabel#setupDownloadStatus, QLabel#setupMicStatus, QLabel#setupTrial {{
                     color: {tok.TEXT_DIM};
                 }}
                 """

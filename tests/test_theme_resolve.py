@@ -63,9 +63,9 @@ class TestTokensFor:
         from sayink.ui import design_tokens as dt
 
         dt.activate("dark")
-        assert dt.BG == dt.tokens_for("dark")["BG"]
+        assert dt.tokens_for("dark")["BG"] == dt.BG
         dt.activate("light")
-        assert dt.BG == dt.tokens_for("light")["BG"]
+        assert dt.tokens_for("light")["BG"] == dt.BG
 
 
 class TestSettingsAppearanceEntry:

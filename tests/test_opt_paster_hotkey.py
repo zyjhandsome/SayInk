@@ -593,7 +593,7 @@ class TestWin32ClipboardExclusionAndCustomFormats:
         monkeypatch.setattr(tp_mod.sys, "platform", "win32")
         monkeypatch.setattr(tp_mod.time, "sleep", lambda _s: None)
 
-        fake_c, fake_u32, fake_k32, state = _make_fake_win32_clipboard(
+        fake_c, fake_u32, fake_k32, _state = _make_fake_win32_clipboard(
             {
                 2: ("", b"UNSAFE_CF_BITMAP"),
                 3: ("", b"UNSAFE_CF_METAFILEPICT"),

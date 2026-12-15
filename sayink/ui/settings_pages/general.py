@@ -54,6 +54,7 @@ from sayink.ui.settings_components import (
     ThemeModeSegment,
     ToggleOptionRow,
     TriggerModePicker,
+    _ControlRowLayout,
     chain_tab_order,
     device_selection_link,
     footnote,
@@ -302,8 +303,10 @@ class GeneralSettingsPage(SettingsPage):
     glossary_clear_requested = pyqtSignal()
     vad_download_requested = pyqtSignal()
     meeting_setting_changed = pyqtSignal()
+    meeting_audio_retention_changed = pyqtSignal()
     meeting_start_card_reset_requested = pyqtSignal()
     audio_recovery_requested = pyqtSignal()
+    clear_meeting_audio_requested = pyqtSignal()
     llm_proxy_changed = pyqtSignal(int)
     llm_proxy_suffix_changed = pyqtSignal(str)
     theme_mode_changed = pyqtSignal(int)
@@ -383,7 +386,10 @@ class GeneralSettingsPage(SettingsPage):
     llm_proxy_suffix_edit: QLineEdit
     listen_bar_autohide_row: ToggleOptionRow
     meeting_save_audio_row: ToggleOptionRow
+    meeting_audio_retention_combo: ElidedComboBox
     recovery_btn: QPushButton
+    clear_meeting_audio_btn: QPushButton
+    meeting_audio_cleanup_hint: QLabel
     meeting_language_combo: ElidedComboBox
     meeting_glossary_edit: GlossaryPlainTextEdit
     glossary_count_label: QLabel
@@ -468,7 +474,9 @@ class GeneralSettingsPage(SettingsPage):
             self.meeting_source_combo,
             self.meeting_model_combo,
             self.meeting_save_audio_row,
+            self.meeting_audio_retention_combo,
             self.recovery_btn,
+            self.clear_meeting_audio_btn,
             self.meeting_start_card_row,
             self.meeting_start_card_reset_btn,
             self.llm_proxy_combo,
@@ -842,7 +850,8 @@ class GeneralSettingsPage(SettingsPage):
         self.theme_combo = ThemeModeSegment()
         self.theme_combo.currentIndexChanged.connect(self.theme_mode_changed.emit)
         row = QWidget()
-        row_lay = QHBoxLayout(row)
+        row.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        row_lay = _ControlRowLayout(row)
         row_lay.setContentsMargins(16, 10, 16, 10)
         row_lay.setSpacing(12)
         text = QWidget()
@@ -856,6 +865,7 @@ class GeneralSettingsPage(SettingsPage):
         )
         self.theme_desc_label = QLabel("选择浅色、暗色，或跟随 Windows 外观")
         self.theme_desc_label.setProperty("viRole", "rowSubtitle")
+        self.theme_desc_label.setWordWrap(True)
         self.theme_desc_label.setStyleSheet(
             f"color: {tok.TEXT_DIM}; font-size: {tok.TYPE_FOOTNOTE}px;"
             f" background: transparent;"
@@ -1100,18 +1110,50 @@ class GeneralSettingsPage(SettingsPage):
         lay.addWidget(group_divider())
         self.meeting_save_audio_row = ToggleOptionRow(
             "保存会议录音",
-            "结束后可点文字回放。只存在本机。",
+            "结束后可点文字回放，只存在本机；可设置自动清理期限或仅清理录音。",
         )
         self.meeting_save_audio_row.toggled.connect(
             lambda _checked=False: self.meeting_setting_changed.emit()
         )
         lay.addWidget(self.meeting_save_audio_row)
+        self.meeting_audio_retention_combo = ElidedComboBox()
+        self.meeting_audio_retention_combo.setAccessibleName("会议录音保留期限")
+        self.meeting_audio_retention_combo.addItem("长期保留（随会议删除）", 0)
+        self.meeting_audio_retention_combo.addItem("7 天后自动清理录音", 7)
+        self.meeting_audio_retention_combo.addItem("30 天后自动清理录音", 30)
+        self.meeting_audio_retention_combo.addItem("90 天后自动清理录音", 90)
+        self.meeting_audio_retention_combo.currentIndexChanged.connect(
+            lambda _idx=0: self.meeting_audio_retention_changed.emit()
+        )
+        lay.addWidget(
+            labeled_row(
+                "录音保留期限",
+                self.meeting_audio_retention_combo,
+                "仅清理已结束会议的本机录音缓存，文字稿、笔记与纪要始终保留",
+            )
+        )
         self.recovery_btn = _ghost_button(
             "查看 / 恢复未完成录音",
             self.audio_recovery_requested.emit,
             tooltip="查看异常中断的会议录音缓存，支持导出 WAV 或重新识别文字",
         )
-        lay.addWidget(inline_action_row(self.recovery_btn))
+        self.clear_meeting_audio_btn = _ghost_button(
+            "清理已保存录音…",
+            self.clear_meeting_audio_requested.emit,
+            tooltip="仅清理已结束会议的本机录音缓存，保留全部文字稿、笔记与纪要，不删除外部导入文件",
+        )
+        audio_actions_wrap = QWidget()
+        audio_actions_lay = QHBoxLayout(audio_actions_wrap)
+        audio_actions_lay.setContentsMargins(0, 0, 0, 0)
+        audio_actions_lay.setSpacing(8)
+        audio_actions_lay.addWidget(self.recovery_btn)
+        audio_actions_lay.addWidget(self.clear_meeting_audio_btn)
+        audio_actions_lay.addStretch(1)
+        lay.addWidget(inline_action_row(audio_actions_wrap))
+        self.meeting_audio_cleanup_hint = footnote("")
+        self.meeting_audio_cleanup_hint.setProperty("viRole", "importantHint")
+        self.meeting_audio_cleanup_hint.hide()
+        lay.addWidget(inline_action_row(self.meeting_audio_cleanup_hint, margins=(16, 0, 16, 10)))
         lay.addWidget(group_divider())
         self.meeting_start_card_row = ToggleOptionRow(
             "开始前显示会议信息卡", "填写标题、参会人与议程；关闭后从托盘直接开始",
@@ -1167,13 +1209,16 @@ class GeneralSettingsPage(SettingsPage):
         self.hotkey_conflict_label.show()
 
     def apply_theme(self) -> None:
-        self.hotkey_hint.setStyleSheet(
+        from sayink.ui.settings_components import _set_css
+
+        _set_css(
+            self.hotkey_hint,
             f"color: {tok.TEXT_SEC}; font-size: {tok.TYPE_FOOTNOTE}px;"
-            f" background: transparent; padding: 0 16px 12px 16px;"
+            f" background: transparent; padding: 0 16px 12px 16px;",
         )
         self.paint_hotkey_conflict_label()
         for button in self.general_section_jumps:
-            button.setStyleSheet(settings_styles.BTN_GHOST_SM)
+            _set_css(button, settings_styles.BTN_GHOST_SM)
         for btn in (
             self.extra_hotkeys_btn,
             self.advanced_audio_btn,
@@ -1187,8 +1232,8 @@ class GeneralSettingsPage(SettingsPage):
             f"QProgressBar {{ border: none; background: {tok.SURFACE_PEARL}; border-radius: 3px; }}"
             f"QProgressBar::chunk {{ background: {tok.ACCENT}; border-radius: 3px; }}"
         )
-        self.mic_level_bar.setStyleSheet(meter_css)
-        self.system_level_bar.setStyleSheet(meter_css)
+        _set_css(self.mic_level_bar, meter_css)
+        _set_css(self.system_level_bar, meter_css)
 
     def selected_input_source(self) -> str:
         if self.src_sys_rb.isChecked():
@@ -1675,6 +1720,12 @@ class GeneralSettingsPage(SettingsPage):
         set_combo_by_data(self.meeting_language_combo, config.get("stt.language", "auto"))
         self.meeting_start_card_row.setChecked(bool(config.get("meeting.show_start_card", True)))
         self.meeting_save_audio_row.setChecked(bool(config.get("meeting.save_audio", True)))
+        from sayink.audio_recovery import normalize_meeting_audio_retention_days
+
+        ret_days = normalize_meeting_audio_retention_days(config.get("meeting.audio_retention_days", 0))
+        if self.meeting_audio_retention_combo.findData(ret_days) < 0:
+            self.meeting_audio_retention_combo.addItem(f"{ret_days} 天后自动清理录音", ret_days)
+        set_combo_by_data(self.meeting_audio_retention_combo, ret_days)
 
         glossary = config.get("stt.glossary", []) or []
         lines = (format_glossary_line(g) for g in glossary)

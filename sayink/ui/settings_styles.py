@@ -360,10 +360,10 @@ def build_btn_ghost() -> str:
     return f"""
     QPushButton {{
         background: {t.SURFACE_PEARL}; color: {t.TEXT}; border: 1px solid {t.HAIRLINE};
-        border-radius: {t.RADIUS_MD}px; padding: 10px 22px; font-size: {t.TYPE_BODY}px;
+        border-radius: {t.RADIUS_MD}px; padding: 9px 18px; font-size: {t.TYPE_BODY_SM}px;
     }}
     QPushButton:hover {{ background: {t.SURFACE}; color: {t.TEXT}; border-color: {t.CONTROL_BORDER}; }}
-    QPushButton:focus {{ outline: none; border: 2px solid {t.ACCENT_FOCUS}; padding: 9px 21px; }}
+    QPushButton:focus {{ outline: none; border: 2px solid {t.ACCENT_FOCUS}; padding: 8px 17px; }}
     QPushButton:disabled {{ background: {t.SURFACE_PEARL}; color: {t.TEXT_DIM}; border: 1px solid {t.HAIRLINE}; font-weight: 400; }}
 """
 
