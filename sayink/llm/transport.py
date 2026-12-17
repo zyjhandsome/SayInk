@@ -557,8 +557,8 @@ def _async_payload(
     max_tokens: int,
     caps: dict[str, Any],
     thinking_mode: str | None,
-) -> tuple[dict[str, Any], str]:
-    """Request body from learned endpoint capabilities, plus the thinking state for logs."""
+) -> dict[str, Any]:
+    """Request body from learned endpoint capabilities."""
     payload: dict[str, Any] = {
         "model": norm_model,
         "messages": messages,
@@ -576,7 +576,7 @@ def _async_payload(
         payload.update(thinking_extra)
         if thinking_mode == "force_disabled":
             caps["thinking_optional"] = True
-    return payload, ("off" if thinking_extra else "default")
+    return payload
 
 
 async def async_completion(
@@ -604,7 +604,7 @@ async def async_completion(
     """Asynchronous streaming Chat Completion with adaptive flag downgrade and bounded deadline."""
     caps = capabilities if capabilities is not None else {}
     norm_model = normalize_model_name(model_name)
-    payload, thinking_state = _async_payload(api_url, norm_model, messages, max_tokens, caps, thinking_mode)
+    payload = _async_payload(api_url, norm_model, messages, max_tokens, caps, thinking_mode)
     tag = f" task={task_tag}" if task_tag else ""
     url = chat_completions_url(api_url)
     headers = request_headers(api_key)
@@ -639,7 +639,7 @@ async def async_completion(
                         response.status_code,
                         response.headers.get("x-request-id", "")[:100],
                         max_tokens,
-                        thinking_state,
+                        "off" if "thinking" in payload else "default",
                         tag,
                     )
                     if response.status_code >= 400:

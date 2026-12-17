@@ -324,7 +324,7 @@ def test_endpoint_probe_accepts_reasoning_only_with_advisory_on_both_paths(monke
 
 
 @pytest.mark.parametrize("err_msg", ["unknown field: thinking", "invalid request"])
-def test_force_disabled_thinking_targets_custom_endpoints_and_falls_back_on_400(err_msg):
+def test_force_disabled_thinking_targets_custom_endpoints_and_falls_back_on_400(err_msg, caplog):
     payloads, caps = [], {}
 
     def handler(request):
@@ -334,9 +334,12 @@ def test_force_disabled_thinking_targets_custom_endpoints_and_falls_back_on_400(
             return httpx.Response(400, json={"error": {"message": err_msg}})
         return _streaming(_sse(_delta("ok"), _delta(finish="stop")))
 
-    assert _run(handler, capabilities=caps, thinking_mode="force_disabled") == "ok"
+    with caplog.at_level(logging.INFO, logger="SayInk"):
+        assert _run(handler, capabilities=caps, thinking_mode="force_disabled") == "ok"
     assert payloads[0]["thinking"] == {"type": "disabled"}
     assert "thinking" not in payloads[-1]
+    assert "thinking=off" in caplog.text
+    assert "status=200 request_id= max_tokens=4096 thinking=default" in caplog.text
     assert caps["thinking"] is False
     # Subsequent requests remember the fallback without sending thinking again.
     count_before = len(payloads)

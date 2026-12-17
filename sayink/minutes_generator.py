@@ -62,12 +62,15 @@ from sayink.llm_transport import (
 from sayink.minutes_validation import validate_markdown, validate_minutes
 from sayink.transcript_refiner import (
     REFINE_SYSTEM_PROMPT,
+    RefinementEmptyError,
     RefinementReadabilityError,
     RefinementValidationError,
     refinement_chunks,
     refinement_retry_reason,
     refinement_user_prompt,
     render_refinement,
+    repair_refinement_readability,
+    restore_blank_paragraphs,
     split_refinement_units,
     validate_refinement,
 )
@@ -78,6 +81,8 @@ REQUEST_TIMEOUT_SEC = 120.0
 MAX_OUTPUT_TOKENS = 4096
 # Minutes requests are long; give a gateway a full second before the one retry.
 _RETRY_DELAY_SEC = 1.0
+# Allow two smaller probes: a third consecutive reasoning-only cut is not a usable edit.
+_MAX_REASONING_ONLY_CUTS = 3
 
 
 @dataclass
@@ -259,6 +264,7 @@ class MinutesWorker(QThread):
         self._requests_sent = 0
         self._steps_reused = 0
         self._merge_fallbacks = 0
+        self._refine_reasoning_cuts = 0
         # Upper bound, in estimated tokens, for the partials of one merge request.
         # Starts from the output budget and shrinks whenever a merge is cut off.
         self._merge_cap = max(1024, int(getattr(request, "max_output_tokens", MAX_OUTPUT_TOKENS)) * 2)
@@ -398,6 +404,43 @@ class MinutesWorker(QThread):
             retry_reason=retry_reason, anonymous_speakers=not self._req.speakers_distinguished,
         )
 
+    def _reasoning_hint(self) -> str:
+        if self._req.disable_thinking:
+            return "请在服务端关闭思考模式，或调高「单次输出上限」"
+        return "请在 AI 服务的「高级预算与思考设置」中开启「尝试关闭模型思考模式」，或调高「单次输出上限」"
+
+    def _note_refine_cut(self, label: str, exc: LLMTruncatedError) -> None:
+        if not exc.reasoning_only:
+            self._refine_reasoning_cuts = 0
+            return
+        self._refine_reasoning_cuts += 1
+        log.warning(
+            "原文精整仅思考后截断 task=%s stage=%s consecutive=%d max_tokens=%d",
+            self.task_id, self._stage, self._refine_reasoning_cuts, self._req.max_output_tokens,
+        )
+        if self._refine_reasoning_cuts >= _MAX_REASONING_ONLY_CUTS:
+            raise RefinementValidationError(
+                f"{label}连续{self._refine_reasoning_cuts}次只返回思考内容，未生成正文。本次结果未保存。"
+                + self._reasoning_hint()
+            ) from exc
+
+    def _validate_refine_reply(self, parsed, units, next_unit, *, rechecked: bool):
+        try:
+            return validate_refinement(parsed, units, next_unit=next_unit)
+        except RefinementReadabilityError as exc:
+            # Only the category is public. The correction hint also contains transcript excerpts.
+            log.warning(
+                "原文精整可读性检查 task=%s stage=%s rechecked=%s affected=%d reason=%s",
+                self.task_id, self._stage, rechecked, len(exc.affected_ids), exc,
+            )
+            if not rechecked:
+                raise
+            paragraphs = repair_refinement_readability(parsed, units, exc, next_unit=next_unit)
+            self.progress.emit(self._stage + " · 已在本地修正并重新核对")
+            log.info("原文精整本地修正通过 task=%s affected=%d restored=%d",
+                     self.task_id, len(exc.affected_ids), len(exc.restore_ids))
+            return paragraphs
+
     async def _refine(self, client, httpx) -> tuple[dict, bool]:
         req = self._req
         spoken = [line for line in req.lines if getattr(line, "route", "") != "asr_gap"]
@@ -436,23 +479,40 @@ class MinutesWorker(QThread):
             try:
                 prompt = self._refine_prompt(chunks, index, retry_reason=reason)
                 raw = await self._chat(client, httpx, REFINE_SYSTEM_PROMPT, prompt)
+                self._refine_reasoning_cuts = 0
                 parsed = extract_json(raw)
+                restored = 0
+                if attempt:
+                    parsed, restored = restore_blank_paragraphs(parsed, units)
                 next_unit = chunks[index + 1][0] if index + 1 < len(chunks) else None
-                paragraphs = validate_refinement(parsed, units, next_unit=next_unit)
-                self._remember(REFINE_SYSTEM_PROMPT, base_prompt, raw)
+                paragraphs = self._validate_refine_reply(parsed, units, next_unit, rechecked=bool(attempt))
+                if restored:
+                    self.progress.emit(self._stage + f" · {restored} 条发言保留原话")
+                    log.info("原文精整空段保留原话 task=%s units=%d", self.task_id, restored)
+                # Checkpoint the validated paragraphs, including any local repairs.
+                checked = json.dumps({"paragraphs": paragraphs}, ensure_ascii=False)
+                self._remember(REFINE_SYSTEM_PROMPT, base_prompt, checked)
                 return paragraphs
             except (LLMTruncatedError, LLMContextError) as exc:
-                if isinstance(exc, LLMTruncatedError) and split_refinement_units(units) is None and not attempt:
-                    reason = str(exc)
-                    continue
+                if isinstance(exc, LLMTruncatedError):
+                    self._note_refine_cut(label, exc)
+                    if split_refinement_units(units) is None and not attempt:
+                        reason = str(exc)
+                        continue
                 return await self._refine_split(client, httpx, chunks, index, label, progress_label,
                                                 depth, split_prompt, cause=exc)
             except RefinementValidationError as exc:
                 if not attempt:
-                    reason = refinement_retry_reason(exc.retry_hint, parsed)
+                    # An excerpt drops blank paragraphs and their ids, reinforcing the omission.
+                    reason = (exc.retry_hint if isinstance(exc, RefinementEmptyError)
+                              else refinement_retry_reason(exc.retry_hint, parsed))
                     continue
+                if isinstance(exc, RefinementEmptyError):
+                    raise RefinementEmptyError(
+                        f"{label}重新核对后仍缺少正文。本次结果未保存，请检查模型输出或更换模型"
+                    ) from exc
                 if isinstance(exc, RefinementReadabilityError):
-                    raise RefinementReadabilityError(f"{label}重新整理后仍未理顺。本次结果未保存") from exc
+                    raise RefinementReadabilityError(f"{label}重新整理后仍未理顺（{exc}）。本次结果未保存") from exc
                 if depth < 8 and split_refinement_units(units) is not None:
                     return await self._refine_split(client, httpx, chunks, index, label, progress_label,
                                                    depth, split_prompt, cause=exc)
@@ -473,7 +533,7 @@ class MinutesWorker(QThread):
             if isinstance(cause, LLMTruncatedError) and cause.reasoning_only:
                 raise RefinementValidationError(
                     f"{label}已缩小至最小处理片段，模型仍只输出思考过程、没有正文。本次结果未保存"
-                    f"{resume_note}；请换用非推理模型，或在模型服务端关闭思考模式后再试"
+                    f"{resume_note}。{self._reasoning_hint()}"
                 ) from cause
             raise RefinementValidationError(
                 f"{label}已缩小至最小处理片段，模型仍未完整输出。本次结果未保存"
@@ -481,14 +541,22 @@ class MinutesWorker(QThread):
             ) from cause
         self._split_occurred = True
         detail = "未通过核对" if isinstance(cause, RefinementValidationError) else "输出空间不足"
+        reasoning_only = isinstance(cause, LLMTruncatedError) and cause.reasoning_only
+        if reasoning_only:
+            detail = "模型只返回思考内容，未生成正文"
         self.progress.emit("正在整理原文… " + progress_label + f" · {detail}，自动拆小继续…")
-        self._remember(REFINE_SYSTEM_PROMPT, split_prompt, '{"split":true}')
+        # Without a usable child, a reasoning-only cut is no evidence that the input is too long.
+        if not reasoning_only:
+            self._remember(REFINE_SYSTEM_PROMPT, split_prompt, '{"split":true}')
         children = list(chunks[:index]) + list(parts) + list(chunks[index + 1:])
         paragraphs = []
         for child in range(2):
+            child_label = progress_label + (" · 子段 " if depth == 0 else ".") + str(child + 1)
             paragraphs.extend(await self._refine_group(
-                client, httpx, children, index + child, label, progress_label + f" · 子段 {child + 1}/2", depth + 1,
+                client, httpx, children, index + child, label, child_label, depth + 1,
             ))
+            if reasoning_only and child == 0:
+                self._remember(REFINE_SYSTEM_PROMPT, split_prompt, '{"split":true}')
         if len(units) == 1:
             # Temporary child ids never leak into the saved source coverage.
             paragraphs = [{"source_ids": [units[0].source_id],

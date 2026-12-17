@@ -41,7 +41,7 @@ from sayink.minutes_render import (
 )
 from sayink.transcript_refiner import (
     REFINE_SYSTEM_PROMPT, RefinementReadabilityError, RefinementValidationError, RefinementUnit, _CLAUSE_RESTART,
-    refinement_chunks, refinement_user_prompt, render_refinement, validate_refinement,
+    refinement_chunks, refinement_user_prompt, render_refinement, restore_blank_paragraphs, validate_refinement,
 )
 
 
@@ -849,6 +849,89 @@ class TestRefinement:
         with pytest.raises(RefinementValidationError):
             validate_refinement({"paragraphs": [{"source_ids": [1], "text": ""}]}, [RefinementUnit(1, 1, "你好，周五交付。")])
 
+    def test_blank_answer_retry_identifies_the_source_and_uses_the_corrected_reply(self, fake_httpx):
+        lines = [TranscriptLine(0, 1, "嗯，大家好。"), TranscriptLine(1, 2, "嗯，先别发布。")]
+        reply = {"paragraphs": [{"source_ids": [1], "text": ""}, {"source_ids": [2], "text": "  "}]}
+        fake_httpx.script.append(json.dumps(reply))
+        reply["paragraphs"][1]["text"] = "先别发布。"
+        fake_httpx.script.append(json.dumps(reply))
+        results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
+        assert not errors and results[0].markdown == "先别发布。\n"
+        retry = fake_httpx.calls[1]["payload"]["messages"][1]["content"].split("\n", 1)[0]
+        assert "source_ids=[2]" in retry and "保留原话" in retry
+
+    def test_repeated_blank_opening_recovers_without_recursive_splits(self, fake_httpx, caplog):
+        lines = [TranscriptLine(0, 1, "喂，大家能听到吗？"), TranscriptLine(1, 2, "暂时不发 API。")]
+        lines += [TranscriptLine(i, 1, "嗯，讨论本周计划。" * 3) for i in range(2, 342)]
+        chunks = refinement_chunks(lines)
+        assert len(chunks) == 6
+        checkpoints = {}
+
+        def respond(payload):
+            data, raw = _echo_refinement_request(payload)
+            paragraphs = json.loads(raw)["paragraphs"]
+            if data["units"][0]["source_id"] == 1:
+                paragraphs = [{"source_ids": [u["source_id"] for u in data["units"][:2]], "text": ""}, *paragraphs[2:]]
+            for paragraph in paragraphs[1:]:
+                paragraph["text"] = paragraph["text"].replace("嗯，", "")
+            return json.dumps({"paragraphs": paragraphs}, ensure_ascii=False)
+
+        fake_httpx.responder = respond
+        request = _request(lines, template=get_template("refine"), context_window_tokens=200_000,
+                           save_checkpoint=checkpoints.__setitem__)
+        with caplog.at_level("INFO", logger="SayInk"):
+            results, errors, progress = _run(MinutesWorker(request))
+        assert not errors and results
+        assert len(fake_httpx.calls) == len(chunks) + 1
+        assert all("自动拆小" not in text for text in progress)
+        assert any("保留原话" in text for text in progress)
+        paragraphs = json.loads(results[0].json_payload)["paragraphs"]
+        assert [i for p in paragraphs for i in p["source_ids"]] == list(range(1, len(lines) + 1))
+        assert results[0].markdown.startswith("喂，大家能听到吗？\n\n暂时不发 API。\n\n讨论本周计划。")
+        assert "大家能听到吗" not in caplog.text and "暂时不发" not in caplog.text
+        assert len(checkpoints) == len(chunks)
+        for raw, units in zip(checkpoints.values(), chunks, strict=True):
+            validate_refinement(json.loads(raw), units)
+        resumed, errors, _ = _run(MinutesWorker(_request(
+            lines, template=get_template("refine"), context_window_tokens=200_000, checkpoints=dict(checkpoints),
+        )))
+        assert not errors and resumed[0].markdown == results[0].markdown
+        assert len(fake_httpx.calls) == len(chunks) + 1
+
+    def test_blank_entire_group_stops_after_recheck_without_publishing(self, fake_httpx):
+        lines = [TranscriptLine(i, 1, "请保留本次讨论的内容。") for i in range(64)]
+
+        def empty_reply(payload):
+            data, _ = _echo_refinement_request(payload)
+            ids = [u["source_id"] for u in data["units"]]
+            return json.dumps({"paragraphs": [{"source_ids": ids, "text": " "}]})
+
+        fake_httpx.responder = empty_reply
+        request = _request(lines, template=get_template("refine"), context_window_tokens=200_000)
+        results, errors, progress = _run(MinutesWorker(request))
+        assert not results and "未保存" in errors[0]
+        assert len(fake_httpx.calls) == 2 and not request.checkpoints
+        assert all("自动拆小" not in text for text in progress)
+
+    @pytest.mark.parametrize("ids", [[1, 1], [2, 1], [True, 2], [1, 3], [1]])
+    def test_blank_recovery_requires_exact_source_coverage(self, ids):
+        units = [RefinementUnit(1, 1, "请等一下。"), RefinementUnit(2, 2, "继续。")]
+        paragraphs = [{"source_ids": [i], "text": "继续。" if i == 2 else ""} for i in ids]
+        with pytest.raises(RefinementValidationError):
+            restore_blank_paragraphs({"paragraphs": paragraphs}, units)
+
+    def test_blank_recovery_still_rejects_changed_facts_in_the_other_paragraph(self, fake_httpx):
+        lines = [TranscriptLine(0, 1, "能听到吗？"), TranscriptLine(1, 2, "回款83万元。")]
+        units = refinement_chunks(lines)[0]
+        bad = json.dumps({"paragraphs": [{"source_ids": [1], "text": ""},
+                                         {"source_ids": [2], "text": "回款38万元。"}]})
+        changed = _refined(units[1:], "回款38万元。")
+        fake_httpx.script.extend([bad, bad, _refined(units[:1]), changed, changed])
+        request = _request(lines, template=get_template("refine"))
+        results, errors, _ = _run(MinutesWorker(request))
+        assert not results and "数字或单位被改动" in errors[0]
+        assert all("38" not in raw for raw in request.checkpoints.values())
+
     def test_retry_keeps_original_sources_and_discards_bad_attempt(self, fake_httpx):
         lines = [TranscriptLine(0, 1, "本月83万元，下月可能调整。")]
         units = refinement_chunks(lines)[0]
@@ -911,13 +994,35 @@ class TestRefinement:
         for private in ("内部样例合同", "180000", "190000", "上一版如下"):
             assert private not in errors[0] and private not in caplog.text
 
-    def test_repeated_unedited_answer_does_not_split_into_shorter_fragments(self, fake_httpx):
+    def test_repeated_unedited_answer_cleans_only_clause_restarts_without_splitting(self, fake_httpx):
         lines = [TranscriptLine(0, 1, "我我觉得要先听。"), TranscriptLine(1000, 1, "这这个问题很重要。")]
         raw = _refined(refinement_chunks(lines)[0])
         fake_httpx.script.extend([raw, raw])
         results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
-        assert not results and "重新整理后仍未理顺" in errors[0]
+        assert not errors and results[0].markdown == "我觉得要先听。\n\n这个问题很重要。\n"
+        assert len(fake_httpx.calls) == 2 and not results[0].chunked
+
+    def test_repeated_readability_failure_separates_speakers_and_preserves_good_edits(self, fake_httpx):
+        lines = [TranscriptLine(0, 1, "我我想说，还是先别。"), TranscriptLine(1, 2, "着急，我没有同意。"),
+                 TranscriptLine(2, 2, "嗯，预算83万元。")]
+        bad = json.dumps({"paragraphs": [
+            {"source_ids": [1, 2], "text": "我想说，还是先别着急，我没有同意。"},
+            {"source_ids": [3], "text": "预算83万元。"},
+        ]}, ensure_ascii=False)
+        fake_httpx.script.extend([bad, bad])
+        req = _request(lines, template=get_template("refine"))
+        results, errors, _ = _run(MinutesWorker(req))
+        assert not errors and results[0].markdown == "我想说，还是先别。\n\n着急，我没有同意。\n\n预算83万元。\n"
         assert len(fake_httpx.calls) == 2
+        assert [p["source_ids"] for p in json.loads(results[0].json_payload)["paragraphs"]] == [[1], [2], [3]]
+
+    def test_readability_repair_cannot_hide_changed_amount(self, fake_httpx):
+        lines = [TranscriptLine(0, 1, "我我觉得预算是83万元。")]
+        units = refinement_chunks(lines)[0]
+        fake_httpx.script.extend([_refined(units), _refined(units, "我我觉得预算是38万元。")])
+        req = _request(lines, template=get_template("refine"))
+        results, errors, _ = _run(MinutesWorker(req))
+        assert not results and "数字或单位被改动" in errors[0] and not req.checkpoints
 
     def test_saved_interview_fragment_is_rejected_and_a_joined_answer_passes(self):
         raw = [
@@ -1008,6 +1113,27 @@ class TestRefinement:
         results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
         assert not errors and results[0].markdown.strip() == joined
         assert len(fake_httpx.calls) == 2 and "连续发言" in fake_httpx.calls[1]["payload"]["messages"][1]["content"]
+
+    def test_local_repair_rejoins_only_same_speaker_restarts(self, fake_httpx):
+        lines = [TranscriptLine(0, 2, "拍电影的时候，我都是很很。"), TranscriptLine(1, 2, "很凭感觉的。"),
+                 TranscriptLine(2, 1, "嗯，接着说。")]
+        broken = [{"source_ids": [1], "text": "拍电影，我都是很……"},
+                  {"source_ids": [2], "text": "很凭感觉的。"}, {"source_ids": [3], "text": "接着说。"}]
+        fake_httpx.script.extend([json.dumps({"paragraphs": broken}, ensure_ascii=False)] * 2)
+        results, errors, _ = _run(MinutesWorker(_request(lines, template=get_template("refine"))))
+        assert not errors and results[0].markdown == "拍电影的时候，我都是很凭感觉的。\n\n接着说。\n"
+        assert len(fake_httpx.calls) == 2
+
+    def test_local_repair_does_not_copy_context_across_a_chunk_boundary(self, fake_httpx):
+        first = "新的议题开始了。" * 22 + "拍电影的时候，我都是很很。"
+        second = "很凭感觉的。" + "我自己的感受是这样的。" * 5
+        lines = [TranscriptLine(0, 2, first), TranscriptLine(1, 2, second)]
+        left, _ = refinement_chunks(lines, max_chars=200)
+        fake_httpx.script.extend([_refined(left, first.replace("很很。", "很……"))] * 2)
+        req = _request(lines, template=get_template("refine"), chunk_chars=200)
+        results, errors, _ = _run(MinutesWorker(req))
+        assert not results and "连续发言" in errors[0] and "凭感觉" not in errors[0]
+        assert not req.checkpoints and len(fake_httpx.calls) == 2
 
     def test_chunking_keeps_a_restarted_phrase_together_when_it_fits(self):
         lines = [TranscriptLine(0, 1, "这是前一个话题。" * 22), TranscriptLine(1, 2, "谈到自己拍电影，我都是很很。"),
@@ -1290,6 +1416,72 @@ def _without_clause_restarts(text):
     return _CLAUSE_RESTART.sub(lambda match: (match.group(1) or match.group(2)) + match.group(0)[-1], text)
 
 
+def _reasoning_cut(chars):
+    event = {"choices": [{"delta": {"reasoning_content": "想" * chars}, "finish_reason": "length"}],
+             "usage": {"completion_tokens": 4096, "completion_tokens_details": {"reasoning_tokens": 4096}}}
+    body = "data: " + json.dumps(event, ensure_ascii=False) + "\n\ndata: [DONE]\n\n"
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+
+
+def test_two_reasoning_cuts_then_repeated_readability_issue_recovers_and_resumes(fake_httpx, caplog):
+    lines = [TranscriptLine(0, 1, "我我认为，如果预算是83万元，就暂时不发 API。"),
+             TranscriptLine(1, 2, "嗯，我很清楚很清楚。")]
+    lines += [TranscriptLine(i, 2, "这次讨论涉及交付计划和验收安排。" * 4 + "所有人都需要核对进度。")
+              for i in range(2, 126)]
+    chunks = refinement_chunks(lines)
+    assert len(chunks) == 6
+    checkpoints = {}
+
+    def respond(payload):
+        if len(fake_httpx.calls) <= 2:
+            return _reasoning_cut([6470, 7507][len(fake_httpx.calls) - 1])
+        _, reply = _echo_refinement_request(payload)
+        return reply.replace("嗯，我很清楚很清楚。", "我很清楚、很清楚。")
+
+    fake_httpx.responder = respond
+    req = _request(lines, template=get_template("refine"), model_name="DeepSeek-V4-Flash-special",
+                   save_checkpoint=checkpoints.__setitem__)
+    with caplog.at_level("INFO", logger="SayInk"):
+        results, errors, progress = _run(MinutesWorker(req))
+    assert not errors and len(results) == 1
+    assert results[0].markdown.startswith("我认为，如果预算是83万元，就暂时不发 API。\n\n我很清楚、很清楚。")
+    paragraphs = json.loads(results[0].json_payload)["paragraphs"]
+    assert [i for p in paragraphs for i in p["source_ids"]] == list(range(1, 127))
+    assert "原样照录的口吃" in caplog.text and "我我认" not in caplog.text and "想想想" not in caplog.text
+    assert any("只返回思考" in p for p in progress)
+    assert any("本地" in p for p in progress)
+    assert len(fake_httpx.calls) == 11  # two cuts, two checks, two siblings, five remaining groups
+    req.checkpoints = dict(checkpoints)
+    resumed, errors, _ = _run(MinutesWorker(req))
+    assert not errors and resumed[0].markdown == results[0].markdown and len(fake_httpx.calls) == 11
+
+
+def test_continuous_reasoning_only_cuts_stop_before_repeated_splitting(fake_httpx):
+    lines = [TranscriptLine(i, 2, "重要的业务内容。") for i in range(64)]
+    fake_httpx.responder = lambda payload: _reasoning_cut(6470)
+    req = _request(lines, template=get_template("refine"), model_name="deepseek-v4.1-flash")
+    results, errors, _ = _run(MinutesWorker(req))
+    assert not results and "思考" in errors[0] and "单次输出上限" in errors[0]
+    assert len(fake_httpx.calls) == 3
+    assert not req.checkpoints
+    assert all(c["payload"]["max_tokens"] == 4096 and "thinking" not in c["payload"] for c in fake_httpx.calls)
+
+
+def test_reasoning_limit_resets_after_body_and_respects_custom_disable_thinking(fake_httpx):
+    lines = [TranscriptLine(i, 2, "重要的业务内容。" * 6) for i in range(8)]
+    req = _request(lines, template=get_template("refine"), model_name="DeepSeek-V4-Flash-special",
+                   chunk_chars=200, disable_thinking=True)
+
+    def respond(payload):
+        data, reply = _echo_refinement_request(payload)
+        assert payload["thinking"] == {"type": "disabled"}
+        return _reasoning_cut(6500) if len(data["units"]) > 1 else reply
+
+    fake_httpx.responder = respond
+    results, errors, _ = _run(MinutesWorker(req))
+    assert not errors and results[0].markdown == "\n\n".join(line.text for line in lines) + "\n"
+
+
 def test_real_transcript_recovers_from_repeated_truncation_without_losing_sources(fake_httpx):
     import re
     from pathlib import Path
@@ -1323,6 +1515,8 @@ def test_real_transcript_recovers_from_repeated_truncation_without_losing_source
     ]
     assert sizes[0] > 250 and any(size <= 250 for size in sizes)
     assert any("自动拆小" in line for line in progress)
+    assert any("子段 1.1" in line for line in progress)
+    assert all(line.count("子段") <= 1 for line in progress)
 
 
 def test_single_source_can_be_split_and_reassembled_with_its_original_id(fake_httpx):
