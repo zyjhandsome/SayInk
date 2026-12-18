@@ -1416,11 +1416,135 @@ def _without_clause_restarts(text):
     return _CLAUSE_RESTART.sub(lambda match: (match.group(1) or match.group(2)) + match.group(0)[-1], text)
 
 
-def _reasoning_cut(chars):
+def _reasoning_cut(chars, tokens=4096):
     event = {"choices": [{"delta": {"reasoning_content": "想" * chars}, "finish_reason": "length"}],
-             "usage": {"completion_tokens": 4096, "completion_tokens_details": {"reasoning_tokens": 4096}}}
+             "usage": {"completion_tokens": tokens, "completion_tokens_details": {"reasoning_tokens": tokens}}}
     body = "data: " + json.dumps(event, ensure_ascii=False) + "\n\ndata: [DONE]\n\n"
     return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+
+
+def test_reasoning_only_retries_same_group_without_thinking_for_this_run_only(fake_httpx):
+    lines = [TranscriptLine(i, 1, "我们需要核对交付安排和测试计划。" * 3) for i in range(319)]
+    chunks = refinement_chunks(lines)
+    assert len(chunks) == 10
+    req = _request(lines, template=get_template("refine"), model_name="DeepSeek-V4-Flash-special",
+                   max_output_tokens=16384, context_window_tokens=204800)
+
+    def respond(payload):
+        if "thinking" not in payload:
+            return _reasoning_cut(29679, 16384)
+        return _echo_refinement_request(payload)[1]
+
+    fake_httpx.responder = respond
+    results, errors, progress = _run(MinutesWorker(req))
+    assert not errors and len(results) == 1
+    calls = [c["payload"] for c in fake_httpx.calls]
+    assert len(calls) == len(chunks) + 1
+    assert calls[0] == {k: v for k, v in calls[1].items() if k != "thinking"}
+    assert all(c["thinking"] == {"type": "disabled"} and c["max_tokens"] == 16384 for c in calls[1:])
+    assert any("尝试关闭" in p for p in progress) and not any("自动拆小" in p for p in progress)
+    assert not req.disable_thinking and len(req.checkpoints) == len(chunks)
+    paragraphs = json.loads(results[0].json_payload)["paragraphs"]
+    assert [i for p in paragraphs for i in p["source_ids"]] == list(range(1, 320))
+    assert results[0].markdown == "\n\n".join(line.text for line in lines) + "\n"
+
+
+def test_rejected_automatic_thinking_parameter_is_not_sent_again(fake_httpx):
+    lines = [TranscriptLine(i, 1, "我们下周继续讨论交付安排。" * 12) for i in range(2)]
+    req = _request(lines, template=get_template("refine"), chunk_chars=200)
+
+    def respond(payload):
+        if len(fake_httpx.calls) == 1:
+            return _reasoning_cut(2500)
+        if "thinking" in payload:
+            return 422, "unknown field: thinking"
+        return _echo_refinement_request(payload)[1]
+
+    fake_httpx.responder = respond
+    results, errors, _ = _run(MinutesWorker(req))
+    assert not errors and results[0].markdown == "\n\n".join(line.text for line in lines) + "\n"
+    assert ["thinking" in c["payload"] for c in fake_httpx.calls] == [False, True, False, False]
+
+
+def test_reasoning_cut_on_recheck_keeps_only_a_fully_revalidated_draft(fake_httpx, caplog):
+    lines = [TranscriptLine(0, 1, "我我认为，如果预算是83万元，就暂时不发 API。"),
+             TranscriptLine(1, 2, "嗯，我很清楚很清楚。")]
+    units = refinement_chunks(lines)[0]
+    draft = _refined(units).replace("嗯，我很清楚很清楚。", "我很清楚、很清楚。")
+    fake_httpx.script.extend([draft, _reasoning_cut(21695)])
+    req = _request(lines, template=get_template("refine"))
+    results, errors, progress = _run(MinutesWorker(req))
+    assert not errors and results[0].markdown == "我认为，如果预算是83万元，就暂时不发 API。\n\n我很清楚、很清楚。\n"
+    assert len(fake_httpx.calls) == 2 and any("本地" in p for p in progress)
+    assert "想想想" not in caplog.text and "我我认" not in caplog.text
+    assert len(req.checkpoints) == 1
+    resumed, errors, _ = _run(MinutesWorker(req))
+    assert not errors and resumed[0].markdown == results[0].markdown and len(fake_httpx.calls) == 2
+
+
+def test_minimal_reasoning_cut_after_valid_sibling_preserves_source_and_resume(fake_httpx):
+    lines = [TranscriptLine(0, 1, "嗯，我们已经核对过当月的全部交付计划和项目进度，还需要跟进验收。"),
+             TranscriptLine(1, 2, "我同意继续核对。"),
+             TranscriptLine(2, 2, "如果是83万元，不能发 API。")]
+    units = refinement_chunks(lines)[0]
+    left = _refined(units[:1], lines[0].text[2:])
+    wrong = _refined(units[2:], "如果是38万元，不能发 API。")
+    fake_httpx.script.extend([_reasoning_cut(29679, 16384), _reasoning_cut(21843, 16384), left,
+                              _reasoning_cut(21695, 16384), _refined(units[1:2]), wrong, _reasoning_cut(23605, 16384)])
+    req = _request(lines, template=get_template("refine"), model_name="DeepSeek-V4-Flash-special",
+                   max_output_tokens=16384, context_window_tokens=204800)
+    results, errors, progress = _run(MinutesWorker(req))
+    assert not errors and results[0].markdown == "\n\n".join([lines[0].text[2:], lines[1].text, lines[2].text]) + "\n"
+    assert any("保留原话" in p for p in progress)
+    assert all("38万元" not in v and "想想" not in v for v in req.checkpoints.values())
+    assert [p["source_ids"] for p in json.loads(results[0].json_payload)["paragraphs"]] == [[1], [2], [3]]
+    resumed, errors, _ = _run(MinutesWorker(req))
+    assert not errors and resumed[0].markdown == results[0].markdown and len(fake_httpx.calls) == 7
+
+
+def test_intermittent_reasoning_cuts_are_bounded_per_original_chunk(fake_httpx):
+    lines = [TranscriptLine(i, 2, "必须核对这一条发言的全部细节。") for i in range(32)]
+    req = _request(lines, template=get_template("refine"), disable_thinking=True)
+
+    def respond(payload):
+        data, reply = _echo_refinement_request(payload)
+        return _reasoning_cut(23605) if data["units"][-1]["source_id"] == 32 else reply
+
+    fake_httpx.responder = respond
+    results, errors, _ = _run(MinutesWorker(req))
+    assert not results and "累计" in errors[0] and "同模型" in errors[0]
+    assert "开启" not in errors[0] and len(fake_httpx.calls) == 7
+    assert any("paragraphs" in v for v in req.checkpoints.values())
+
+
+def test_no_valid_body_cannot_publish_original_or_bad_draft_on_reasoning_cut(fake_httpx):
+    lines = [TranscriptLine(0, 1, "如果预算是83万元，不能发 API。")]
+    wrong = _refined(refinement_chunks(lines)[0], "如果预算是38万元，不能发 API。")
+    fake_httpx.script.extend([wrong, _reasoning_cut(21843)])
+    req = _request(lines, template=get_template("refine"), disable_thinking=True)
+    results, errors, _ = _run(MinutesWorker(req))
+    assert not results and "思考" in errors[0] and not req.checkpoints
+    assert len(fake_httpx.calls) == 2
+
+
+def test_official_thinking_already_disabled_does_not_retry_the_same_prompt(fake_httpx):
+    lines = [TranscriptLine(0, 1, "请核对这一条发言。")]
+    req = _request(lines, template=get_template("refine"), api_url="https://api.deepseek.com/v1",
+                   model_name="deepseek-flash")
+    fake_httpx.responder = lambda payload: _reasoning_cut(6000)
+    results, errors, _ = _run(MinutesWorker(req))
+    assert not results and "服务端" in errors[0] and not req.checkpoints
+    assert len(fake_httpx.calls) == 1 and fake_httpx.calls[0]["payload"]["thinking"] == {"type": "disabled"}
+
+
+def test_reasoning_fallback_cannot_replace_an_entire_later_chunk(fake_httpx):
+    lines = [TranscriptLine(0, 1, "先把上一段的发言核对清楚。" * 15), TranscriptLine(1, 2, "再确认后面的工作安排。")]
+    first, _ = refinement_chunks(lines, max_chars=200)
+    fake_httpx.script.extend([_refined(first), _reasoning_cut(6000), _reasoning_cut(6000)])
+    req = _request(lines, template=get_template("refine"), chunk_chars=200)
+    results, errors, _ = _run(MinutesWorker(req))
+    assert not results and "第 2 段" in errors[0] and "同模型" in errors[0]
+    assert len(req.checkpoints) == 1 and len(fake_httpx.calls) == 3
 
 
 def test_two_reasoning_cuts_then_repeated_readability_issue_recovers_and_resumes(fake_httpx, caplog):
@@ -1450,10 +1574,10 @@ def test_two_reasoning_cuts_then_repeated_readability_issue_recovers_and_resumes
     assert "原样照录的口吃" in caplog.text and "我我认" not in caplog.text and "想想想" not in caplog.text
     assert any("只返回思考" in p for p in progress)
     assert any("本地" in p for p in progress)
-    assert len(fake_httpx.calls) == 11  # two cuts, two checks, two siblings, five remaining groups
+    assert len(fake_httpx.calls) == 10  # two cuts, two checks, one sibling, five remaining groups
     req.checkpoints = dict(checkpoints)
     resumed, errors, _ = _run(MinutesWorker(req))
-    assert not errors and resumed[0].markdown == results[0].markdown and len(fake_httpx.calls) == 11
+    assert not errors and resumed[0].markdown == results[0].markdown and len(fake_httpx.calls) == 10
 
 
 def test_continuous_reasoning_only_cuts_stop_before_repeated_splitting(fake_httpx):
@@ -1464,7 +1588,8 @@ def test_continuous_reasoning_only_cuts_stop_before_repeated_splitting(fake_http
     assert not results and "思考" in errors[0] and "单次输出上限" in errors[0]
     assert len(fake_httpx.calls) == 3
     assert not req.checkpoints
-    assert all(c["payload"]["max_tokens"] == 4096 and "thinking" not in c["payload"] for c in fake_httpx.calls)
+    assert all(c["payload"]["max_tokens"] == 4096 for c in fake_httpx.calls)
+    assert ["thinking" in c["payload"] for c in fake_httpx.calls] == [False, True, True]
 
 
 def test_reasoning_limit_resets_after_body_and_respects_custom_disable_thinking(fake_httpx):

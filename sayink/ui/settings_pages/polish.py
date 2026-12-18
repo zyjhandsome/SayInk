@@ -548,7 +548,7 @@ class PolishSettingsPage(SettingsPage):
         adv_lay.addWidget(group_divider())
         self.minutes_disable_thinking_row = ToggleOptionRow(
             "尝试关闭模型思考模式",
-            "适用于自定义或内网推理模型；开启后会随请求发送关闭思考参数，若服务端不支持则自动回退。",
+            "开启后，纪要和原文精整从首次请求就尝试关闭思考。未开启时，原文精整若因思考耗尽输出额度，也会尝试关闭。接口不支持时自动回退。",
         )
         self.minutes_disable_thinking_row.toggled.connect(lambda _checked=False: self.minutes_fields_edited.emit())
         adv_lay.addWidget(self.minutes_disable_thinking_row)

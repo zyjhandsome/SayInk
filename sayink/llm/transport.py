@@ -618,6 +618,17 @@ async def async_completion(
         LLMBrokenStream,
     )
 
+    def log_request(response: Any, attempt: int) -> None:
+        # A gateway can reject the optional thinking field. Report each actual
+        # payload before compatibility handling changes it for the next attempt.
+        log.info(
+            "%s请求 model=%s input_chars=%d attempt=%d status=%d request_id=%s"
+            " max_tokens=%d thinking=%s%s",
+            action_label, norm_model, input_chars, attempt, response.status_code,
+            response.headers.get("x-request-id", "")[:100], max_tokens,
+            "off" if "thinking" in payload else "default", tag,
+        )
+
     async def perform() -> str:
         attempts = 0
         downgraded = False
@@ -629,19 +640,7 @@ async def async_completion(
                 on_reset()
             try:
                 async with client.stream("POST", url, headers=headers, json=payload) as response:
-                    log.info(
-                        "%s请求 model=%s input_chars=%d attempt=%d status=%d request_id=%s"
-                        " max_tokens=%d thinking=%s%s",
-                        action_label,
-                        norm_model,
-                        input_chars,
-                        attempts,
-                        response.status_code,
-                        response.headers.get("x-request-id", "")[:100],
-                        max_tokens,
-                        "off" if "thinking" in payload else "default",
-                        tag,
-                    )
+                    log_request(response, attempts)
                     if response.status_code >= 400:
                         await response.aread()
                         outcome, downgraded, msg, code = _adapt_async_http_error(
