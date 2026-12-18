@@ -23,7 +23,9 @@ class _BlockedNativeWorker(QThread):
         self._gate = gate
 
     def run(self) -> None:
-        self._gate.wait(5.0)
+        # The tests release this gate in finally and bound the join. Slow Qt
+        # setup must not let the worker finish before the first quit attempt.
+        self._gate.wait()
 
 
 def test_finish_quit_flushes_debounced_config_immediately_while_native_worker_drains(tmp_path):
