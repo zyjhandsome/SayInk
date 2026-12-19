@@ -7,8 +7,8 @@ page is hosted in the main window; a free-standing page keeps both panes.
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QListWidgetItem
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtWidgets import QListWidgetItem, QPlainTextEdit
 
 from sayink.ui import design_tokens as tok
 from sayink.ui.flow_layout import defer_while_live_resize, flush_live_resize
@@ -16,6 +16,31 @@ from sayink.ui.history_window import session_list_item_css
 from sayink.ui.meeting_batch import fit_action_button
 from sayink.ui.meeting_page import PAGE_LIVE
 from sayink.ui.meeting_views import find_in_reading_view
+
+
+def _style_toolbar_combos_and_review_buttons(page, ss) -> None:
+    # Toolbar combos sit beside small buttons; keep them the same height.
+    for toolbar_combo in (getattr(page, "_source_filter", None), getattr(page, "_batch_template_combo", None)):
+        if toolbar_combo is not None:
+            toolbar_combo.setStyleSheet(ss.build_toolbar_combo_css())
+            toolbar_combo.setMinimumHeight(tok.CONTROL_BTN_SM_HEIGHT)
+    for review_btn in (getattr(page, "_review_speakers_btn", None), getattr(page, "_continue_generate_btn", None)):
+        if review_btn is not None:
+            review_btn.setStyleSheet(ss.BTN_GHOST_SM)
+
+
+def _style_text_views(page, text_css: str) -> None:
+    for view in (
+        page._notes_edit,
+        page._live_transcript,
+        page._user_notes,
+        page._opt_agenda,
+        getattr(page, "_materials_agenda", None),
+        page._record_notes,
+        page._record_marks,
+    ):
+        if view is not None:
+            view.setStyleSheet(text_css)
 
 
 def reapply_theme(page: object) -> None:
@@ -37,7 +62,7 @@ def reapply_theme(page: object) -> None:
     for label in (page._list_summary, page._detail_meta, page._card_hint, page._live_caps,
                   page._card_notes, page._empty_label, page._template_label, page._content_hint,
                   page._notes_empty, page._live_speaker_hint, page._live_speaker_feedback,
-                  page._materials_agenda, page._opt_loopback_hint, page._live_mic_label,
+                  page._opt_loopback_hint, page._live_mic_label,
                   page._live_sys_label, page._live_find_status, page._detail_find_status):
         label.setStyleSheet(dim)
     for opt_lbl in (getattr(page, "_opt_save_audio_hint", None),):
@@ -65,10 +90,18 @@ def reapply_theme(page: object) -> None:
     )
     for field_lbl in getattr(page, "_card_field_labels", ()):
         field_lbl.setStyleSheet(field_label_css)
-    for label in (page._marks_title, page._notes_title, page._materials_notes_label, page._materials_marks_label):
-        label.setStyleSheet(
-            f"color: {tok.TEXT}; font-size: {tok.TYPE_FOOTNOTE}px; font-weight: 700; background: transparent;"
-        )
+    for label in (
+        page._marks_title,
+        page._notes_title,
+        getattr(page, "_materials_participants_label", None),
+        getattr(page, "_materials_agenda_label", None),
+        page._materials_notes_label,
+        page._materials_marks_label,
+    ):
+        if label is not None:
+            label.setStyleSheet(
+                f"color: {tok.TEXT}; font-size: {tok.TYPE_FOOTNOTE}px; font-weight: 700; background: transparent;"
+            )
     status_css = (
         f"color: {tok.TEXT}; font-size: {tok.TYPE_FOOTNOTE}px; background: {tok.SURFACE_PEARL};"
         f" border: 1px solid {tok.HAIRLINE}; border-radius: {tok.RADIUS_MD}px; padding: 6px 10px;"
@@ -117,8 +150,16 @@ def reapply_theme(page: object) -> None:
         QLineEdit:focus {{ border: 2px solid {tok.ACCENT}; padding: 5px 11px; }}
     """
     page._search_edit.setStyleSheet(ss.build_search_field_css())
-    for edit in (page._opt_title, page._opt_participants, page._mark_note, page._live_find_edit, page._detail_find_edit):
-        edit.setStyleSheet(edit_css)
+    for edit in (
+        page._opt_title,
+        page._opt_participants,
+        getattr(page, "_participants_edit", None),
+        page._mark_note,
+        page._live_find_edit,
+        page._detail_find_edit,
+    ):
+        if edit is not None:
+            edit.setStyleSheet(edit_css)
     page._detail_title.setStyleSheet(f"""
         QLineEdit {{
             background: transparent; color: {tok.TEXT};
@@ -151,9 +192,7 @@ def reapply_theme(page: object) -> None:
         }}
         QPlainTextEdit:focus {{ border: 2px solid {tok.ACCENT}; }}
     """
-    for view in (page._notes_edit, page._live_transcript, page._user_notes,
-                 page._opt_agenda, page._record_notes, page._record_marks):
-        view.setStyleSheet(text_css)
+    _style_text_views(page, text_css)
     page._marks_view.setStyleSheet(
         text_css
         + f"QTextBrowser {{ padding: 4px 8px; font-size: {tok.TYPE_FOOTNOTE}px; }}"
@@ -180,6 +219,7 @@ def reapply_theme(page: object) -> None:
     for combo in (page._opt_source, page._opt_model, page._opt_language, page._template_combo):
         combo.setStyleSheet("")
     page._template_combo.setStyleSheet(ss.build_toolbar_combo_css())
+    _style_toolbar_combos_and_review_buttons(page, ss)
     disabled_sm = page._disabled_btn_sm_override()
     for btn in (page._start_btn, page._card_start, page._resume_btn, page._live_new_msg_btn):
         btn.setStyleSheet(ss.BTN_ACCENT_SM)
@@ -300,6 +340,7 @@ def show_compact_list(page) -> None:
     player = getattr(page, "_audio_player", None)
     if player is not None:
         player.stop()
+    was_editing = bool(getattr(page, "_editing_notes", False))
     flush = getattr(page, "flush_all_drafts", None)
     if callable(flush):
         try:
@@ -312,6 +353,10 @@ def show_compact_list(page) -> None:
         save = getattr(page, "_save_notes_draft", None)
         if callable(save):
             save(announce=True)
+    if was_editing and not bool(getattr(page, "_editing_notes", False)):
+        render = getattr(page, "_render_detail", None)
+        if callable(render):
+            render()
     page._import_owns_detail = False
     page._compact_showing_detail = False
     page._apply_compact_pane_visibility()
@@ -473,8 +518,38 @@ def _set_min_width_if_changed(widget, width: int) -> None:
         widget.setMinimumWidth(width)
 
 
+def _detail_in_active_use(page) -> bool:
+    """Keep an open result or an active editing or playback session on screen."""
+    if not getattr(page, "_detail_id", "") or getattr(page, "_batch_mode", False):
+        return False
+    # Reading a result needs no keyboard focus. The empty placeholder and
+    # hidden pages don't count as reading, so a fresh compact view starts on the list.
+    notes_view = getattr(page, "_notes_view", None)
+    if notes_view is not None and notes_view.isVisible():
+        return True
+    if getattr(page, "_citation_return", None) is not None:
+        return True
+    if getattr(page, "_editing_notes", False):
+        return True
+    if getattr(page._ctrl, "generating_for", "") == page._detail_id:
+        return True
+    player = getattr(page, "_audio_player", None)
+    if player is not None and bool(getattr(player, "_playing", False)) and player.isVisible():
+        return True
+    for name in (
+        "_notes_edit", "_detail_title", "_detail_find_edit", "_participants_edit",
+        "_materials_agenda", "_record_notes", "_notes_view", "_transcript_view",
+    ):
+        widget = getattr(page, name, None)
+        if widget is not None and widget.hasFocus():
+            return True
+    return False
+
+
 def _sync_browse_panes(page, *, compact_single: bool, narrow_w: bool, eff_w: int, h_margin: int) -> None:
     if compact_single:
+        if not page._compact_single_pane and _detail_in_active_use(page):
+            page._compact_showing_detail = True
         page._compact_single_pane = True
         _set_min_width_if_changed(page._browse_left, 180)
         _set_min_width_if_changed(page._detail_pane, 180)
@@ -1123,3 +1198,182 @@ def select_meetings_for_batch_ui(page, meeting_ids: list[str] | tuple[str, ...])
     page._sync_batch_actions()
 
 
+class _AgendaTextEdit(QPlainTextEdit):
+    """Compact post-meeting agenda editor keeping ``.text()`` compatibility."""
+
+    editingFinished = pyqtSignal()
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def setText(self, value: str) -> None:
+        self.setPlainText(value)
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.editingFinished.emit()
+
+
+def on_materials_toggled(page, checked: bool) -> None:
+    page._materials_scroll.setVisible(bool(checked))
+    summary = getattr(page, "_materials_summary_text", "会议资料") or "会议资料"
+    page._materials_toggle.setText(f"▾ 收起{summary}" if checked else f"▸ 展开{summary}")
+
+
+def show_materials(page, record) -> None:
+    import html
+
+    from sayink.minutes_prompts import format_timestamp
+
+    stashed = page._drafts.pop_promotable_live_note(
+        page._store, record.id, page._record_notes.toPlainText()
+    )
+    if stashed is not None:
+        page._record_notes.blockSignals(True)
+        page._record_notes.setPlainText(stashed)
+        page._record_notes.blockSignals(False)
+        page._record_notes_timer.start()
+    marks = page._store.get_marks(record.id)
+    agenda = (record.agenda or "").strip()
+    participants = (record.participants or "").strip()
+    same_meeting = page._drafts.record_notes_meeting_id == record.id
+    unsaved = (
+        same_meeting
+        and page._drafts.record_notes_dirty
+        and page._record_notes.toPlainText() != (record.notes_user or "")
+    )
+    pending = same_meeting and (page._record_notes_timer.isActive() or unsaved)
+    if not pending and (not same_meeting or not page._record_notes.hasFocus()):
+        page._record_notes.blockSignals(True)
+        page._record_notes.setPlainText(record.notes_user or "")
+        page._record_notes.blockSignals(False)
+        page._drafts.record_notes_dirty = False
+    page._drafts.record_notes_meeting_id = record.id
+
+    same_participants = getattr(page, "_participants_meeting_id", "") == record.id
+    if hasattr(page, "_participants_edit") and (
+        not same_participants or not (page._participants_edit.hasFocus() or page._participants_edit.isModified())
+    ):
+        page._participants_edit.blockSignals(True)
+        page._participants_edit.setText(record.participants or "")
+        page._participants_edit.blockSignals(False)
+    page._participants_meeting_id = record.id
+
+    same_agenda = getattr(page, "_agenda_meeting_id", "") == record.id
+    if hasattr(page, "_materials_agenda") and (
+        not same_agenda or not (page._materials_agenda.hasFocus() or page._materials_agenda.document().isModified())
+    ):
+        page._materials_agenda.blockSignals(True)
+        page._materials_agenda.setPlainText(record.agenda or "")
+        page._materials_agenda.blockSignals(False)
+    page._agenda_meeting_id = record.id
+
+    notes_text = page._record_notes.toPlainText().strip()
+    has = bool(
+        participants
+        or agenda
+        or (record.notes_user or "").strip()
+        or (same_meeting and notes_text)
+        or unsaved
+        or marks
+    )
+    summary_bits: list[str] = []
+    if participants:
+        summary_bits.append("参会人")
+    if agenda:
+        summary_bits.append("议程")
+    if notes_text or (record.notes_user or "").strip():
+        summary_bits.append("我的笔记")
+    if marks:
+        summary_bits.append(f"{len(marks)} 处标记")
+    page._materials_summary_text = (
+        f"会议资料（{' · '.join(summary_bits)}）" if summary_bits else
+        ("会议资料（补充参会人 / 议程 / 我的笔记）" if record.status != "live" else "会议资料")
+    )
+    page._materials.setVisible(has or record.status != "live")
+    if unsaved and not page._materials_toggle.isChecked():
+        page._materials_toggle.setChecked(True)
+    on_materials_toggled(page, page._materials_toggle.isChecked())
+    page._sync_record_notes_height()
+    if hasattr(page, "_materials_agenda_label"):
+        page._materials_agenda_label.setVisible(True)
+    page._materials_agenda.setVisible(True)
+    marks_html = "".join(
+        f"<p style='margin:0 0 4px 0'>"
+        f"<a href='ts:{max(0, int(mark.offset_ms)) // 1000}' "
+        f"style='color:{tok.ACCENT}; text-decoration:none;'>[{format_timestamp(mark.offset_ms)}]</a> "
+        f"{html.escape(mark.note) or '标记'}</p>"
+        for mark in marks
+    )
+    page._materials_marks_label.setVisible(bool(marks))
+    page._record_marks.setVisible(bool(marks))
+    if marks:
+        mark_h = min(76, max(32, len(marks) * 22 + 12))
+        page._record_marks.setMaximumHeight(mark_h)
+    if marks_html != page._drafts.record_marks_html:
+        page._drafts.record_marks_html = marks_html
+        page._record_marks.setHtml(marks_html)
+
+
+def autosave_record_notes(page) -> None:
+    import weakref
+
+    meeting_id = page._drafts.record_notes_meeting_id
+    if not page._drafts.record_notes_dirty or not meeting_id or not hasattr(page, "_record_notes"):
+        return
+    text = page._record_notes.toPlainText()
+    record = page._store.get_meeting(meeting_id)
+    if record is None or (record.notes_user or "") == text:
+        page._drafts.record_notes_dirty = False
+        return
+    token = page._drafts.begin_record_notes_autosave()
+    history = getattr(page._store, "_history", None)
+    use_history = history is not None and not getattr(page._store, "disabled", False)
+    enqueued = page._drafts.enqueue_tracked(
+        history if use_history else None,
+        lambda: page._ctrl.update_meeting(meeting_id, notes_user=text),
+    )
+    if not enqueued:
+        if not page._drafts.settle_record_notes_write(
+            page._store, meeting_id, text, token, page._record_notes.toPlainText()
+        ):
+            page._set_status("笔记尚未保存，输入已保留。")
+        return
+    weak_page = weakref.ref(page)
+    history.enqueue_write(
+        lambda _conn: (p := weak_page()) is not None
+        and p._record_notes_write_settled.emit(meeting_id, text, token)
+    )
+
+
+def on_record_notes_write_settled(page, meeting_id: str, text: str, token: int) -> None:
+    current = page._record_notes.toPlainText() if hasattr(page, "_record_notes") else ""
+    if not page._drafts.settle_record_notes_write(page._store, meeting_id, text, token, current):
+        page._set_status("笔记尚未保存，输入已保留。")
+        return
+    page._announce_materials_updated(meeting_id)
+
+
+def save_record_notes(page) -> bool:
+    timer = getattr(page, "_record_notes_timer", None)
+    if timer is not None:
+        timer.stop()
+    meeting_id = page._drafts.record_notes_meeting_id
+    if not page._drafts.record_notes_dirty or not meeting_id or not hasattr(page, "_record_notes"):
+        return page._flush_stashed_live_notes()
+    text = page._record_notes.toPlainText()
+    record = page._store.get_meeting(meeting_id)
+    if record is None or (record.notes_user or "") == text:
+        page._drafts.record_notes_dirty = False
+        return page._flush_stashed_live_notes()
+    if timer is not None:
+        timer.start()
+    page._ctrl.update_meeting(meeting_id, notes_user=text)
+    saved = page._store.get_meeting(meeting_id) if page._store.flush() else None
+    if saved is None or saved.notes_user != text:
+        page._set_status("笔记尚未保存，输入已保留。")
+        return False
+    page._drafts.record_notes_dirty = False
+    if timer is not None:
+        timer.stop()
+    return page._flush_stashed_live_notes()

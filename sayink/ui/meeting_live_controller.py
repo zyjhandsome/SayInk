@@ -487,7 +487,7 @@ class MeetingLiveController:
         from sayink.ui import meeting_page as mp
 
         h = self._host
-        if not h._flush_bound_title(sync=True) or not h._save_notes_draft() or not h._save_record_notes():
+        if not h._save_detail_drafts():
             return
         h._audio_player.stop()
         if h._ctrl.is_active:

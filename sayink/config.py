@@ -176,6 +176,9 @@ DEFAULT_CONFIG = {
         "context_window_tokens": 32768,
         "max_output_tokens": 4096,
         "disable_thinking": False,
+        "adaptive_chunking": True,
+        "include_source_ids": True,
+        "max_concurrency": 2,
     },
     "update": {
         "auto_check": True,

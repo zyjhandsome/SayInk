@@ -46,6 +46,7 @@ _HEADING_STYLE_MAP: dict[str, str] = {
 
 _BOLD_SPLIT_RE = re.compile(r"(\*\*[^*\n]+\*\*)")
 _ORDERED_ITEM_RE = re.compile(r"^\d+[.)、]\s+(.+)$")
+_BLOCKQUOTE_RE = re.compile(r"^>+\s*(.*)$")
 
 _CONTENT_TYPES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -116,6 +117,16 @@ _STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <w:name w:val="List Bullet"/>
     <w:basedOn w:val="Normal"/>
     <w:pPr><w:ind w:left="360" w:hanging="240"/><w:spacing w:after="80"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Quote">
+    <w:name w:val="Quote"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr>
+      <w:pBdr><w:left w:val="single" w:sz="18" w:space="8" w:color="94A3B8"/></w:pBdr>
+      <w:ind w:left="240" w:right="120"/>
+      <w:spacing w:before="60" w:after="100"/>
+    </w:pPr>
+    <w:rPr><w:color w:val="475569"/></w:rPr>
   </w:style>
 </w:styles>
 """
@@ -296,6 +307,9 @@ def _append_metadata_table(body: ET.Element, rows: Sequence[tuple[str, str]]) ->
 
 def _classify_markdown_line(stripped: str) -> tuple[str, str]:
     """Return ``(style_id, rendered_text)`` for a single non-empty Markdown line."""
+    quote = _BLOCKQUOTE_RE.match(stripped)
+    if quote is not None:
+        return "Quote", quote.group(1).strip()
     if stripped.startswith("### "):
         return "Heading3", stripped[4:].strip()
     if stripped.startswith("## "):
@@ -315,6 +329,30 @@ def _classify_markdown_line(stripped: str) -> tuple[str, str]:
 
 
 _META_BULLET_RE = re.compile(r"^(?:[-*+]|•)\s*(?:时间|时长|参会人)\s*[:：]")
+
+
+def _split_leading_docx_notices(
+    lines: list[str],
+    *,
+    has_suggested_names_meta: bool,
+) -> tuple[list[str], list[str]]:
+    """Separate top ``> ...`` callout lines so preamble H1/metadata dedup still runs."""
+    notices: list[str] = []
+    index = 0
+    total = len(lines)
+    while index < total:
+        stripped = lines[index].strip()
+        if not stripped:
+            index += 1
+            continue
+        quote = _BLOCKQUOTE_RE.match(stripped)
+        if quote is None:
+            break
+        inner = quote.group(1).strip()
+        if inner and not (has_suggested_names_meta and inner.startswith("建议姓名待确认")):
+            notices.append(f"> {inner}")
+        index += 1
+    return notices, lines[index:]
 
 
 def _strip_docx_preamble(lines: list[str]) -> list[str]:
@@ -366,10 +404,16 @@ def _build_document_xml(
     body = ET.SubElement(doc, f"{_W}body")
 
     clean_title = title.strip()
-    body_lines = (markdown_body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    raw_lines = (markdown_body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    has_suggested_names_meta = any(k.strip() == "建议姓名" and v.strip() for k, v in metadata_rows)
+    leading_notices, content_lines = _split_leading_docx_notices(
+        raw_lines,
+        has_suggested_names_meta=has_suggested_names_meta,
+    )
     if metadata_rows:
-        body_lines = _strip_docx_preamble(body_lines)
-    skip_duplicate_h1 = _starts_with_matching_h1(body_lines, clean_title)
+        content_lines = _strip_docx_preamble(content_lines)
+    skip_duplicate_h1 = _starts_with_matching_h1(content_lines, clean_title)
+    body_lines = leading_notices + content_lines
 
     if clean_title:
         _append_styled_paragraph(body, clean_title, style_id="Heading1")

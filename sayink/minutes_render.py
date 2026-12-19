@@ -436,6 +436,19 @@ def apply_speaker_names(text: str, names: Mapping[int, str] | None) -> str:
     return _SPEAKER_LABEL_RE.sub(_swap, text)
 
 
+def _citation_suffix(item: Mapping[str, Any], duration_ms: int | None) -> str:
+    """Prefer ``[hh:mm:ss]``; fall back to ``[#source_id]`` when no valid timestamp exists."""
+    ts = _ts(item.get("ts"), duration_ms)
+    if ts:
+        return ts
+    raw_ids = item.get("source_ids")
+    if isinstance(raw_ids, list):
+        first = next((int(i) for i in raw_ids if isinstance(i, int) and not isinstance(i, bool) and i > 0), 0)
+        if first > 0:
+            return f"[#{first}]"
+    return ""
+
+
 def _canonical_speaker_payload(payload: Mapping[str, Any]) -> Mapping[str, Any]:
     """Keep generated literal names connected to stable speaker numbers.
 
@@ -476,10 +489,17 @@ def _canonical_speaker_payload(payload: Mapping[str, Any]) -> Mapping[str, Any]:
         if isinstance(value, list):
             return [canonical(item) for item in value]
         if isinstance(value, dict):
-            return {key: canonical(item) for key, item in value.items() if key != "_speaker_names"}
+            return {
+                key: (item if key.startswith("_") else canonical(item))
+                for key, item in value.items()
+                if key != "_speaker_names"
+            }
         return value
 
     return canonical(dict(payload))
+
+
+canonicalize_speaker_payload = _canonical_speaker_payload
 
 
 def render_markdown(
@@ -546,8 +566,8 @@ def _render_topics_section(
         if heading:
             lines.append(f"### {heading}")
         for point in points:
-            ts = _ts(point.get("ts"), duration_ms)
-            lines.append(f"- {fix(_as_text(point.get('text')))}{(' ' + ts) if ts else ''}")
+            cite = _citation_suffix(point, duration_ms)
+            lines.append(f"- {fix(_as_text(point.get('text')))}{(' ' + cite) if cite else ''}")
     return "\n".join(lines)
 
 
@@ -567,8 +587,8 @@ def _render_bullet_section(
             continue
         if key == SECTION_DECISIONS:
             text = flag_unverified(text, transcript_text, _normalized_transcript=normalized_transcript)
-        ts = _ts(item.get("ts"), duration_ms) if isinstance(item, dict) else ""
-        lines.append(f"- {fix(text)}{(' ' + ts) if ts else ''}")
+        cite = _citation_suffix(item, duration_ms) if isinstance(item, dict) else ""
+        lines.append(f"- {fix(text)}{(' ' + cite) if cite else ''}")
     return "\n".join(lines)
 
 
@@ -599,14 +619,14 @@ def _render_action_items_section(
                 transcript_text=transcript_text,
             )
         source_ts = _as_text(item.get("ts")).strip()
-        if _owner_needs_confirmation(owner, task, source_ts, transcript_text):
+        if item.get("_uncertain_source") or _owner_needs_confirmation(owner, task, source_ts, transcript_text):
             owner = "待确认"
         task = flag_unverified(task, transcript_text, _normalized_transcript=normalized_transcript)
         due = _as_text(item.get("due")) or "未提及"
         if due != "未提及":
             due = flag_unverified(due, transcript_text, _normalized_transcript=normalized_transcript)
-        ts = _ts(item.get("ts"), duration_ms)
-        lines.append(f"- [ ] {fix(task)} — @{owner} · {due}{(' ' + ts) if ts else ''}")
+        cite = _citation_suffix(item, duration_ms)
+        lines.append(f"- [ ] {fix(task)} — @{owner} · {due}{(' ' + cite) if cite else ''}")
     return "\n".join(lines)
 
 

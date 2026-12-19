@@ -18,7 +18,6 @@ The page never touches audio or the recognizer: it asks the
 from __future__ import annotations
 
 import bisect
-import html
 import json
 import logging
 from pathlib import Path
@@ -26,10 +25,10 @@ import tempfile as tempfile
 import time
 import weakref
 
-from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QKeySequence, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog as QFileDialog,
+    QAbstractItemView, QButtonGroup, QComboBox, QDialog, QFileDialog as QFileDialog,
     QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
     QMessageBox as QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
     QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
@@ -54,9 +53,11 @@ from sayink.meeting_store import (
     STATUS_LIVE,
     MeetingRecord,
     QueuedGeneration,
+    is_promoted_dictation,
     now_ms,
 )
-from sayink.minutes_prompts import describe_template, format_timestamp, get_template, list_templates, transcript_lines
+from sayink.minutes_pipeline import PartialDraft, quality_badge_for_notes
+from sayink.minutes_prompts import describe_template, get_template, list_templates, transcript_lines
 from sayink.media_import import MEDIA_SOURCE
 from sayink.transcript_import import IMPORT_SOURCE
 from sayink.transcript_refiner import refinement_html
@@ -242,6 +243,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._aux_dl.progress.connect(self._on_aux_progress)
         self._aux_dl.finished.connect(self._on_aux_finished)
         self._drafts = MeetingDraftBuffer()
+        self._render_drafts: dict[tuple[str, str], PartialDraft | None] | None = None
         self._records: dict[str, MeetingRecord] = {}
         self._detail_id = ""
         self._search_query = ""
@@ -372,6 +374,8 @@ class MeetingPage(MeetingPageDelegates, QWidget):
     @_editing_notes.setter
     def _editing_notes(self, value: bool) -> None:
         self._drafts.editing_notes = bool(value)
+        if not value:
+            self._drafts.partial_edit_text = None
 
     @property
     def _pending_title(self) -> tuple[str, str] | None:
@@ -696,7 +700,10 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._batch_export_btn.setAccessibleName("导出选中的会议")
         self._batch_export_btn.setToolTip("把所选会议写入一个 Markdown 或 Word 文件")
         self._batch_export_btn.clicked.connect(self._export_selected_meetings)
-        self._batch_include_notes_cb = QCheckBox("导出含「我的笔记」")
+        from sayink.ui.settings_components import ThemedCheckBox
+
+        # Token-painted so the box stays visible in the dark theme.
+        self._batch_include_notes_cb = ThemedCheckBox("导出含「我的笔记」")
         self._batch_include_notes_cb.setAccessibleName("批量导出时包含我的笔记")
         self._batch_include_notes_cb.setToolTip("默认关闭以避免对外分享时带出个人笔记；勾选后导出将附带每场会议的「我的笔记」")
         self._batch_include_notes_cb.setChecked(bool(self._config.get("meeting.batch_export_include_notes", False)))
@@ -831,14 +838,23 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         body_lay = QVBoxLayout(self._materials_body)
         body_lay.setContentsMargins(0, 2, 4, 2)
         body_lay.setSpacing(4)
+        self._materials_participants_label = QLabel("参会人")
+        body_lay.addWidget(self._materials_participants_label)
         self._participants_edit = QLineEdit()
         self._participants_edit.setPlaceholderText("参会人，用顿号或逗号分隔")
         self._participants_edit.setAccessibleName("参会人")
         self._participants_edit.editingFinished.connect(self._save_participants)
         body_lay.addWidget(self._participants_edit)
-        self._materials_agenda = QLabel()
-        self._materials_agenda.setWordWrap(True)
-        self._materials_agenda.setTextFormat(Qt.TextFormat.PlainText)
+        self._materials_agenda_label = QLabel("议程")
+        body_lay.addWidget(self._materials_agenda_label)
+        from sayink.ui.meeting_workspace_chrome import _AgendaTextEdit
+
+        self._materials_agenda = _AgendaTextEdit()
+        self._materials_agenda.setAccessibleName("议程")
+        self._materials_agenda.setPlaceholderText("补充会议议程或讨论议题（一行一条，生成纪要时会对照核验）")
+        self._materials_agenda.setMinimumHeight(34)
+        self._materials_agenda.setMaximumHeight(60)
+        self._materials_agenda.editingFinished.connect(self._save_agenda)
         body_lay.addWidget(self._materials_agenda)
         self._materials_notes_label = QLabel("我的笔记")
         body_lay.addWidget(self._materials_notes_label)
@@ -1186,22 +1202,23 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         fit_action_button(self._sort_btn)
 
     def flush_all_drafts(self, *, sync: bool = True) -> bool:
-        """Flush notes, title, participants, and the minutes draft."""
+        """Flush notes, title, participants, agenda, and the minutes draft."""
         self.flush_pending_user_notes()
-        save_participants = getattr(self, "_save_participants", None)
-        if callable(save_participants):
-            save_participants()
+        participants_ok = self._save_participants() if hasattr(self, "_save_participants") else True
+        agenda_ok = self._save_agenda() if hasattr(self, "_save_agenda") else True
         stash = getattr(self, "_flush_stashed_live_notes", None)
         stashed_ok = True if not callable(stash) else bool(stash())
         return bool(
-            self._flush_bound_title(sync=sync)
+            participants_ok
+            and agenda_ok
+            and self._flush_bound_title(sync=sync)
             and self._save_notes_draft()
             and self._save_record_notes()
             and stashed_ok
         )
 
     def _toggle_list_sort(self) -> None:
-        if not self._flush_bound_title(sync=True) or not self._save_notes_draft() or not self._save_record_notes():
+        if not self._save_detail_drafts():
             return
         next_mode = SORT_STARTED_AT if self._list_sort_mode() == SORT_RECENT else SORT_RECENT
         self._config.set("meeting.list_sort", next_mode)
@@ -1323,7 +1340,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         had_detail = bool(keep)
         if self._batch_mode:
             if not records:
-                if not self._flush_bound_title(sync=True) or not self._save_notes_draft() or not self._save_record_notes():
+                if not self._save_detail_drafts():
                     return
                 self._detail_id = ""
                 self._clear_detail(clear_status=had_detail)
@@ -1340,7 +1357,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             if first_item is not None:
                 self._list.scrollToItem(first_item)
         elif not records and not getattr(self._ctrl, "importing_media", False):
-            if not self._flush_bound_title(sync=True) or not self._save_notes_draft() or not self._save_record_notes():
+            if not self._save_detail_drafts():
                 return
             self._detail_id = ""
             self._clear_detail(clear_status=had_detail)
@@ -1383,11 +1400,19 @@ class MeetingPage(MeetingPageDelegates, QWidget):
 
     def _minutes_markers(self) -> dict[str, str]:
         """Meeting id → minutes job state shown in its list row."""
-        markers = {job.meeting_id: "纪要生成失败" if job.failed else "纪要排队中"
-                   for job in self._store.generation_queue()}
+        def kind(template_id: str) -> str:
+            return "精整" if template_id and self._is_refinement(template_id) else "纪要"
+
+        markers: dict[str, str] = {}
+        for job in self._store.generation_queue():
+            word = kind(getattr(job, "template_id", ""))
+            markers[job.meeting_id] = (
+                (f"{word}生成失败" if word == "纪要" else "精整失败") if job.failed else f"{word}排队中"
+            )
         self._listed_generating = self._ctrl.generating_for
         if self._listed_generating:
-            markers[self._listed_generating] = "纪要生成中"
+            word = kind(str(getattr(self._ctrl, "generating_template_id", "") or ""))
+            markers[self._listed_generating] = "纪要生成中" if word == "纪要" else "原文精整中"
         return markers
 
     def _build_list_row(self, record: MeetingRecord, minutes: str = "") -> QWidget:
@@ -1427,7 +1452,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
                 break
 
     def _perform_search(self) -> None:
-        if not self._flush_bound_title(sync=True) or not self._save_notes_draft() or not self._save_record_notes():
+        if not self._save_detail_drafts():
             self._search_edit.blockSignals(True)
             self._search_edit.setText(self._search_query)
             self._search_edit.blockSignals(False)
@@ -1532,39 +1557,28 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             return
         meeting_id = str(items[0].data(Qt.ItemDataRole.UserRole) or "")
         if meeting_id != self._detail_id:
-            if not self._flush_bound_title(sync=True):
-                self._list.blockSignals(True)
-                for index in range(self._list.count()):
-                    item = self._list.item(index)
-                    if item.data(Qt.ItemDataRole.UserRole) == self._detail_id:
-                        self._list.setCurrentItem(item)
-                        break
-                self._list.blockSignals(False)
+            was_editing_notes = self._editing_notes
+            status_before = "" if self._status_label.isHidden() else self._status_label.text()
+            if not self._save_detail_drafts(announce=True):
+                with QSignalBlocker(self._list):
+                    for index in range(self._list.count()):
+                        item = self._list.item(index)
+                        if item.data(Qt.ItemDataRole.UserRole) == self._detail_id:
+                            self._list.setCurrentItem(item)
+                            break
                 return
-            if not self._save_notes_draft(announce=True):
-                self._list.blockSignals(True)
-                for index in range(self._list.count()):
-                    item = self._list.item(index)
-                    if item.data(Qt.ItemDataRole.UserRole) == self._detail_id:
-                        self._list.setCurrentItem(item)
-                        break
-                self._list.blockSignals(False)
-                return
-            if not self._save_record_notes():
-                self._list.blockSignals(True)
-                for index in range(self._list.count()):
-                    item = self._list.item(index)
-                    if item.data(Qt.ItemDataRole.UserRole) == self._detail_id:
-                        self._list.setCurrentItem(item)
-                        break
-                self._list.blockSignals(False)
-                return
+            draft_announced = (
+                was_editing_notes
+                and not self._status_label.isHidden()
+                and self._status_label.text() != status_before
+            )
             self._audio_player.stop()
             self._materials_toggle.setChecked(False)
             self._transcript_highlight = -1
             self._citation_return = None
             self._correcting_speakers = False
-            self._status_label.hide()
+            if not draft_announced:
+                self._status_label.hide()
             self._detail_id = meeting_id
             self._notes_view.restore_reading_position(0)
             self._transcript_view.restore_reading_position(0)
@@ -1585,7 +1599,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
     def _set_batch_mode(self, enabled: bool) -> None:
         enabled = bool(enabled)
         if enabled and not self._batch_mode:
-            if not self._flush_bound_title(sync=True) or not self._save_notes_draft() or not self._save_record_notes():
+            if not self._save_detail_drafts():
                 self._selection_mode_btn.blockSignals(True)
                 self._selection_mode_btn.setChecked(False)
                 self._selection_mode_btn.blockSignals(False)
@@ -1704,6 +1718,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._audio_player.hide()
             self._detail_find_bar.hide()
             self._content_hint.hide()
+            self._review_action_row.hide()
             self._integrity_banner.hide()
             self._empty_speech_bar.hide()
             self._tail_recover_bar.hide()
@@ -1735,7 +1750,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             confirmed = confirm_batch_delete(self, len(ended), len(live), title=one_title)
         if not confirmed:
             return
-        if not self._flush_bound_title(sync=True) or not self._save_notes_draft() or not self._save_record_notes():
+        if not self._save_detail_drafts():
             return
         ended_audio_paths = [record.audio_path for record in ended_records if record.audio_path]
         temp_wav_targets = self._audio_player.collect_temp_wavs_for_audio_paths(ended_audio_paths)
@@ -1851,6 +1866,20 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._search_edit.blockSignals(False)
         self._perform_search()
 
+    def show_promoted_meeting(self, meeting_id: str) -> None:
+        """Open a meeting just created from history on the result tab with the next step spelled out."""
+        self.show_meeting(meeting_id)
+        if self._detail_id != meeting_id:
+            return
+        self._switch_tab(0)
+        if not minutes_settings_complete(self._config):
+            step = "先点「配置 AI 接口」，再生成纪要或整理原文。"
+        elif self._is_refinement():
+            step = "点「整理原文」开始，或换一个模板生成纪要。"
+        else:
+            step = "选择模板后点「生成纪要」开始整理。"
+        self._set_status("已从历史转为会议。" + step)
+
     def show_meeting(self, meeting_id: str) -> None:
         """Open a meeting in the browse view (after it ended, or from a notice)."""
         if (
@@ -1861,7 +1890,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         ):
             self._show_ended_meeting(meeting_id, unsaved_live=self._has_unsaved_record_notes())
             return
-        if not self._flush_bound_title(sync=True) or not self._save_notes_draft() or not self._save_record_notes():
+        if not self._save_detail_drafts():
             return
         if meeting_id != self._detail_id:
             self._audio_player.stop()
@@ -1949,13 +1978,15 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self.clear_system_silent_warning()
         self._live_new_msg_btn.hide()
         title_saved = self._flush_bound_title(sync=True)
+        participants_saved = self._save_participants()
+        agenda_saved = self._save_agenda()
         notes_saved = self._save_notes_draft()
         other_record_unsaved = (
             bool(self._record_notes_meeting_id)
             and self._record_notes_meeting_id != meeting_id
             and not self._save_record_notes()
         )
-        if not title_saved or not notes_saved or other_record_unsaved:
+        if not title_saved or not participants_saved or not agenda_saved or not notes_saved or other_record_unsaved:
             self._stack.setCurrentIndex(PAGE_BROWSE)
             self._start_btn.setVisible(True)
             self.refresh()
@@ -2037,7 +2068,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._audio_player.play()
 
     def _clear_detail(self, *, clear_status: bool = True) -> None:
-        if not self._flush_bound_title(sync=True) or not self._save_notes_draft() or not self._save_record_notes():
+        if not self._save_detail_drafts():
             return
         self._audio_player.unload_source()
         self._audio_player.hide()
@@ -2217,6 +2248,21 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._sync_notes_state(notes)
         return configured, generating, blocked, markdown
 
+    def _active_partial_draft(self) -> PartialDraft | None:
+        if not self._detail_id or self._ctrl.generating_for == self._detail_id:
+            return None
+        draft_fn = getattr(self._ctrl, "partial_generation_draft", None)
+        if not callable(draft_fn):
+            return None
+        chosen = str(self._template_combo.currentData() or "general")
+        cache = self._render_drafts
+        if cache is None:
+            return draft_fn(self._detail_id, template_id=chosen)
+        key = (self._detail_id, chosen)
+        if key not in cache:
+            cache[key] = draft_fn(self._detail_id, template_id=chosen)
+        return cache[key]
+
     def _render_detail_notes_view(
         self,
         record: MeetingRecord,
@@ -2237,6 +2283,15 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._notes_view.set_reading_markdown(
                 link_citations(notes_for_display(markdown, record.display_title))
             )
+            return
+        partial = None if generating else self._active_partial_draft()
+        if partial is not None and partial.markdown:
+            if partial.is_refinement:
+                self._notes_view.set_reading_html(refinement_html(partial.markdown))
+            else:
+                self._notes_view.set_reading_markdown(
+                    link_citations(notes_for_display(partial.markdown, record.display_title))
+                )
             return
         self._notes_view.clear()
         if generating:
@@ -2301,7 +2356,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._transcript_html(
                 lines, names, links=True, highlight=self._transcript_highlight,
                 show_speakers=self._transcript_has_speakers, show_times=self._transcript_has_times,
-                label_unknown=record.source != IMPORT_SOURCE,
+                label_unknown=record.source != IMPORT_SOURCE and not is_promoted_dictation(record),
                 playable=has_audio,
             )
         )
@@ -2318,6 +2373,16 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._retry_names_btn.setEnabled(name_failed and not generating)
 
     def _render_detail(self) -> None:
+        # Reconstructing a draft validates the whole transcript. Share the result
+        # across controls only for this render, including a missing draft.
+        previous = self._render_drafts
+        self._render_drafts = {}
+        try:
+            self._render_detail_contents()
+        finally:
+            self._render_drafts = previous
+
+    def _render_detail_contents(self) -> None:
         self._live_ui.sync_speaker_undo_buttons()
         importing = bool(getattr(self._ctrl, "importing_media", False))
         if importing and self._import_owns_detail:
@@ -2391,11 +2456,18 @@ class MeetingPage(MeetingPageDelegates, QWidget):
     def _sync_result_actions(self, notes) -> None:
         label = self._result_label(notes)
         has_notes = notes is not None and bool(notes.markdown)
+        partial = None if self._editing_notes else self._active_partial_draft()
         if minutes_settings_complete(self._config):
             if self._is_refinement():
-                action = "重新整理" if has_notes and self._is_refinement(notes.template_id) else "整理原文"
+                if partial is not None:
+                    action = "继续整理"
+                else:
+                    action = "重新整理" if has_notes and self._is_refinement(notes.template_id) else "整理原文"
             else:
-                action = "重新生成" if has_notes else "生成纪要"
+                if partial is not None:
+                    action = "继续生成"
+                else:
+                    action = "重新生成" if has_notes else "生成纪要"
             self._generate_btn.setText(action)
             self._generate_btn.setAccessibleName(action)
         self._template_combo.setToolTip(str(self._template_combo.currentData(Qt.ItemDataRole.ToolTipRole) or ""))
@@ -2427,10 +2499,16 @@ class MeetingPage(MeetingPageDelegates, QWidget):
 
     def _sync_edit_button(self, record, notes, markdown: str, generating: bool) -> None:
         ended = record.status != STATUS_LIVE
+        partial = None if (generating or markdown or self._editing_notes) else self._active_partial_draft()
         if self._editing_notes:
             self._edit_btn.setText("保存修改")
         elif not markdown and ended:
-            self._edit_btn.setText("手写纪要")
+            if partial is not None and partial.markdown:
+                self._edit_btn.setText("基于草稿编辑")
+            elif self._is_refinement():
+                self._edit_btn.setText("手写正文")
+            else:
+                self._edit_btn.setText("手写纪要")
         else:
             self._edit_btn.setText("编辑正文")
         self._edit_btn.setEnabled(not generating and (bool(markdown) or self._editing_notes or ended))
@@ -2439,8 +2517,10 @@ class MeetingPage(MeetingPageDelegates, QWidget):
                 tip = "会议进行中，结束后可以手写纪要"
             else:
                 tip = f"还没有{self._result_label(notes)}可编辑"
-        elif self._edit_btn.text() == "手写纪要":
-            tip = "还没有 AI 纪要时，可以直接写下正文"
+        elif self._edit_btn.text() == "基于草稿编辑":
+            tip = "以当前已完成的分段草稿为底稿继续手动编辑"
+        elif self._edit_btn.text() in ("手写纪要", "手写正文"):
+            tip = f"还没有 AI {self._result_label(notes)}时，可以直接写下正文"
         else:
             tip = "直接修改" + self._result_label(notes) + "文本"
         self._edit_btn.setToolTip(tip)
@@ -2459,12 +2539,21 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._paint_notes_state()
             return
         result_label = self._result_label(notes)
+        partial = None if self._editing_notes else self._active_partial_draft()
         if self._editing_notes:
             state = "正在编辑 · 尚未保存"
         elif notes is None or not notes.markdown:
-            state = "尚未整理原文" if self._is_refinement() else "尚未生成纪要"
+            if partial is not None:
+                state = f"部分完成（已完成 {partial.completed_chunks}/{partial.total_chunks} 段 · 待继续）"
+            else:
+                state = "尚未整理原文" if self._is_refinement() else "尚未生成纪要"
         else:
             state = "已手动编辑" if notes.user_edited else "AI 生成"
+            badge = quality_badge_for_notes(notes, template=get_template(notes.template_id, self._custom_templates()))
+            if badge:
+                state += " · " + badge
+            if partial is not None:
+                state += f" · 新草稿已完成 {partial.completed_chunks}/{partial.total_chunks} 段"
         if notes is not None and notes.transcript_changed:
             state += f" · 文字稿已更正，{result_label}需核对，建议重新生成"
         elif notes is not None and "（待核对）" in notes.markdown:
@@ -2548,7 +2637,8 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             )
             row.setContentsMargins(10, 4, 6, 4)
             return
-        stale = "需核对" in self._notes_state.text()
+        state_text = self._notes_state.text()
+        stale = any(cue in state_text for cue in ("需核对", "部分保留原话", "分段顺序", "部分完成"))
         self._state_row.setStyleSheet("QWidget#meetingState { background: transparent; border: none; }")
         self._notes_state.setStyleSheet(
             f"color: {tok.AMBER_TEXT if stale else tok.TEXT_SEC}; font-size: {tok.TYPE_FOOTNOTE}px;"
@@ -2573,8 +2663,9 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._return_notes_btn.setVisible(transcript and bool(self._citation_return and self._citation_return[0] == self._detail_id))
         review = self._speaker_review_hint()
         if transcript:
+            can_name = not self._speaker_btn.isHidden()
             hint = ("点击发言旁的「更正」修改这一段的归属。" if self._correcting_speakers else
-                    "移到段落上或按 Enter 编辑，可在光标处拆分。点击姓名可命名。"
+                    ("移到段落上或按 Enter 编辑，可在光标处拆分。" + ("点击姓名可命名。" if can_name else ""))
                     if self._transcript_editable else
                     "正在生成，完成前不能修改文字稿。" if self._ctrl.generating_for == self._detail_id else
                     "有可编辑的段落后，可以把鼠标移到段落上修改。")
@@ -2603,7 +2694,21 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._content_hint.setVisible(bool(hint))
         generating_now = self._ctrl.generating_for == self._detail_id
         show_review_actions = bool(review) and not self._batch_mode and not generating_now
+        resolved_notes = self._resolve_notes(notes)
+        has_result = resolved_notes is not None and bool((resolved_notes.markdown or "").strip())
+        # With a saved result the main button already offers 「重新生成」; only the review link stays.
+        self._continue_generate_btn.setVisible(not has_result)
+        label = self._review_generate_label()
+        self._continue_generate_btn.setText(label)
+        self._continue_generate_btn.setAccessibleName(label)
         self._review_action_row.setVisible(show_review_actions)
+
+    def _review_generate_label(self) -> str:
+        if not minutes_settings_complete(self._config):
+            return "配置 AI 接口"
+        if self._active_partial_draft() is not None:
+            return "继续整理" if self._is_refinement() else "继续生成"
+        return "整理原文" if self._is_refinement() else "生成纪要"
 
     def _speaker_review_hint(self) -> str:
         if not self._detail_id or self._batch_mode:
@@ -2611,15 +2716,22 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         record = self._store.get_meeting(self._detail_id)
         if record is None or record.status == STATUS_LIVE:
             return ""
-        from sayink.speaker_naming import format_speaker_review, speaker_intro_conflict, summarize_speakers
+        from sayink.speaker_naming import (
+            format_speaker_review, speaker_intro_conflict, speaker_review_has_issues, summarize_speakers,
+        )
 
         segments = self._store.get_segments(self._detail_id)
         lines = transcript_lines(segments, record.started_at)
         names = self._ctrl.speaker_names(self._detail_id)
+        summary = summarize_speakers(lines, names)
+        notes = self._store.get_notes(self._detail_id)
+        has_result = notes is not None and bool((notes.markdown or "").strip())
         text = format_speaker_review(
-            summarize_speakers(lines, names),
+            summary,
             offer_generate=self._ctrl.generating_for != self._detail_id,
+            generate_label=None if has_result else self._review_generate_label(),
         )
+        extra = ""
         rows = {int(row.speaker_id): row for row in self._store.get_speakers(self._detail_id)}
         for sid, name in sorted(names.items()):
             row = rows.get(int(sid))
@@ -2627,10 +2739,13 @@ class MeetingPage(MeetingPageDelegates, QWidget):
                 continue
             conflict = speaker_intro_conflict(lines, int(sid), name)
             if conflict:
-                text += f"说话人{sid}锁定为{name}，自报已是{conflict}。"
+                extra += f"说话人{sid}锁定为{name}，自报已是{conflict}。"
         if self._detail_id in self._ctrl.speaker_name_save_failed:
-            text += "文字稿已保存，姓名未保存。可点「重试保存姓名」。"
-        return text
+            extra += "文字稿已保存，姓名未保存。可点「重试保存姓名」。"
+        if has_result and not extra and not speaker_review_has_issues(summary):
+            # Everyone is named and nothing is pending: the result is what matters now.
+            return ""
+        return text + extra
 
     def _focus_speaker_review(self) -> None:
         self._tab_transcript.click()
@@ -2655,7 +2770,10 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         if self._editing_notes:
             return self._notes_edit.toPlainText()
         resolved = self._resolve_notes(notes)
-        if resolved is None:
+        if resolved is None or not (resolved.markdown or "").strip():
+            partial = self._active_partial_draft()
+            if partial is not None and (partial.markdown or "").strip():
+                return partial.markdown
             return ""
         if self._detail_id and not resolved.user_edited:
             refreshed = self._ctrl.rendered_minutes_markdown(self._detail_id)
@@ -2670,7 +2788,12 @@ class MeetingPage(MeetingPageDelegates, QWidget):
 
         resolved = self._resolve_notes(notes)
         result_label = self._result_label(resolved)
-        label = "复制草稿" if self._editing_notes else "复制" + result_label
+        is_partial = (
+            not self._editing_notes
+            and (resolved is None or not (resolved.markdown or "").strip())
+            and self._active_partial_draft() is not None
+        )
+        label = "复制草稿" if (self._editing_notes or is_partial) else "复制" + result_label
         self._copy_btn.setText(label)
         self._copy_btn.setAccessibleName(label)
         shortcut = "" if self._editing_notes else " · Ctrl+C"
@@ -2756,11 +2879,50 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         gaps = gap_fn(meeting_id, rec.started_at if rec is not None else 0) if (callable(gap_fn) and meeting_id and rec is not None) else []
         return splice_asr_gaps_into_html(base_html, lines, gaps)
 
+    def notes_state_text(self) -> str:
+        return self._notes_state.text()
+
+    def generate_action_text(self) -> str:
+        return self._generate_btn.text()
+
+    def displayed_notes_text(self) -> str:
+        return self._notes_view.toPlainText()
+
+    def highlighted_transcript_index(self) -> int:
+        return self._transcript_highlight
+
+    def activate_notes_citation(self, href: str) -> None:
+        from PyQt6.QtCore import QUrl
+
+        self._on_notes_link(QUrl(href))
+
     def _on_notes_link(self, url) -> None:
         if url.scheme() == "ts" and url.path().isdigit():
             self._jump_to_transcript(int(url.path()) * 1000)
+        elif url.scheme() == "src" and url.path().isdigit():
+            self._jump_to_source_id(int(url.path()))
         elif url.scheme() in ("http", "https"):
             QDesktopServices.openUrl(url)
+
+    def _jump_to_source_id(self, source_id: int) -> None:
+        """Jump directly to the 1-based spoken transcript line cited by ``[#N]``."""
+        if 1 <= self._source_filter.currentIndex() <= 3:
+            self._source_filter.setCurrentIndex(0)
+        index = int(source_id) - 1
+        if index < 0 or index >= len(self._transcript_offsets):
+            self._set_status("未找到对应的原始发言段落", transient=True)
+            return
+        if self._content_stack.currentIndex() == 0:
+            self._citation_return = (self._detail_id, self._notes_view.verticalScrollBar().value())
+        self._transcript_highlight = index
+        self._switch_tab(1)
+        self._render_detail()
+        self._transcript_view._reading_timer.stop()
+        self._transcript_view.scrollToAnchor(f"seg{index}")
+        notes = self._store.get_notes(self._detail_id) if self._detail_id else None
+        if notes is not None and notes.transcript_changed:
+            # [#N] counts paragraphs; a split or merge after generation shifts the count.
+            self._set_status("文字稿在生成后改过段落，[#编号] 定位可能偏移，请在附近核对。", transient=True)
 
     def _jump_to_transcript(self, offset_ms: int) -> None:
         """Show the transcript line a minutes citation or mark points at."""
@@ -3147,6 +3309,8 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         notes = self._store.get_notes(self._detail_id)
         if notes is None or not notes.markdown:
             return True
+        if not notes.user_edited and self._active_partial_draft() is not None:
+            return True
         box = QMessageBox(self)
         label = self._result_label()
         box.setWindowTitle("重新整理原文" if self._is_refinement() else "重新生成纪要")
@@ -3293,8 +3457,15 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._switch_tab(0)
             self._render_detail()
             if not self._batch_mode:
+                notes = self._store.get_notes(meeting_id)
+                badge = quality_badge_for_notes(notes)
                 if self._result_label() == "精整正文":
-                    done = "原文已精整，可切换到文字稿核对重要内容。"
+                    if "部分保留原话" in badge:
+                        done = f"原文已精整（{badge}），可切换到文字稿核对重要内容。"
+                    else:
+                        done = "原文已精整，可切换到文字稿核对重要内容。"
+                elif "分段顺序" in badge:
+                    done = "纪要已生成（按已完成分段顺序保留），可切换到文字稿核对。"
                 elif self._transcript_has_times:
                     done = "纪要已生成，可点击时间戳核对文字稿。"
                 else:
@@ -3322,58 +3493,6 @@ class MeetingPage(MeetingPageDelegates, QWidget):
     def _on_generation_queued(self, meeting_id: str) -> None:
         self.refresh()
 
-    def _save_notes_draft(self, *, announce: bool = False) -> bool:
-        if not self._editing_notes or not self._detail_id:
-            return True
-        text = self._notes_edit.toPlainText()
-        notes = self._store.get_notes(self._detail_id)
-        if not self._draft_untouched(text, notes):
-            if not self._ctrl.save_user_markdown(self._detail_id, text):
-                self._set_status("修改尚未保存，请重试；可先复制草稿保留内容。")
-                return False
-            if text.strip():
-                self._drafts.user_markdown_backups[self._detail_id] = text
-            if announce:
-                self._set_status("已自动保存草稿，可在「更多 → 恢复上一版」撤回。", transient=True)
-        self._editing_notes = False
-        return True
-
-    def _cancel_edit_notes(self) -> None:
-        if not self._editing_notes:
-            return
-        notes = self._store.get_notes(self._detail_id) if self._detail_id else None
-        original = notes.markdown if notes is not None else ""
-        draft = self._notes_edit.toPlainText()
-        if draft != original:
-            from sayink.ui.prompts import confirm_box
-
-            label = self._result_label()
-            box, discard = confirm_box(
-                self,
-                "放弃未保存修改",
-                f"放弃本次对{label}的未保存修改？",
-                accept="放弃修改",
-                cancel="继续编辑",
-                destructive=True,
-                informative_text="放弃后将恢复为编辑前的已保存内容。",
-            )
-            from sayink.ui.prompts import retire_modal_dialog
-
-            try:
-                with _quiet_tooltips(self):
-                    box.exec()
-                confirmed_discard = box.clickedButton() == discard
-            finally:
-                retire_modal_dialog(box)
-            if not confirmed_discard:
-                return
-        self._notes_edit.blockSignals(True)
-        self._notes_edit.setPlainText(original)
-        self._notes_edit.blockSignals(False)
-        self._editing_notes = False
-        self._render_detail()
-        self._set_status("已取消编辑，恢复修改前内容。", transient=True)
-
     def try_leave(self) -> bool:
         """Save open drafts before another page covers this one.
 
@@ -3383,6 +3502,8 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             return True
         self._audio_player.stop()
         if not self._flush_bound_title(sync=True):
+            return False
+        if not self._save_participants() or not self._save_agenda():
             return False
         if not self.flush_pending_user_notes():
             self._set_status("笔记尚未保存，输入已保留。")
@@ -3399,6 +3520,8 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             # Hiding to the tray must not commit a half-deleted draft over the
             # saved minutes. The editor, its text and its undo stack stay put.
             self._flush_bound_title(sync=True)
+            self._save_participants()
+            self._save_agenda()
             self._save_record_notes()
             self._flush_stashed_live_notes()
         super().hideEvent(event)
@@ -3526,18 +3649,14 @@ class MeetingPage(MeetingPageDelegates, QWidget):
                 return True
         return super().eventFilter(obj, event)
 
-    def _save_open_minutes(self) -> None:
-        if not self._editing_notes:
-            return
-        if not self._save_notes_draft():
-            return
-        self._set_status("修改已保存")
-        self._render_detail()
-
     def unsaved_exit_draft(self) -> str | None:
         """Save what we can. Return text that did not land, so exit can ask first."""
         if not self._flush_bound_title(sync=True):
             return (self._detail_title.text() if hasattr(self, "_detail_title") else "") or " "
+        if not self._save_participants():
+            return (self._participants_edit.text() if hasattr(self, "_participants_edit") else "") or " "
+        if not self._save_agenda():
+            return (self._materials_agenda.toPlainText() if hasattr(self, "_materials_agenda") else "") or " "
         if not self.flush_pending_user_notes():
             return (self._user_notes.toPlainText() if hasattr(self, "_user_notes") else "") or " "
         if not self._save_record_notes():
@@ -3565,9 +3684,8 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._record_notes.setMaximumHeight(desired)
 
     def _on_materials_toggled(self, checked: bool) -> None:
-        self._materials_scroll.setVisible(bool(checked))
-        summary = getattr(self, "_materials_summary_text", "会议资料") or "会议资料"
-        self._materials_toggle.setText(f"收起{summary}" if checked else f"展开{summary}")
+        from sayink.ui import meeting_workspace_chrome as mwc
+        mwc.on_materials_toggled(self, checked)
 
     def _has_unsaved_record_notes(self) -> bool:
         if not hasattr(self, "_record_notes"):
@@ -3587,137 +3705,20 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         return ok
 
     def _show_materials(self, record) -> None:
-        stashed = self._drafts.pop_promotable_live_note(
-            self._store, record.id, self._record_notes.toPlainText()
-        )
-        if stashed is not None:
-            self._record_notes.blockSignals(True)
-            self._record_notes.setPlainText(stashed)
-            self._record_notes.blockSignals(False)
-            self._record_notes_timer.start()
-        marks = self._store.get_marks(record.id)
-        agenda = (record.agenda or "").strip()
-        # A refresh must not copy one meeting's notes into the next, or wipe
-        # keystrokes that have not reached the database yet.
-        same_meeting = self._drafts.record_notes_meeting_id == record.id
-        unsaved = (
-            same_meeting
-            and self._drafts.record_notes_dirty
-            and self._record_notes.toPlainText() != (record.notes_user or "")
-        )
-        pending = same_meeting and (self._record_notes_timer.isActive() or unsaved)
-        if not pending and (not same_meeting or not self._record_notes.hasFocus()):
-            self._record_notes.blockSignals(True)
-            self._record_notes.setPlainText(record.notes_user or "")
-            self._record_notes.blockSignals(False)
-            self._drafts.record_notes_dirty = False
-        self._drafts.record_notes_meeting_id = record.id
-        notes_text = self._record_notes.toPlainText().strip()
-        has = bool(
-            agenda
-            or (record.notes_user or "").strip()
-            or (same_meeting and notes_text)
-            or unsaved
-            or marks
-        )
-        summary_bits: list[str] = []
-        if agenda:
-            summary_bits.append("议程")
-        if notes_text or (record.notes_user or "").strip():
-            summary_bits.append("我的笔记")
-        if marks:
-            summary_bits.append(f"{len(marks)} 处标记")
-        self._materials_summary_text = (
-            f"会议资料（{' · '.join(summary_bits)}）" if summary_bits else
-            ("会议资料（补充参会人 / 议程 / 我的笔记）" if record.status != STATUS_LIVE else "会议资料")
-        )
-        self._materials.setVisible(has or record.status != STATUS_LIVE)
-        if hasattr(self, "_participants_edit") and not self._participants_edit.hasFocus():
-            self._participants_edit.setText(record.participants or "")
-        if unsaved and not self._materials_toggle.isChecked():
-            self._materials_toggle.setChecked(True)
-        self._on_materials_toggled(self._materials_toggle.isChecked())
-        self._sync_record_notes_height()
-        self._materials_agenda.setVisible(bool(agenda))
-        self._materials_agenda.setText(("议程：" + agenda) if agenda else "")
-        marks_html = "".join(
-            f"<p style='margin:0 0 4px 0'>"
-            f"<a href='ts:{max(0, int(mark.offset_ms)) // 1000}' "
-            f"style='color:{tok.ACCENT}; text-decoration:none;'>[{format_timestamp(mark.offset_ms)}]</a> "
-            f"{html.escape(mark.note) or '标记'}</p>"
-            for mark in marks
-        )
-        self._materials_marks_label.setVisible(bool(marks))
-        self._record_marks.setVisible(bool(marks))
-        if marks:
-            mark_h = min(76, max(32, len(marks) * 22 + 12))
-            self._record_marks.setMaximumHeight(mark_h)
-        if marks_html != self._drafts.record_marks_html:
-            self._drafts.record_marks_html = marks_html
-            self._record_marks.setHtml(marks_html)
+        from sayink.ui import meeting_workspace_chrome as mwc
+        mwc.show_materials(self, record)
 
     def _autosave_record_notes(self) -> None:
-        """Persist debounced post-meeting notes asynchronously without blocking the UI thread."""
-        meeting_id = self._drafts.record_notes_meeting_id
-        if not self._drafts.record_notes_dirty or not meeting_id or not hasattr(self, "_record_notes"):
-            return
-        text = self._record_notes.toPlainText()
-        record = self._store.get_meeting(meeting_id)
-        if record is None or (record.notes_user or "") == text:
-            self._drafts.record_notes_dirty = False
-            return
-        token = self._drafts.begin_record_notes_autosave()
-        history = getattr(self._store, "_history", None)
-        use_history = history is not None and not getattr(self._store, "disabled", False)
-        enqueued = self._drafts.enqueue_tracked(
-            history if use_history else None,
-            lambda: self._ctrl.update_meeting(meeting_id, notes_user=text),
-        )
-        if not enqueued:
-            if not self._drafts.settle_record_notes_write(
-                self._store, meeting_id, text, token, self._record_notes.toPlainText()
-            ):
-                self._set_status("笔记尚未保存，输入已保留。")
-            return
-        weak_self = weakref.ref(self)
-        history.enqueue_write(
-            lambda _conn: (page := weak_self()) is not None
-            and page._record_notes_write_settled.emit(meeting_id, text, token)
-        )
+        from sayink.ui import meeting_workspace_chrome as mwc
+        mwc.autosave_record_notes(self)
 
     def _on_record_notes_write_settled(self, meeting_id: str, text: str, token: int) -> None:
-        current = self._record_notes.toPlainText() if hasattr(self, "_record_notes") else ""
-        if not self._drafts.settle_record_notes_write(self._store, meeting_id, text, token, current):
-            self._set_status("笔记尚未保存，输入已保留。")
-            return
-        self._announce_materials_updated(meeting_id)
+        from sayink.ui import meeting_workspace_chrome as mwc
+        mwc.on_record_notes_write_settled(self, meeting_id, text, token)
 
     def _save_record_notes(self) -> bool:
-        """Write the post-meeting notes at a navigation/export/exit boundary."""
-        timer = getattr(self, "_record_notes_timer", None)
-        if timer is not None:
-            timer.stop()
-        meeting_id = self._drafts.record_notes_meeting_id
-        if not self._drafts.record_notes_dirty or not meeting_id or not hasattr(self, "_record_notes"):
-            return self._flush_stashed_live_notes()
-        text = self._record_notes.toPlainText()
-        record = self._store.get_meeting(meeting_id)
-        if record is None or (record.notes_user or "") == text:
-            self._drafts.record_notes_dirty = False
-            return self._flush_stashed_live_notes()
-        # Keep the debounce running across the write. A refresh that sneaks in
-        # while the writer is behind must not replace these keystrokes.
-        if timer is not None:
-            timer.start()
-        self._ctrl.update_meeting(meeting_id, notes_user=text)
-        saved = self._store.get_meeting(meeting_id) if self._store.flush() else None
-        if saved is None or saved.notes_user != text:
-            self._set_status("笔记尚未保存，输入已保留。")
-            return False
-        self._drafts.record_notes_dirty = False
-        if timer is not None:
-            timer.stop()
-        return self._flush_stashed_live_notes()
+        from sayink.ui import meeting_workspace_chrome as mwc
+        return mwc.save_record_notes(self)
 
     trigger_generate = _generate
     trigger_batch_generate = _generate_selected_meetings

@@ -19,7 +19,14 @@ from sayink.minutes_prompts import TranscriptLine, speaker_label
 from sayink.polish_fidelity import normalized_number_tokens
 
 REFINE_CHUNK_CHARS = 1600  # Leave room for a near-verbatim reply in 4096 tokens.
+MAX_ADAPTIVE_REFINE_CHARS = 3600
 _UNIT_CHARS = 500
+_SEMANTIC_TOPIC_RE = re.compile(
+    r"^(?:接下来|下面我们|下一个(?:议题|问题|话题|事项|部分)|另外(?:一个|还有)?|"
+    r"换个话题|再(?:聊|看|讨论|说)(?:一下|看)?|回到刚才|最后(?:一个|一点)|"
+    r"第[一二三四五六七八九十]+(?:部分|个议题|个问题|点)[，,、：:\s])"
+)
+_SENTENCE_END_RE = re.compile(r"[。！？.!?][”\"」』）)]*\s*$")
 _FILLER_WORDS = ("嗯", "啊", "呃", "额", "唔", "哦", "噢", "那个", "就是说", "大家好", "你好", "谢谢", "再见")
 _FILLER = re.compile("(?:" + "|".join(_FILLER_WORDS) + ")+")
 
@@ -109,13 +116,38 @@ def _continued_modifier(left: RefinementUnit, right: RefinementUnit | None) -> s
     return modifier
 
 
-def refinement_chunks(lines: Sequence[TranscriptLine], *, max_chars: int = REFINE_CHUNK_CHARS) -> list[list[RefinementUnit]]:
+def _line_is_semantic_break(prev_line: TranscriptLine | None, cur_line: TranscriptLine) -> bool:
+    if prev_line is None:
+        return False
+    cur_text = (cur_line.text or "").lstrip()
+    if _SEMANTIC_TOPIC_RE.search(cur_text):
+        return True
+    if prev_line.time_known and cur_line.time_known:
+        prev_end = max(0, int(prev_line.offset_ms)) + max(0, int(prev_line.duration_ms or 0))
+        if int(cur_line.offset_ms) - prev_end >= 4_000:
+            return True
+    prev_text = (prev_line.text or "").rstrip()
+    return int(prev_line.speaker_id) != int(cur_line.speaker_id) and bool(_SENTENCE_END_RE.search(prev_text))
+
+
+def refinement_chunks(
+    lines: Sequence[TranscriptLine],
+    *,
+    max_chars: int = REFINE_CHUNK_CHARS,
+    allow_above_default: bool = False,
+    semantic_breaks: bool = False,
+) -> list[list[RefinementUnit]]:
     """Split even an unusually long ASR line without dropping a character."""
-    budget = max(200, min(int(max_chars), REFINE_CHUNK_CHARS))
+    ceiling = MAX_ADAPTIVE_REFINE_CHARS if allow_above_default else REFINE_CHUNK_CHARS
+    budget = max(200, min(int(max_chars), ceiling))
+    soft_target = int(budget * 0.72)
     unit_limit = min(_UNIT_CHARS, budget)
     units: list[RefinementUnit] = []
+    semantic_starts: set[int] = set()
+    prev_line: TranscriptLine | None = None
     for line in lines:
         remaining = line.text
+        first_slice = True
         while remaining:
             end = min(len(remaining), unit_limit)
             if end < len(remaining):
@@ -131,14 +163,26 @@ def refinement_chunks(lines: Sequence[TranscriptLine], *, max_chars: int = REFIN
                         word_start -= 1
                     if word_start >= end // 2:
                         end = word_start
-            units.append(RefinementUnit(len(units) + 1, line.speaker_id, remaining[:end]))
+            sid = len(units) + 1
+            if semantic_breaks and first_slice and _line_is_semantic_break(prev_line, line):
+                semantic_starts.add(sid)
+            units.append(RefinementUnit(sid, line.speaker_id, remaining[:end]))
             remaining = remaining[end:]
+            first_slice = False
+        prev_line = line
     chunks: list[list[RefinementUnit]] = []
     size = 0
     for unit in units:
-        if not chunks or size + len(unit.text) > budget:
+        at_semantic = (
+            semantic_breaks
+            and bool(chunks and chunks[-1])
+            and size >= soft_target
+            and unit.source_id in semantic_starts
+            and not _continued_modifier(chunks[-1][-1], unit)
+        )
+        if not chunks or size + len(unit.text) > budget or at_semantic:
             carry = []
-            if chunks and len(chunks[-1]) > 1:
+            if chunks and len(chunks[-1]) > 1 and not at_semantic:
                 last = chunks[-1][-1]
                 if len(last.text) + len(unit.text) <= budget and _continued_modifier(last, unit):
                     carry.append(chunks[-1].pop())
@@ -234,8 +278,13 @@ def split_refinement_units(units: Sequence[RefinementUnit]) -> tuple[list[Refine
 
 
 _ENGLISH = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[._+#-][A-Za-z0-9]+)*")
+# Pure greetings and backchannels may be dropped with the surrounding small talk.
+# Words that can carry a stance (yes, no, right, like, thanks-for-X) stay protected.
 _ENGLISH_SPOKEN_FILLERS = frozenset(
-    {"ok", "okay", "um", "uh", "hmm", "ah", "oh", "eh", "yeah", "yep", "well"}
+    {
+        "ok", "okay", "um", "uh", "hmm", "ah", "oh", "eh", "yeah", "yep", "well",
+        "hi", "hello", "hey", "bye", "mhm", "uh-huh",
+    }
 )
 _NEGATION = re.compile(r"不|没|未|无|别|\b(?:not|never|no|none|cannot)\b|n't", re.I)
 _NON_NEGATING = re.compile(
@@ -381,12 +430,29 @@ def _refinement_lines(text: str):
             yield "p" if line.strip() else "blank", line, None
 
 
+_INLINE_BOLD = re.compile(r"\*\*([^*\n]+?)\*\*")
+_GAP_NOTICE = re.compile(r"^\[(\d{1,}):(\d{2}):(\d{2})\s+([^\]\n]+)\]$")
+
+
+def _inline_html(content: str) -> str:
+    """Escape first, then turn ``**text**`` into bold and gap notices into transcript links."""
+    gap = _GAP_NOTICE.match(content.strip())
+    if gap is not None:
+        h, m, s, note = gap.groups()
+        seconds = int(h) * 3600 + int(m) * 60 + int(s)
+        return (
+            f"<a href='ts:{seconds}'>[{h}:{m}:{s}]</a> "
+            f"<span style='color:#B45309'>{html.escape(note)}</span>"
+        )
+    return _INLINE_BOLD.sub(r"<b>\1</b>", html.escape(content))
+
+
 def refinement_html(markdown: str) -> str:
     """Render supported blocks, keeping literal transcript HTML and inline symbols intact."""
     result = []
     for kind, group in groupby(_refinement_lines(markdown.strip()), key=lambda line: line[0]):
         lines = list(group)
-        contents = [html.escape(content) for _, content, _ in lines]
+        contents = [_inline_html(content) for _, content, _ in lines]
         if kind == "p":
             result.append("<p>" + "<br>".join(contents) + "</p>")
         elif kind == "h3":
@@ -655,12 +721,108 @@ def repair_refinement_readability(
     return validate_refinement({"paragraphs": repaired}, units, next_unit=next_unit)
 
 
-def render_refinement(payload: dict | None) -> str:
+def partition_refinement_paragraphs(
+    payload: dict | None,
+    units: Sequence[RefinementUnit],
+    *,
+    next_unit: RefinementUnit | None = None,
+) -> tuple[list[list[dict] | None], list[tuple[int, list[RefinementUnit], RefinementValidationError]]] | None:
+    """Partition an ordered, coverage-complete draft into valid paragraph slots and failing unit spans.
+
+    Returns ``None`` when source coverage itself is invalid (missing/reordered ids),
+    or when no model-produced paragraph passed validation (so local repair would
+    save nothing over a standard split).
+    """
+    try:
+        source_paragraphs = _checked_paragraphs(payload, units)
+    except RefinementValidationError:
+        return None
+    if len(units) < 3 or len(source_paragraphs) < 2:
+        return None
+    by_id = {u.source_id: u for u in units}
+    pos_by_id = {u.source_id: idx for idx, u in enumerate(units)}
+    slots: list[list[dict] | None] = []
+    failed_spans: list[tuple[int, list[RefinementUnit], RefinementValidationError]] = []
+    valid_unit_count = 0
+
+    for paragraph in source_paragraphs:
+        ids = paragraph["source_ids"]
+        sub_units = [by_id[i] for i in ids]
+        last_pos = pos_by_id[ids[-1]]
+        following = units[last_pos + 1] if last_pos + 1 < len(units) else next_unit
+        try:
+            checked = validate_refinement({"paragraphs": [paragraph]}, sub_units, next_unit=following)
+        except RefinementValidationError as exc:
+            if failed_spans and failed_spans[-1][0] == len(slots) - 1:
+                slot_idx, prev_units, first_err = failed_spans[-1]
+                failed_spans[-1] = (slot_idx, prev_units + sub_units, first_err)
+            else:
+                slot_idx = len(slots)
+                slots.append(None)
+                failed_spans.append((slot_idx, list(sub_units), exc))
+        else:
+            slots.append(checked)
+            valid_unit_count += len(sub_units)
+
+    if not failed_spans or valid_unit_count == 0:
+        return None
+    return slots, failed_spans
+
+
+def first_unit_ids_for_lines(
+    lines: Sequence[TranscriptLine], chunks: Sequence[Sequence[RefinementUnit]],
+) -> list[int]:
+    """First refinement unit id produced by each spoken line (long lines span several units)."""
+    units = [unit for chunk in chunks for unit in chunk]
+    total = len(units)
+    firsts: list[int] = []
+    pos = 0
+    for line in lines:
+        firsts.append(units[pos].source_id if pos < total else total + 1)
+        remaining = len(line.text or "")
+        while remaining > 0 and pos < total:
+            remaining -= len(units[pos].text)
+            pos += 1
+    return firsts
+
+
+def refinement_gap_anchors(
+    gap_anchors: Sequence[tuple[int, str]],
+    lines: Sequence[TranscriptLine],
+    chunks: Sequence[Sequence[RefinementUnit]],
+) -> list[tuple[int, str]]:
+    """Translate ``(spoken lines before gap, text)`` into ``(first unit id after gap, text)``."""
+    if not gap_anchors:
+        return []
+    firsts = first_unit_ids_for_lines(lines, chunks)
+    total = sum(len(chunk) for chunk in chunks)
+    out: list[tuple[int, str]] = []
+    for before, text in gap_anchors:
+        idx = int(before)
+        out.append((firsts[idx] if 0 <= idx < len(firsts) else total + 1, text))
+    return out
+
+
+def render_refinement(payload: dict | None, *, gap_anchors: Sequence[tuple[int, str]] = ()) -> str:
+    """Join paragraphs; recognition gaps go before the first paragraph that starts after them."""
     if not isinstance(payload, dict):
         return ""
-    blocks = [
-        p["text"].strip()
-        for p in (payload.get("paragraphs") or [])
-        if isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"].strip()
-    ]
+    pending = sorted(
+        ((int(anchor), str(text).strip()) for anchor, text in gap_anchors if str(text or "").strip()),
+        key=lambda item: item[0],
+    )
+    blocks: list[str] = []
+    next_gap = 0
+    for p in payload.get("paragraphs") or []:
+        if not isinstance(p, dict) or not isinstance(p.get("text"), str):
+            continue
+        ids = [i for i in (p.get("source_ids") or []) if type(i) is int]
+        if ids:
+            first = min(ids)
+            while next_gap < len(pending) and pending[next_gap][0] <= first:
+                blocks.append(pending[next_gap][1])
+                next_gap += 1
+        if p["text"].strip():
+            blocks.append(p["text"].strip())
+    blocks.extend(text for _, text in pending[next_gap:])
     return ("\n\n".join(blocks) + "\n") if blocks else ""

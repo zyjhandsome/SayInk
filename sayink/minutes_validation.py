@@ -37,11 +37,34 @@ def _coerce_item(raw_item, key: str) -> dict:
     raise LLMResponseError(f"纪要字段 {key} 的条目格式错误")
 
 
+def _coerce_source_ids(value) -> list[int]:
+    if not isinstance(value, list):
+        return []
+    out: list[int] = []
+    for raw in value:
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int) and raw > 0:
+            out.append(raw)
+        elif isinstance(raw, str) and raw.strip().lstrip("#").isdigit():
+            num = int(raw.strip().lstrip("#"))
+            if num > 0:
+                out.append(num)
+    return list(dict.fromkeys(out))
+
+
 def _coerce_text_fields(item: dict, key: str) -> None:
     """``null`` where the prompt asked for an empty string is a format the
     renderer already tolerates; only genuinely wrong types are errors."""
     for name, value in list(item.items()):
         if name == "points":
+            continue
+        if name == "source_ids":
+            ids = _coerce_source_ids(value)
+            if ids:
+                item["source_ids"] = ids
+            else:
+                item.pop("source_ids", None)
             continue
         if value is None:
             item[name] = ""
@@ -77,6 +100,13 @@ def _clean_points(points) -> list:
         else:
             raise LLMResponseError("议题要点格式错误")
         for name, value in list(point.items()):
+            if name == "source_ids":
+                ids = _coerce_source_ids(value)
+                if ids:
+                    point["source_ids"] = ids
+                else:
+                    point.pop("source_ids", None)
+                continue
             if value is None:
                 point[name] = ""
             elif not isinstance(value, str):

@@ -77,7 +77,7 @@ class MeetingPageDelegates:
         if not getattr(self._ctrl, "is_active", False):
             self._sync_live_return_banner()
             return
-        if not self._flush_bound_title(sync=True) or not self._save_notes_draft(announce=True) or not self._save_record_notes():
+        if not self._save_detail_drafts(announce=True):
             return
         self._audio_player.stop()
         self._stack.setCurrentIndex(PAGE_LIVE)
@@ -184,33 +184,136 @@ class MeetingPageDelegates:
         self._store.retitle_notes_heading(meeting_id, olds, new_title)
         self._store.flush()
 
-    def _save_participants(self) -> None:
-        meeting_id = self._detail_id
+    def _save_detail_drafts(self, *, announce: bool = False) -> bool:
+        """Keep the current meeting selected if any of its editors cannot save."""
+        return (
+            self._flush_bound_title(sync=True)
+            and self._save_participants()
+            and self._save_agenda()
+            and self._save_notes_draft(announce=announce)
+            and self._save_record_notes()
+        )
+
+    def _save_participants(self) -> bool:
+        meeting_id = getattr(self, "_participants_meeting_id", "") or self._detail_id
         edit = getattr(self, "_participants_edit", None)
         if not meeting_id or edit is None:
-            return
+            return True
         text = edit.text().strip()
         record = self._store.get_meeting(meeting_id)
         if record is None or (record.participants or "") == text:
-            return
-        if not self._ctrl.update_meeting(meeting_id, participants=text):
+            edit.setModified(False)
+            return True
+        if not self._ctrl.update_meeting(meeting_id, participants=text) or not self._store.flush():
+            edit.setModified(True)
             self._set_status("参会人尚未保存，输入已保留。")
-            return
-        if not self._store.flush():
-            self._set_status("参会人尚未保存，输入已保留。")
-            return
+            return False
+        edit.setModified(False)
         self._announce_materials_updated(meeting_id)
+        return True
 
-    @staticmethod
-    def _draft_untouched(text: str, notes) -> bool:
+    def _save_agenda(self) -> bool:
+        meeting_id = getattr(self, "_agenda_meeting_id", "") or self._detail_id
+        edit = getattr(self, "_materials_agenda", None)
+        if not meeting_id or edit is None or not hasattr(edit, "toPlainText"):
+            return True
+        text = edit.toPlainText().strip()
+        record = self._store.get_meeting(meeting_id)
+        if record is None or (record.agenda or "") == text:
+            edit.document().setModified(False)
+            return True
+        if not self._ctrl.update_meeting(meeting_id, agenda=text) or not self._store.flush():
+            edit.document().setModified(True)
+            self._set_status("议程尚未保存，输入已保留。")
+            return False
+        edit.document().setModified(False)
+        self._announce_materials_updated(meeting_id)
+        return True
+
+    def _draft_untouched(self, text: str, notes) -> bool:
         """True when the editor holds nothing beyond the saved notes.
 
         An empty 「手写纪要」 editor on a meeting without notes is not a draft:
         saving "" would only dequeue (or cancel) the AI minutes it is waiting for.
         """
-        if notes is None:
+        # Merely opening a partial result must never promote it to a manual version.
+        if text == self._drafts.partial_edit_text:
+            return True
+        if notes is None or not (notes.markdown or "").strip():
             return not text.strip()
         return text == notes.markdown
+
+    def _save_notes_draft(self, *, announce: bool = False, explicit: bool = False) -> bool:
+        if not self._editing_notes or not self._detail_id:
+            return True
+        text = self._notes_edit.toPlainText()
+        notes = self._store.get_notes(self._detail_id)
+        has_saved = notes is not None and bool((notes.markdown or "").strip())
+        if has_saved and not text.strip():
+            label = self._result_label(notes)
+            if explicit:
+                self._set_status(f"{label}内容不能为空；如需放弃修改请点「取消」。")
+                return False
+            self._notes_edit.blockSignals(True)
+            self._notes_edit.setPlainText(notes.markdown)
+            self._notes_edit.blockSignals(False)
+            self._editing_notes = False
+            if announce:
+                self._set_status(f"空白草稿未保存，已保留原{label}。", transient=True)
+            return True
+        if not self._draft_untouched(text, notes):
+            if not self._ctrl.save_user_markdown(self._detail_id, text):
+                self._set_status("修改尚未保存，请重试；可先复制草稿保留内容。")
+                return False
+            if text.strip():
+                self._drafts.user_markdown_backups[self._detail_id] = text
+            if announce:
+                self._set_status("已自动保存草稿，可在「更多 → 恢复上一版」撤回。", transient=True)
+        self._editing_notes = False
+        return True
+
+    def _cancel_edit_notes(self) -> None:
+        if not self._editing_notes:
+            return
+        notes = self._store.get_notes(self._detail_id) if self._detail_id else None
+        original = notes.markdown if notes is not None else ""
+        draft = self._notes_edit.toPlainText()
+        if draft != original and draft != self._drafts.partial_edit_text:
+            from sayink.ui.prompts import confirm_box, retire_modal_dialog
+
+            label = self._result_label()
+            box, discard = confirm_box(
+                self,
+                "放弃未保存修改",
+                f"放弃本次对{label}的未保存修改？",
+                accept="放弃修改",
+                cancel="继续编辑",
+                destructive=True,
+                informative_text="放弃后将恢复为编辑前的已保存内容。",
+            )
+            try:
+                with _quiet_tooltips(self):
+                    box.exec()
+                confirmed_discard = box.clickedButton() == discard
+            finally:
+                retire_modal_dialog(box)
+            if not confirmed_discard:
+                return
+        self._notes_edit.blockSignals(True)
+        self._notes_edit.setPlainText(original)
+        self._notes_edit.blockSignals(False)
+        self._editing_notes = False
+        self._render_detail()
+        self._set_status("已取消编辑，恢复修改前内容。", transient=True)
+
+    def _save_open_minutes(self) -> None:
+        if not self._editing_notes:
+            return
+        unchanged_partial = self._notes_edit.toPlainText() == self._drafts.partial_edit_text
+        if not self._save_notes_draft(explicit=True):
+            return
+        self._set_status("草稿未改动，已保留分段进度。" if unchanged_partial else "修改已保存")
+        self._render_detail()
 
     def _keep_open_draft(self, meeting_id: str) -> None:
         """A draft the user is still typing must not be replaced by the model."""

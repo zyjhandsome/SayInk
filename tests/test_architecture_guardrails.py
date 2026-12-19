@@ -35,6 +35,7 @@ STRICT_TYPED_PATHS = (
     SAYINK_DIR / "recognition_settings.py",
     SAYINK_DIR / "reload_coordinator.py",
     SAYINK_DIR / "output_pipeline.py",
+    SAYINK_DIR / "minutes_pipeline.py",
     SAYINK_DIR / "text_polisher.py",
     SAYINK_DIR / "llm",
     SAYINK_DIR / "platform",

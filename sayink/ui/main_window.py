@@ -765,9 +765,9 @@ class MainWindow(QWidget):
 
     def _open_promoted_meeting(self, meeting_id: str) -> None:
         self.show_page("meeting")
-        show_meeting = getattr(self._meeting, "show_meeting", None)
-        if callable(show_meeting):
-            show_meeting(meeting_id)
+        opener = getattr(self._meeting, "show_promoted_meeting", None) or getattr(self._meeting, "show_meeting", None)
+        if callable(opener):
+            opener(meeting_id)
 
     def _status_tone(self) -> str:
         """Semantic token for the status dot, from the typed state the engine

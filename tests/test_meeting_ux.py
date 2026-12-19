@@ -1767,12 +1767,20 @@ def test_meeting_page_defers_responsive_layout_and_flushes_on_live_resize_end(co
         assert page._browse_left.minimumWidth() == tok.WORKSPACE_LIST_MIN_WIDTH
         assert page._browse_left.isVisible() and page._detail_pane.isVisible()
 
+        # Reading the result does not require clicking inside its text.
+        page._tab_notes.click()
+        page._tab_notes.setFocus()
+        assert page._notes_view.isVisible() and not page._notes_view.hasFocus()
         # Explicit host_width passed during live resize is preserved across deferred flush
         set_live_resizing(shell, True)
         page.sync_viewport_width(520)
         assert page.is_compact_single_pane is False
         set_live_resizing(shell, False)
         assert page.is_compact_single_pane is True
+        assert page._notes_view.isVisible() and not page._browse_left.isVisible()
+        assert page.current_meeting_id == rec.id
+        page.show_compact_list()
+        assert page._browse_left.isVisible() and not page._detail_pane.isVisible()
     finally:
         page.cleanup()
         shell.close()
@@ -2112,3 +2120,159 @@ def test_first_generation_placeholder_does_not_ask_to_pick_a_template(meeting):
     assert "正在生成纪要" not in hint and "继续生成纪要" not in hint
     assert "核对发言人" not in hint and "纠正发言人" not in hint
 
+
+# ── walkthrough regressions (会议整理) ─────────────────────────────────────
+
+
+def test_clearing_the_editor_then_switching_away_keeps_the_saved_minutes(meeting):
+    page, controller, _history, record = meeting
+    other = controller.store.create_meeting(title="另一场会议")
+    controller.store.end_meeting(other.id, ended_at=other.started_at + 1_000)
+    assert controller.store.flush()
+    page.refresh()
+    saved = controller.store.get_notes(record.id).markdown
+    page._toggle_edit()
+    page._notes_edit.setPlainText("")
+    # The explicit save refuses an empty document and points at 「取消」.
+    page._toggle_edit()
+    assert page._editing_notes
+    assert "不能为空" in page._status_label.text()
+    # Leaving the meeting treats the blank draft as abandoned instead of saving it.
+    for row in range(page._list.count()):
+        if page._list.item(row).data(Qt.ItemDataRole.UserRole) == other.id:
+            page._list.setCurrentRow(row)
+            break
+    assert page._detail_id == other.id
+    assert "空白草稿未保存" in page._status_label.text()
+    assert controller.store.get_notes(record.id).markdown == saved
+    assert not page._editing_notes
+
+
+def test_ctrl_s_rejects_blank_minutes_and_keeps_the_editor_open(meeting):
+    page, controller, _history, record = meeting
+    saved = controller.store.get_notes(record.id).markdown
+    page._toggle_edit()
+    page._notes_edit.setPlainText("   \n")
+    QTest.keyClick(page._notes_edit, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+    assert page._editing_notes
+    assert "不能为空" in page._status_label.text()
+    assert controller.store.get_notes(record.id).markdown == saved
+    page._notes_edit.setPlainText("已核对的正文")
+    QTest.keyClick(page._notes_edit, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+    assert not page._editing_notes
+    assert controller.store.get_notes(record.id).markdown == "已核对的正文"
+
+
+@pytest.mark.parametrize("field, label", [("agenda", "议程"), ("participants", "参会人")])
+def test_search_preserves_unsaved_materials_until_retry(meeting, monkeypatch, field, label):
+    page, controller, _history, record = meeting
+    edit = page._materials_agenda if field == "agenda" else page._participants_edit
+    edit.setText("待保存" + label)
+    with monkeypatch.context() as mp:
+        mp.setattr(controller, "update_meeting", lambda *args, **kwargs: False)
+        page._search_edit.setText("没有匹配的会议")
+        page._perform_search()
+        assert page._search_query == "" and page._search_edit.text() == ""
+        assert page.current_meeting_id == record.id
+        page._render_detail()
+        assert edit.text() == "待保存" + label
+        assert label + "尚未保存" in page._status_label.text()
+    assert page.try_leave()
+    assert getattr(controller.store.get_meeting(record.id), field) == "待保存" + label
+
+
+def test_untouched_partial_refinement_survives_rename_copy_edit_and_navigation(meeting, monkeypatch):
+    import json
+    from unittest.mock import patch
+
+    from sayink.minutes_generator import MinutesWorker, request_fingerprint
+
+    page, controller, history, other = meeting
+    record = controller.store.create_meeting(title="断点续跑")
+    for seq in range(45):
+        history.enqueue(SegmentRecord(
+            record.id, seq, record.started_at + seq * 1000,
+            raw_text=f"第{seq + 1}段讨论发布计划和回滚预案。" * 3, speaker_id=1 + seq % 2,
+            trigger_mode="meeting", captured_at=record.started_at + seq * 1000,
+        ))
+    controller.store.end_meeting(record.id, ended_at=record.started_at + 60_000)
+    assert controller.store.flush()
+    request = controller._compose_minutes_request(record, "refine", use_notes=False)
+    worker = MinutesWorker(request)
+    chunks, system = worker._plan_refine_chunks(request.lines)
+    assert len(chunks) > 1
+    key = worker._step_key(system, worker._refine_prompt(chunks, 0))
+    payload = {"paragraphs": [{"source_ids": [u.source_id], "text": u.text} for u in chunks[0]]}
+    controller.store.save_generation_checkpoint(record.id, request_fingerprint(request), key, json.dumps(payload))
+    assert controller.store.flush()
+    page.show_meeting(record.id)
+    page._template_combo.setCurrentIndex(page._template_combo.findData("refine"))
+    assert page.generate_action_text() == "继续整理"
+    assert controller.rename_speaker(record.id, 1, "张三") is not None
+    with patch.object(controller, "partial_generation_draft", wraps=controller.partial_generation_draft) as lookup:
+        page._render_detail()
+        assert lookup.call_count == 1
+    assert f"1/{len(chunks)}" in page.notes_state_text()
+    assert page.generate_action_text() == "继续整理"
+    assert page._copy_btn.text() == "复制草稿" and page._copy_btn.isEnabled()
+    copied = []
+    monkeypatch.setattr("sayink.ui.meeting_page.copy_text", lambda text: copied.append(text) or True)
+    page._copy_btn.click()
+    assert "第1段讨论" in copied[0]
+    assert page._edit_btn.text() == "基于草稿编辑"
+    page._edit_btn.click()
+    assert "第1段讨论" in page._notes_edit.toPlainText()
+    page.show_meeting(other.id)
+    assert page.current_meeting_id == other.id
+    assert controller.store.get_notes(record.id) is None
+    assert controller.partial_generation_draft(record.id, "refine").completed_chunks == 1
+    page.show_meeting(record.id)
+    page._edit_btn.click()
+    page._notes_edit.setPlainText("根据已完成分段核实的内容")
+    page._edit_btn.click()
+    assert controller.store.get_notes(record.id).markdown == "根据已完成分段核实的内容"
+
+
+def test_review_row_hides_in_batch_mode_and_once_everyone_is_named(meeting):
+    page, _controller, _history, record = meeting
+    page._tab_transcript.click()
+    page._render_detail()
+    assert "位发言人" in page._content_hint.text()
+    # A saved result already offers 「重新生成」; the extra generate button would only duplicate it.
+    assert page._continue_generate_btn.isHidden()
+    page._set_batch_mode(True)
+    assert page._review_action_row.isHidden()
+    page._set_batch_mode(False)
+    page.show_meeting(record.id)
+    page._rename_speaker(1, "张三")
+    page._rename_speaker(2, "李四")
+    page._render_detail()
+    assert "位发言人" not in page._content_hint.text()
+    assert page._review_action_row.isHidden()
+
+
+def test_review_generate_button_follows_the_template_before_any_result(meeting):
+    page, controller, _history, record = meeting
+    controller.store.save_notes(record.id, template_id="general", model="m", json_payload="", markdown="", duration_ms=1)
+    assert controller.store.flush()
+    index = page._template_combo.findData("refine")
+    assert index >= 0
+    page._template_combo.setCurrentIndex(index)
+    page._render_detail()
+    assert page._continue_generate_btn.text() == "整理原文"
+    assert "「整理原文」" in page._content_hint.text()
+
+
+def test_promoted_meeting_opens_on_the_result_tab_with_a_next_step(meeting):
+    page, _controller, _history, record = meeting
+    page._switch_tab(1)
+    page.show_promoted_meeting(record.id)
+    assert page._content_stack.currentIndex() == 0
+    assert "已从历史转为会议" in page._status_label.text()
+
+
+def test_exit_draft_saves_an_edited_agenda(meeting):
+    page, controller, _history, record = meeting
+    page._materials_agenda.setPlainText("1. 发布窗口\n2. 回滚预案")
+    assert page.unsaved_exit_draft() is None
+    assert controller.store.get_meeting(record.id).agenda == "1. 发布窗口\n2. 回滚预案"

@@ -671,6 +671,13 @@ class PolishSettingsPage(SettingsPage):
 
     def set_minutes_advanced_expanded(self, expanded: bool) -> None:
         def change() -> None:
+            # Programmatic opens must also flip the toggle, or its arrow keeps pointing right.
+            if self.minutes_advanced_toggle.isCheckable() and self.minutes_advanced_toggle.isChecked() != expanded:
+                blocked = self.minutes_advanced_toggle.blockSignals(True)
+                try:
+                    self.minutes_advanced_toggle.setChecked(expanded)
+                finally:
+                    self.minutes_advanced_toggle.blockSignals(blocked)
             set_section_visible(self.minutes_advanced_wrap, expanded)
             self.minutes_advanced_toggle.setAccessibleName(
                 "收起高级预算与思考设置" if expanded else "展开高级预算与思考设置"

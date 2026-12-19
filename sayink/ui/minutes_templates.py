@@ -250,8 +250,14 @@ class TemplateEditorDialog(QDialog):
         for check in self._sections.values():
             check.setEnabled(enabled)
         if self._focus_label is not None:
-            self._focus_label.setVisible(not refine)
-        self._focus.setVisible(not refine)
+            self._focus_label.setText("补充整理要求（可选）" if refine else "整理要求")
+            self._focus_label.setVisible(True)
+        self._focus.setPlaceholderText(
+            "可选：例如按问答分段、多议题加小标题；留空则按默认原文精整规则保留原意与语气。"
+            if refine
+            else "例如：按项目整理进展、风险和下一步；待办写明负责人和期限。"
+        )
+        self._focus.setVisible(True)
         self._clear_error()
 
     def accept(self) -> None:

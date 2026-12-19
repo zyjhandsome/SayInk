@@ -52,6 +52,13 @@ _CHECKPOINT_FINGERPRINTS_KEPT = 3
 STATUS_LIVE = "live"
 STATUS_ENDED = "ended"
 STATUS_DELETED = "deleted"
+# ``MeetingRecord.vad`` names how segments were cut. Dictation sessions promoted from
+# history were cut by the dictation flow and never had speaker clustering.
+PROMOTED_DICTATION_VAD = "dictation"
+
+
+def is_promoted_dictation(record: object) -> bool:
+    return str(getattr(record, "vad", "") or "") == PROMOTED_DICTATION_VAD
 # A meeting still marked live after a restart: the app crashed mid-meeting.
 STATUS_INTERRUPTED = "interrupted"
 
@@ -1058,6 +1065,7 @@ class MeetingStore:
             title=title.strip(),
             source=source,
             model_id=model_id,
+            vad=PROMOTED_DICTATION_VAD,
             started_at=started_at,
             ended_at=ended_at,
             status=STATUS_ENDED,

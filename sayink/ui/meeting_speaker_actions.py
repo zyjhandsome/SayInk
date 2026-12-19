@@ -42,14 +42,21 @@ class MeetingSpeakerActions:
         if not h._detail_id:
             return
         if h._editing_notes:
-            if not h._save_notes_draft():
-                return
-            h._set_status("修改已保存")
+            h._save_open_minutes()
+            return
+        notes = h._store.get_notes(h._detail_id)
+        partial = None
+        if notes is not None and (notes.markdown or "").strip():
+            initial = notes.markdown
         else:
-            notes = h._store.get_notes(h._detail_id)
-            h._notes_edit.setPlainText(notes.markdown if notes is not None else "")
-            h._editing_notes = True
-            h._notes_edit.setFocus()
+            partial = h._active_partial_draft()
+            initial = partial.markdown if partial is not None and partial.markdown else ""
+        h._notes_edit.setPlainText(initial)
+        if partial is not None:
+            # Compare with the editor's normalized newlines, including after Undo.
+            h._drafts.partial_edit_text = h._notes_edit.toPlainText()
+        h._editing_notes = True
+        h._notes_edit.setFocus()
         h._render_detail()
 
     def confirm_stale_minutes_delivery(self, *, copying: bool) -> bool:
@@ -249,9 +256,14 @@ class MeetingSpeakerActions:
         if not text:
             return
         from sayink.ui import meeting_page as mp
-        done = "已复制当前草稿" if h._editing_notes else (
-            "已复制精整正文" if h._result_label() == "精整正文" else "已复制纪要 Markdown"
-        )
+        notes = h._store.get_notes(h._detail_id) if h._detail_id else None
+        is_partial = not h._editing_notes and (notes is None or not (notes.markdown or "").strip())
+        if h._editing_notes:
+            done = "已复制当前草稿"
+        elif is_partial:
+            done = "已复制部分完成草稿"
+        else:
+            done = "已复制精整正文" if h._result_label() == "精整正文" else "已复制纪要 Markdown"
         h._set_status(done if mp.copy_text(text) else COPY_FAILED_TEXT)
 
     def copy_current(self) -> None:
@@ -290,7 +302,13 @@ class MeetingSpeakerActions:
                 else bool(include_user_notes)
             )
         )
-        if h._editing_notes:
+        notes = h._store.get_notes(record.id)
+        has_inline_draft = h._editing_notes or (
+            record.id == h._detail_id
+            and (notes is None or not (notes.markdown or "").strip())
+            and bool(h._current_notes_text(notes).strip())
+        )
+        if has_inline_draft:
             supplement = h._ctrl.supplements_markdown(record.id, include_user_notes=eff_notes)
             text = h._outgoing_notes_text().rstrip()
             if supplement:

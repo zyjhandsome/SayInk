@@ -279,7 +279,14 @@ def summarize_speakers(lines: Sequence[TranscriptLine], names: Mapping[int, str]
     )
 
 
-def format_speaker_review(review: SpeakerReview, *, offer_generate: bool = True) -> str:
+def speaker_review_has_issues(review: SpeakerReview) -> bool:
+    """Something the user still has to name, check, or resolve."""
+    return review.unnamed > 0 or review.pending_segments > 0 or bool(review.conflicts)
+
+
+def format_speaker_review(
+    review: SpeakerReview, *, offer_generate: bool = True, generate_label: str | None = "继续生成纪要",
+) -> str:
     if review.groups <= 0 and review.pending_segments <= 0:
         return ""
     text = (
@@ -287,7 +294,9 @@ def format_speaker_review(review: SpeakerReview, *, offer_generate: bool = True)
         f"已识别姓名 {review.named} 人 · 待命名 {review.unnamed} 人 · 归属待核对 {review.pending_segments} 段。"
     )
     if offer_generate:
-        text += "可点「核对发言人」查看文字稿，或点「纠正发言人」改一句。也可以点「继续生成纪要」。"
+        text += "可点「核对发言人」查看文字稿，或点「纠正发言人」改一句。"
+        if generate_label:
+            text += f"也可以点「{generate_label}」。"
     if review.conflicts:
         joined = "、".join(f"「{name}」" for name in review.conflicts)
         text += f"{joined}在多组自报中出现，已保留各自编号。"

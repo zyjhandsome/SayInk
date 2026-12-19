@@ -4962,7 +4962,11 @@ class App(QObject):
             from sayink.minutes_prompts import get_template
 
             notes = self._meeting.store.get_notes(meeting_id)
-            message = "原文已精整，可在会议页查看。" if notes is not None and get_template(notes.template_id).is_refinement else "会议纪要已生成。"
+            custom = self._config.get("meeting.custom_templates", []) or []
+            refined = notes is not None and get_template(
+                notes.template_id, custom if isinstance(custom, list) else [],
+            ).is_refinement
+            message = "原文已精整，可在会议页查看。" if refined else "会议纪要已生成。"
             self._tray.showMessage(
                 "SayInk", message, QSystemTrayIcon.MessageIcon.Information, 5000
             )
@@ -5732,6 +5736,19 @@ class App(QObject):
         workers = getattr(meeting, "running_workers", ()) or ()
         return any(getattr(w, "isRunning", lambda: False)() for w in workers)
 
+    def _generating_refinement(self) -> bool:
+        meeting = self._meeting_or_none()
+        template_id = str(getattr(meeting, "generating_template_id", "") or "") if meeting is not None else ""
+        if not template_id:
+            return False
+        from sayink.minutes_prompts import get_template
+
+        custom = self._config.get("meeting.custom_templates", []) or []
+        try:
+            return bool(get_template(template_id, custom if isinstance(custom, list) else []).is_refinement)
+        except Exception:
+            return False
+
     def _has_active_model_downloads(self) -> bool:
         settings = self._settings_widget()
         if settings is not None:
@@ -5909,10 +5926,12 @@ class App(QObject):
                     "可以返回应用，结束监听并等待处理完成后再退出。"
                 )
             elif minutes_busy:
-                box.setText("会议纪要正在生成")
+                refining = self._generating_refinement()
+                noun = "原文精整" if refining else "会议纪要"
+                box.setText(f"{noun}正在生成" if not refining else "原文正在精整")
                 box.setInformativeText(
-                    "后台正在生成会议纪要；立即退出会暂停这次生成，下次启动后会自动继续，已完成的分段会保留。\n"
-                    "建议等待纪要生成完成后再退出。"
+                    f"后台正在生成{noun}；立即退出会暂停这次生成，下次启动后会自动继续，已完成的分段会保留。\n"
+                    f"也可以等待{noun}完成后再退出。"
                 )
             else:
                 box.setText("模型下载仍在进行")
@@ -5920,8 +5939,16 @@ class App(QObject):
                     "后台正在下载语音模型；立即退出会中断下载，已下载分片在下次继续时可复用。\n"
                     "可以返回等待下载完成，或中断下载并退出。"
                 )
+            # Only resumable background work is left: leaving keeps the progress, so it is not destructive.
+            resumable_only = not (
+                meeting_live or recording_or_pipeline_busy or bool(unsaved_output) or unsaved_media
+                or bool(getattr(self._meeting, "importing_media", False))
+            )
             back = box.addButton("返回继续处理", QMessageBox.ButtonRole.RejectRole)
-            discard = box.addButton("放弃并退出", QMessageBox.ButtonRole.DestructiveRole)
+            if resumable_only:
+                discard = box.addButton("暂停并退出", QMessageBox.ButtonRole.AcceptRole)
+            else:
+                discard = box.addButton("放弃并退出", QMessageBox.ButtonRole.DestructiveRole)
             box.setDefaultButton(back)
             box.setEscapeButton(back)
             try:

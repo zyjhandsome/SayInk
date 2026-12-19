@@ -13,6 +13,7 @@ class MeetingDraftBuffer:
     """Cohesive draft & optimistic revision state decoupled from Qt widgets."""
 
     editing_notes: bool = False
+    partial_edit_text: str | None = None
     pending_templates: dict[str, str] = field(default_factory=dict)
     pending_title: tuple[str, str] | None = None
     title_save_token: int = 0

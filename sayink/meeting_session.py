@@ -55,9 +55,17 @@ from sayink.meeting_store import (
     _patch_merged_json_payload,
     snapshot_payload,
     coerce_speaker_id,
+    is_promoted_dictation,
     now_ms,
 )
-from sayink.minutes_generator import MinutesGenerator, MinutesRequest, MinutesResult, request_fingerprint
+from sayink.minutes_generator import (
+    MinutesGenerator,
+    MinutesRequest,
+    MinutesResult,
+    reconstruct_partial_draft,
+    request_fingerprint,
+)
+from sayink.minutes_pipeline import PartialDraft
 from sayink.minutes_prompts import (
     GENERAL_TEMPLATE_ID,
     REFINE_TEMPLATE_ID,
@@ -783,6 +791,7 @@ class MeetingController(QObject):
         self._generator.finished_ok.connect(self._on_generation_done)
         self._generator.error.connect(self._on_generation_error)
         self._generating_for = ""
+        self.generating_template_id = ""
         self._generation_cancel_token: threading.Event | None = None
         self._forced_auto_generate_ids: set[str] = set()
         self.generation_preview_text = ""
@@ -3638,19 +3647,23 @@ class MeetingController(QObject):
     def transcript_shape(self, record: MeetingRecord, lines: list[TranscriptLine] | None = None) -> tuple[bool, bool]:
         """(speakers are real, timestamps are real).
 
-        Promoted and live meetings keep both even when every speaker id is 0.
-        Only ``import_text`` can say the file itself had neither.
+        Live meetings can have unassigned speakers. Promoted dictation keeps
+        its timestamps and only shows speakers when it has speaker IDs.
+        Imported text may lack both.
         """
-        if record.source != IMPORT_SOURCE:
+        if record.source != IMPORT_SOURCE and not is_promoted_dictation(record):
             return True, True
         if lines is None:
             lines = transcript_lines(self._store.get_segments(record.id), record.started_at)
+        if is_promoted_dictation(record):
+            # Single-person dictation: real clock times, but no speaker clustering ran.
+            return any(int(line.speaker_id) > 0 for line in lines), True
         return any(int(line.speaker_id) > 0 for line in lines), record.ended_at is not None
 
     def _transcript_flags(self, record: MeetingRecord, lines: list[TranscriptLine]) -> tuple[bool, bool, bool]:
         """Speakers, timestamps, and whether an unlabeled line may say 待确认."""
         speakers, times = self.transcript_shape(record, lines)
-        return speakers, times, record.source != IMPORT_SOURCE
+        return speakers, times, record.source != IMPORT_SOURCE and not is_promoted_dictation(record)
 
     def transcript_text(self, meeting_id: str) -> str:
         record = self._store.get_meeting(meeting_id)
@@ -4430,6 +4443,119 @@ class MeetingController(QObject):
             return "文字稿为空，无法整理原文" if template.is_refinement else "文字稿为空，无法生成纪要"
         return ""
 
+    def _compose_minutes_request(
+        self,
+        record: MeetingRecord,
+        template_id: str,
+        model_name: str | None = None,
+        *,
+        segments: list[SegmentRecord] | None = None,
+        use_notes: bool = False,
+        speaker_names_map: dict[int, str] | None = None,
+    ) -> MinutesRequest | None:
+        api_url, api_key, default_model = minutes_settings(self._config)
+        model = (model_name or "").strip() or default_model
+        template = get_template(template_id, self._custom_templates())
+        segs = segments if segments is not None else self._store.get_segments(record.id)
+        spoken_lines: list[TranscriptLine] = transcript_lines(
+            segs, record.started_at, prefer_polished=not template.is_refinement
+        )
+        if not spoken_lines:
+            return None
+        show_speakers, show_times, label_unknown = self._transcript_flags(record, spoken_lines)
+        lines = self._merge_lines_with_asr_gaps(record.id, record.started_at, spoken_lines)
+        names = speaker_names_map if speaker_names_map is not None else self.speaker_names(record.id)
+        marks = [(m.offset_ms, m.note) for m in self._store.get_marks(record.id)]
+        try:
+            started_at_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(record.started_at) / 1000.0))
+        except (OSError, OverflowError, ValueError):
+            started_at_text = "1970-01-01 00:00"
+        context = MeetingContext(
+            title=record.title,
+            started_at_text=started_at_text,
+            participants=record.participants,
+            agenda=record.agenda,
+            notes_user=record.notes_user if use_notes else "",
+            marks=marks,
+            glossary_terms=self._glossary_terms_for(record),
+        )
+        raw_chunk_limit = self._safe_int(
+            self._config.get("meeting.single_request_char_limit", DEFAULT_CHUNK_CHARS),
+            DEFAULT_CHUNK_CHARS,
+        ) or DEFAULT_CHUNK_CHARS
+        req_kwargs: dict[str, Any] = {}
+        fields = MinutesRequest.__dataclass_fields__
+        if "include_user_notes" in fields:
+            req_kwargs["include_user_notes"] = use_notes
+        if "disable_thinking" in fields:
+            req_kwargs["disable_thinking"] = bool(self._config.get("meeting.disable_thinking", False))
+        if "include_source_ids" in fields:
+            req_kwargs["include_source_ids"] = bool(self._config.get("meeting.include_source_ids", True))
+        if "dynamic_chunking" in fields:
+            req_kwargs["dynamic_chunking"] = bool(self._config.get("meeting.adaptive_chunking", True))
+        if "max_concurrency" in fields:
+            cfg_conc = max(1, min(3, self._safe_int(self._config.get("meeting.max_concurrency", 2), 2)))
+            req_kwargs["max_concurrency"] = 1 if is_loopback_endpoint(api_url) else cfg_conc
+        return MinutesRequest(
+            api_url=api_url,
+            api_key=api_key,
+            model_name=model,
+            proxy_mode=self._config.get("llm.proxy_mode", "system"),
+            proxy_bypass_suffixes=str(self._config.get("llm.proxy_bypass_suffixes", "") or ""),
+            template=template,
+            context=context,
+            lines=lines,
+            speaker_names=names,
+            duration_ms=record.duration_ms,
+            title_fallback=record.display_title,
+            output_language=str(self._config.get("meeting.output_language", "auto") or "auto"),
+            chunk_chars=min(DEFAULT_CHUNK_CHARS, max(64, raw_chunk_limit)),
+            context_window_tokens=max(1024, self._safe_int(self._config.get("meeting.context_window_tokens", 32768), 32768)),
+            max_output_tokens=max(256, self._safe_int(self._config.get("meeting.max_output_tokens", 4096), 4096)),
+            meta_lines=self._meeting_meta_lines(record),
+            speakers_distinguished=show_speakers,
+            timestamps_available=show_times,
+            label_unknown=label_unknown,
+            **req_kwargs,
+        )
+
+    def partial_generation_draft(
+        self,
+        meeting_id: str,
+        template_id: str | None = None,
+    ) -> PartialDraft | None:
+        """Return a verified partial draft reconstructed from saved checkpoints, if any."""
+        if not meeting_id or self._store.disabled:
+            return None
+        record = self._store.get_meeting(meeting_id)
+        if record is None or record.status == STATUS_LIVE:
+            return None
+        api_url, api_key, default_model = minutes_settings(self._config)
+        if not polish_settings_complete(api_url, api_key, default_model):
+            return None
+        resolved_tpl = template_id or record_template_id(self._config, self._store.get_notes(meeting_id))
+        template = get_template(resolved_tpl, self._custom_templates())
+        note_choices = [False] if template.is_refinement else [self._resolve_include_notes(meeting_id, None)]
+        if note_choices == [True]:
+            note_choices.append(False)
+        for use_notes in note_choices:
+            request = self._compose_minutes_request(
+                record,
+                resolved_tpl,
+                use_notes=use_notes,
+            )
+            if request is None:
+                return None
+            fp = request_fingerprint(request)
+            checkpoints = self._store.generation_checkpoints(meeting_id, fp)
+            if not checkpoints:
+                continue
+            request.checkpoints = checkpoints
+            draft = reconstruct_partial_draft(request)
+            if draft is not None:
+                return draft
+        return None
+
     def _start(
         self,
         meeting_id: str,
@@ -4450,69 +4576,24 @@ class MeetingController(QObject):
         if problem:
             return problem
         assert record is not None
-        api_url, api_key, default_model = minutes_settings(self._config)
-        model = (model_name or "").strip() or default_model
         template = get_template(template_id, self._custom_templates())
         if segments is None:
             segments = self._store.get_segments(meeting_id)
-        spoken_lines: list[TranscriptLine] = transcript_lines(
-            segments, record.started_at, prefer_polished=not template.is_refinement
-        )
-        show_speakers, show_times, label_unknown = self._transcript_flags(record, spoken_lines)
-        lines = self._merge_lines_with_asr_gaps(meeting_id, record.started_at, spoken_lines)
         names_saved = self.auto_name_speakers(meeting_id, record=record, segments=segments)
         self._remember_auto_name_result(meeting_id, names_saved)
         if not names_saved:
             return "说话人名称保存失败，请重试"
-        names = self.speaker_names(meeting_id)
-        marks = [(m.offset_ms, m.note) for m in self._store.get_marks(meeting_id)]
-        try:
-            started_at_text = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(record.started_at) / 1000.0))
-        except (OSError, OverflowError, ValueError):
-            started_at_text = "1970-01-01 00:00"
         use_notes = False if template.is_refinement else self._resolve_include_notes(meeting_id, include_user_notes)
-        context = MeetingContext(
-            title=record.title,
-            started_at_text=started_at_text,
-            participants=record.participants,
-            agenda=record.agenda,
-            notes_user=record.notes_user if use_notes else "",
-            marks=marks,
-            glossary_terms=self._glossary_terms_for(record),
+        request = self._compose_minutes_request(
+            record,
+            template_id,
+            model_name,
+            segments=segments,
+            use_notes=use_notes,
+            speaker_names_map=self.speaker_names(meeting_id),
         )
-        raw_chunk_limit = self._safe_int(
-            self._config.get("meeting.single_request_char_limit", DEFAULT_CHUNK_CHARS),
-            DEFAULT_CHUNK_CHARS,
-        ) or DEFAULT_CHUNK_CHARS
-        req_kwargs: dict[str, Any] = {}
-        if "include_user_notes" in MinutesRequest.__dataclass_fields__:
-            req_kwargs["include_user_notes"] = use_notes
-        if "disable_thinking" in MinutesRequest.__dataclass_fields__:
-            req_kwargs["disable_thinking"] = bool(self._config.get("meeting.disable_thinking", False))
-        request = MinutesRequest(
-            api_url=api_url,
-            api_key=api_key,
-            model_name=model,
-            proxy_mode=self._config.get("llm.proxy_mode", "system"),
-            proxy_bypass_suffixes=str(self._config.get("llm.proxy_bypass_suffixes", "") or ""),
-            template=template,
-            context=context,
-            lines=lines,
-            speaker_names=names,
-            duration_ms=record.duration_ms,
-            title_fallback=record.display_title,
-            output_language=str(self._config.get("meeting.output_language", "auto") or "auto"),
-            # The config may lower the per-request cap, never raise it above
-            # the generator's ceiling (see docs/meeting-generation-reliability.md).
-            chunk_chars=min(DEFAULT_CHUNK_CHARS, max(64, raw_chunk_limit)),
-            context_window_tokens=max(1024, self._safe_int(self._config.get("meeting.context_window_tokens", 32768), 32768)),
-            max_output_tokens=max(256, self._safe_int(self._config.get("meeting.max_output_tokens", 4096), 4096)),
-            meta_lines=self._meeting_meta_lines(record),
-            speakers_distinguished=show_speakers,
-            timestamps_available=show_times,
-            label_unknown=label_unknown,
-            **req_kwargs,
-        )
+        if request is None:
+            return "文字稿为空，无法整理原文" if template.is_refinement else "文字稿为空，无法生成纪要"
         fingerprint = request_fingerprint(request)
         if self._generation_cancel_token is not None:
             self._generation_cancel_token.set()
@@ -4527,6 +4608,7 @@ class MeetingController(QObject):
             cancel_check=cancel_ev.is_set,
         )
         self._generating_for = meeting_id
+        self.generating_template_id = template.id
         self.generation_preview_text = ""
         self.generation_progress.emit(meeting_id, "正在整理原文…" if template.is_refinement else "正在生成纪要…")
         # An open notes draft can cancel this run from the progress signal
