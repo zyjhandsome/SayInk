@@ -82,7 +82,9 @@ def test_exit_waits_for_native_worker_without_blocking_the_event_loop():
 
     class Worker(QThread):
         def run(self):
-            release.wait(5)
+            # app_harness setup can take longer than a few seconds on a busy
+            # machine; keep the worker alive until the test releases it.
+            release.wait(60)
 
     worker = Worker()
     worker.start()

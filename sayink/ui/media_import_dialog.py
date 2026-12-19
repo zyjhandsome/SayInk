@@ -279,8 +279,25 @@ class MediaImportDialog(QDialog):
         self.resize(min(target_w, max_w), min(target_h, max_h))
 
     def showEvent(self, event) -> None:
-        self._fit_to_screen(self.width() or 580, self.height() or 460)
         super().showEvent(event)
+        # Layout can grow after the first show; clamp again so a small screen
+        # still keeps the dialog inside the available area.
+        self._fit_to_screen(580, 460)
+        self._clamp_to_maximum()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._clamp_to_maximum()
+
+    def _clamp_to_maximum(self) -> None:
+        max_w = self.maximumWidth()
+        max_h = self.maximumHeight()
+        width = self.width()
+        height = self.height()
+        next_w = min(width, max_w) if 0 < max_w < 16777215 else width
+        next_h = min(height, max_h) if 0 < max_h < 16777215 else height
+        if (next_w, next_h) != (width, height):
+            self.resize(next_w, next_h)
 
     # -- public API -----------------------------------------------------------
 

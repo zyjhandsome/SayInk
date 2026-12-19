@@ -68,6 +68,12 @@ class TestConfigDefaults:
 
 
 class TestConfigLlmModeFallback:
+    def test_saved_correct_mode_reads_as_polish(self, config_home):
+        with open(config_home / "config.json", "w", encoding="utf-8") as f:
+            json.dump({"llm": {"mode": "correct"}}, f)
+        config = Config(config_dir=config_home)
+        assert config.get("llm.mode") == "polish"
+
     def test_get_translate_mode_falls_back_to_polish(self, config_home):
         with open(config_home / "config.json", "w", encoding="utf-8") as f:
             json.dump({"llm": {"mode": "translate"}}, f)

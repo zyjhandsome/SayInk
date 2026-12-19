@@ -20,13 +20,11 @@ from PyQt6.QtWidgets import (
 from sayink.config import Config
 from sayink.text_polisher import (
     APP_STYLE_PRESETS,
-    LLM_MODE_CORRECT,
     LLM_MODE_POLISH,
     API_ADDRESS_HINT,
     api_key_required,
     custom_prompt_or_empty,
     format_app_presets_editor,
-    normalize_llm_mode,
     parse_app_presets_editor,
     parse_proxy_bypass_suffixes,
     prompt_config_key,
@@ -62,8 +60,8 @@ from sayink.ui.settings_pages.general import (
 LLM_ACTION_LABELS = ("显示", "隐藏", "测试连接", "测试中…", "恢复默认", "管理模板")
 
 LLM_MODE_HINT = (
-    "润色：去掉口语赘词、补标点、理顺语序。"
-    "纠错：只改同音错别字和「自定义词汇」里的术语写法，其余一字不动，改动过大时回退原文"
+    "开启后会同时纠错和润色：先修正同音错别字和「自定义词汇」里的术语写法，"
+    "再去掉口语赘词、补标点、理顺语序。关闭时直接输出原文。"
 )
 
 
@@ -133,7 +131,6 @@ class PolishSettingsPage(SettingsPage):
     llm_preview_divider: QWidget
     llm_preview_card: QWidget
     llm_prompt_container: QWidget
-    llm_mode_combo: ElidedComboBox
     prompt_reset_btn: QPushButton
     llm_prompt_edit: QTextEdit
     app_preset_app_edit: QLineEdit
@@ -208,7 +205,6 @@ class PolishSettingsPage(SettingsPage):
             self.llm_test_btn,
             self.proxy_jump_btn,
             self.llm_enable_row,
-            self.llm_mode_combo,
             self.prompt_reset_btn,
             self.llm_prompt_edit,
             self.minutes_model_edit,
@@ -323,7 +319,7 @@ class PolishSettingsPage(SettingsPage):
         polish_card_lay.setSpacing(0)
         self.llm_enable_row = ToggleOptionRow(
             "启用文字润色",
-            "关闭时直接输出原文；开启后，会将口述文本、自定义词汇及同窗口近期上下文发送至上方配置的服务（绑定「直出原文」的应用除外）",
+            "关闭时直接输出原文；开启后同时纠错和润色，会将口述文本、自定义词汇及同窗口近期上下文发送至上方配置的服务（绑定「直出原文」的应用除外）",
         )
         self.llm_enable_row.toggled.connect(self._handle_enable_toggled)
         polish_card_lay.addWidget(self.llm_enable_row)
@@ -337,17 +333,7 @@ class PolishSettingsPage(SettingsPage):
         p_lay = QVBoxLayout(self.llm_prompt_container)
         p_lay.setContentsMargins(0, 0, 0, 0)
         p_lay.setSpacing(10)
-        mode_group = settings_group()
-        mode_lay = QVBoxLayout(mode_group)
-        mode_lay.setContentsMargins(0, 0, 0, 0)
-        mode_lay.setSpacing(0)
-        self.llm_mode_combo = ElidedComboBox()
-        self.llm_mode_combo.setAccessibleName("处理方式")
-        self.llm_mode_combo.addItem("润色", LLM_MODE_POLISH)
-        self.llm_mode_combo.addItem("纠错", LLM_MODE_CORRECT)
-        self.llm_mode_combo.currentIndexChanged.connect(self._handle_mode_changed)
-        mode_lay.addWidget(labeled_row("处理方式", self.llm_mode_combo, LLM_MODE_HINT))
-        p_lay.addWidget(settings_section("", mode_group))
+        p_lay.addWidget(footnote(LLM_MODE_HINT))
         prompt_group = settings_group()
         prompt_lay = QVBoxLayout(prompt_group)
         prompt_lay.setContentsMargins(16, 12, 16, 12)
@@ -365,7 +351,7 @@ class PolishSettingsPage(SettingsPage):
         self.llm_prompt_edit.setAccessibleName("润色提示词")
         self.llm_prompt_edit.setFixedHeight(128)
         self.paint_prompt_edit()
-        self.llm_prompt_edit.setPlaceholderText("留空则使用所选处理方式的内置提示词")
+        self.llm_prompt_edit.setPlaceholderText("留空则使用内置润色提示词")
         prompt_lay.addWidget(self.llm_prompt_edit)
         p_lay.addWidget(settings_section("提示词", prompt_group))
         p_lay.addWidget(self._build_app_presets_section())
@@ -570,10 +556,6 @@ class PolishSettingsPage(SettingsPage):
         self.set_prompt_section_visible(enabled)
         self.llm_enable_toggled.emit(enabled)
 
-    def _handle_mode_changed(self, index: int) -> None:
-        self.sync_mode_preview()
-        self.llm_mode_changed.emit(index)
-
     def style_action_button(self, btn: QPushButton) -> None:
         """Shared metrics so polish actions share one right-edge column."""
         btn.setProperty("viBtn", "ghostSm")
@@ -716,7 +698,7 @@ class PolishSettingsPage(SettingsPage):
         )
 
     def selected_mode(self) -> str:
-        return normalize_llm_mode(self.llm_mode_combo.currentData())
+        return LLM_MODE_POLISH
 
     def sync_mode_preview(self) -> str:
         mode = self.selected_mode()
@@ -773,7 +755,6 @@ class PolishSettingsPage(SettingsPage):
         self.llm_url_edit.setText(config.get("llm.api_url", ""))
         self.llm_key_edit.setText(config.get("llm.api_key", ""))
         self.llm_model_edit.setText(config.get("llm.model_name", ""))
-        set_combo_by_data(self.llm_mode_combo, config.get("llm.mode", "polish"))
         mode = self.sync_mode_preview()
         self.load_prompt_for_mode(config, mode)
         blocker = QSignalBlocker(self.app_presets_edit)

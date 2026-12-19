@@ -36,11 +36,9 @@ from sayink.speaker_session import SpeakerSession
 from sayink.speech_recognizer import normalize_asr_output
 from sayink.text_paster import PasteResult
 from sayink.text_polisher import (
-    LLM_MODE_CORRECT,
     LLM_MODE_POLISH,
     app_preset_instruction,
     app_preset_label,
-    normalize_llm_mode,
     polish_settings_complete,
     prompt_config_key,
     resolve_app_style_rule,
@@ -592,7 +590,7 @@ class OutputPipeline:
         if rule.preset_id == "raw":
             return True, base_mode, label, ""
         if rule.preset_id == "correct":
-            return False, LLM_MODE_CORRECT, label, ""
+            return False, LLM_MODE_POLISH, "", ""
         inst = app_preset_instruction(rule.preset_id)
         if rule.custom_instruction:
             inst = f"{inst}\n{rule.custom_instruction}".strip()
@@ -654,10 +652,10 @@ class OutputPipeline:
         pending = self.record_for_output()
         if pending is not None and pending.trigger_mode == TRIGGER_MODE_MEETING:
             llm_enabled = bool(self.config.get("meeting.polish_segments", False)) and llm_enabled
-        base_mode = normalize_llm_mode(self.config.get("llm.mode", LLM_MODE_POLISH))
-        skip_llm, mode, preset_label, style_instruction = self._resolve_target_polish_plan(
-            pending, base_mode
+        skip_llm, _mode, preset_label, style_instruction = self._resolve_target_polish_plan(
+            pending, LLM_MODE_POLISH
         )
+        mode = LLM_MODE_POLISH
         self.active_preset_label = preset_label
         if skip_llm:
             llm_enabled = False
@@ -673,9 +671,9 @@ class OutputPipeline:
         if ready and not self._remote_llm_consented():
             self._dispatch_output(text, degraded_from_polish=True)
         elif ready:
-            action = "纠错" if mode == LLM_MODE_CORRECT else "润色"
+            action = "润色"
             self.utterance_llm_used = True
-            self.tray.set_activity_tooltip("correcting" if mode == LLM_MODE_CORRECT else "polishing")
+            self.tray.set_activity_tooltip("polishing")
             self._show_polishing_hud(text, action=action, preset_label=preset_label)
             self._invoke_polisher(
                 text,
@@ -719,17 +717,11 @@ class OutputPipeline:
         polished = normalize_asr_output(polished_text or "")
         if not polished.strip():
             reason = "结果为空"
-        elif self.llm_mode == LLM_MODE_CORRECT:
-            # Correction promised to change almost nothing, so a reply that
-            # rewrites or trims the sentence is a failed correction, not a
-            # style choice; the raw words are the safer output.
-            reason = self.correction_reject_fn(raw, polished, self.glossary)
         else:
             reason = self.polish_reject_fn(raw, polished)
         if reason:
             log.warning(
-                "%s结果未通过保真检查（%s；原文 %d 字，结果 %d 字），改为输出原文",
-                "纠错" if self.llm_mode == LLM_MODE_CORRECT else "润色",
+                "润色结果未通过保真检查（%s；原文 %d 字，结果 %d 字），改为输出原文",
                 reason,
                 len(raw),
                 len(polished),

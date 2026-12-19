@@ -1073,11 +1073,10 @@ class Config:
                 return self._extra_keys[k]
             else:
                 return default
-        # Only the known modes come back: "correct" stays, the retired
-        # light-translation mode and typos fall back to polish silently.
+        # Combined polish is the only live mode. Legacy "correct" and typos
+        # fall back to polish so an upgrade cannot keep a correction-only path.
         if key == "llm.mode":
-            mode = str(value or "").strip().lower()
-            return mode if mode in ("polish", "correct") else "polish"
+            return "polish"
         return value
 
     def set(self, key: str, value: Any):

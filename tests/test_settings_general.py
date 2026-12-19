@@ -208,7 +208,6 @@ class TestGeneralPageLayout:
                   page.meeting_language_combo, page.meeting_source_combo, page.meeting_model_combo,
                   page.listen_bar_combo, page.llm_proxy_combo,
                   settings_window.model_page.download_source_combo,
-                  settings_window.polish_page.llm_mode_combo,
                   settings_window.polish_page.minutes_language_combo)
         for width in (980, 860):
             settings_window.resize(width, 760)
@@ -1457,48 +1456,44 @@ class TestMeetingSettings:
         win.reload_settings()
         assert win._meeting_glossary_edit.toPlainText().splitlines() == ["SayInk", "张鑫=张新"]
 
+    def test_polish_settings_no_longer_offer_correction_only_mode(self, settings_window):
+        win = settings_window
+        win._llm_enable_row.setChecked(True)
+        combo = getattr(win.polish_page, "llm_mode_combo", None)
+        if combo is not None:
+            labels = [combo.itemText(i) for i in range(combo.count())]
+            assert "纠错" not in labels
+        texts = [lbl.text() for lbl in win.polish_page.findChildren(QLabel)]
+        joined = "\n".join(texts)
+        assert "纠错" in joined
+        preview = [lbl.text() for lbl in win._llm_preview_card.findChildren(QLabel)]
+        assert any("赠送" in text or "增送" in text for text in preview)
+        assert "纠错" not in preview
+
     def test_llm_mode_round_trips_and_each_mode_keeps_its_own_prompt(self, settings_window, config, monkeypatch):
-        from sayink.text_polisher import CORRECTION_PROMPT, POLISH_PROMPT
+        from sayink.text_polisher import POLISH_PROMPT
 
         win = settings_window
         win._llm_enable_row.setChecked(True)
         win._llm_prompt_edit.setPlainText("润色专用提示词")
         win._flush_llm_fields()
         assert config.get("llm.prompt") == "润色专用提示词"
-
-        win._llm_mode_combo.setCurrentIndex(win._llm_mode_combo.findData("correct"))
-        assert config.get("llm.mode") == "correct"
-        # The polish prompt stays with polish; correction starts with its built-in.
-        assert win._llm_prompt_edit.toPlainText() == ""
-        assert config.get("llm.prompt") == "润色专用提示词"
-        win._llm_prompt_edit.setPlainText("纠错专用提示词")
-        win._flush_llm_fields()
-        assert config.get("llm.prompt_correct") == "纠错专用提示词"
-        # The before/after example follows the mode instead of promising a rewrite.
+        assert config.get("llm.mode") == "polish"
         labels = [lbl.text() for lbl in win._llm_preview_card.findChildren(QLabel)]
-        assert "纠错" in labels and "润色" not in labels
+        assert "润色" in labels
+        assert "纠错" not in labels
 
         win.reload_settings()
-        assert win._llm_mode_combo.currentData() == "correct"
-        assert win._llm_prompt_edit.toPlainText() == "纠错专用提示词"
-        assert "纠错" in [lbl.text() for lbl in win._llm_preview_card.findChildren(QLabel)]
+        assert win._llm_prompt_edit.toPlainText() == "润色专用提示词"
 
-        # 恢复默认 asks for confirmation when custom prompt text exists, then clears.
         monkeypatch.setattr(win, "_confirm", lambda *a, **k: False)
         win._reset_prompt()
-        assert win._llm_prompt_edit.toPlainText() == "纠错专用提示词"
+        assert win._llm_prompt_edit.toPlainText() == "润色专用提示词"
         monkeypatch.setattr(win, "_confirm", lambda *a, **k: True)
         win._reset_prompt()
         assert win._llm_prompt_edit.toPlainText() == ""
-        assert config.get("llm.prompt_correct") == ""
-        from sayink.text_polisher import build_system_prompt
-        assert build_system_prompt("correct", custom_prompt=config.get("llm.prompt_correct")) == CORRECTION_PROMPT
+        assert config.get("llm.prompt") == ""
 
-        win._llm_mode_combo.setCurrentIndex(win._llm_mode_combo.findData("polish"))
-        assert config.get("llm.mode") == "polish"
-        assert win._llm_prompt_edit.toPlainText() == "润色专用提示词"
-        assert "润色" in [lbl.text() for lbl in win._llm_preview_card.findChildren(QLabel)]
-        # A built-in copy left in the config by an older build shows as empty.
         config.set("llm.prompt", POLISH_PROMPT)
         win.reload_settings()
         assert win._llm_prompt_edit.toPlainText() == ""
@@ -1512,13 +1507,13 @@ class TestMeetingSettings:
         win._llm_enable_row.setChecked(True)
         win._llm_url_edit.setText("ftp://nope")
         win._llm_model_edit.setText("my-model")
-        win._llm_mode_combo.setCurrentIndex(win._llm_mode_combo.findData("correct"))
+        win._flush_llm_fields()
         assert warnings == []
         assert win._llm_url_edit.text() == "ftp://nope"
         assert config.get("llm.api_url", "") == ""
         assert win._llm_test_status.property("viTone") == "error"
         assert config.get("llm.model_name") == "my-model"
-        assert config.get("llm.mode") == "correct"
+        assert config.get("llm.mode") == "polish"
 
     def test_loading_flag_comes_down_even_when_a_field_is_corrupt(self, settings_window, config):
         win = settings_window

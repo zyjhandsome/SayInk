@@ -1248,7 +1248,7 @@ class HistoryWindow(QWidget):
         tools.add(self._polish_btn)
         self._cancel_polish_btn = QPushButton("取消")
         self._cancel_polish_btn.setObjectName("historyCancelPolishBtn")
-        self._cancel_polish_btn.setToolTip("取消正在进行的 AI 润色或纠错")
+        self._cancel_polish_btn.setToolTip("取消正在进行的 AI 润色")
         self._cancel_polish_btn.clicked.connect(lambda: self._cancel_polish(silent=False))
         self._cancel_polish_btn.hide()
         tools.add(self._cancel_polish_btn)
@@ -2715,17 +2715,13 @@ class HistoryWindow(QWidget):
         return self._polisher
 
     def _llm_mode(self) -> str:
-        from sayink.text_polisher import LLM_MODE_POLISH, normalize_llm_mode
+        from sayink.text_polisher import LLM_MODE_POLISH
 
-        if self._config is None:
-            return LLM_MODE_POLISH
-        return normalize_llm_mode(self._config.get("llm.mode", LLM_MODE_POLISH))
+        return LLM_MODE_POLISH
 
     def _llm_action_label(self) -> str:
-        """The AI action is whatever「AI 服务 → 处理方式」says, same as live dictation."""
-        from sayink.text_polisher import LLM_MODE_CORRECT
-
-        return "纠错" if self._llm_mode() == LLM_MODE_CORRECT else "润色"
+        """History uses the same combined polish path as live dictation."""
+        return "润色"
 
     def _polish_selected_session(self) -> None:
         session_id = self._active_session_id()
@@ -2808,15 +2804,11 @@ class HistoryWindow(QWidget):
         fidelity guard; the history action keeps the same bar instead of
         saving a rewrite that dropped a number or flipped a negation.
         """
-        from sayink.asr_correction import correction_rejection_reason
         from sayink.polish_fidelity import polish_rejection_reason
-        from sayink.text_polisher import LLM_MODE_CORRECT
 
         raw = getattr(self, "_polishing_raw", "")
         if not raw:
             return ""
-        if getattr(self, "_polishing_mode", "") == LLM_MODE_CORRECT:
-            return correction_rejection_reason(raw, polished_text, getattr(self, "_polishing_glossary", ()))
         return polish_rejection_reason(raw, polished_text)
 
     def _cancel_polish(self, *, silent: bool = False) -> None:
@@ -2843,7 +2835,7 @@ class HistoryWindow(QWidget):
             self._on_selection_changed()
             return
         cleaned = (polished_text or "").strip()
-        label = "纠错" if getattr(self, "_polishing_mode", "") == "correct" else "润色"
+        label = "润色"
         prefix = f"第 {idx + 1}/{len(chunks)} 段" if len(chunks) > 1 else ""
         if not cleaned:
             self._clear_polish_state()

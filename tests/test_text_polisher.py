@@ -380,6 +380,11 @@ class TestPolishPrompt:
         assert "润色" in POLISH_PROMPT
         assert "规则" in POLISH_PROMPT or "严格规则" in POLISH_PROMPT
 
+    def test_polish_prompt_also_requires_correction(self):
+        assert "同音" in POLISH_PROMPT or "错别字" in POLISH_PROMPT
+        assert "术语" in POLISH_PROMPT
+        assert "口语" in POLISH_PROMPT or "赘词" in POLISH_PROMPT
+
     def test_prompt_mentions_no_response(self):
         assert "不要回答" in POLISH_PROMPT or "不要" in POLISH_PROMPT
 
@@ -1364,6 +1369,15 @@ class TestStreamRecovery:
         assert payloads[-1]["max_completion_tokens"] == 32
         assert "temperature" not in payloads[-1]
         assert "max_tokens" not in payloads[-1]
+
+    def test_correction_only_app_preset_is_no_longer_offered(self):
+        from sayink.text_polisher import APP_STYLE_PRESETS, parse_app_presets_editor
+
+        assert "correct" not in APP_STYLE_PRESETS
+        assert all(label != "仅纠错" for label, _inst in APP_STYLE_PRESETS.values())
+        rules, warning = parse_app_presets_editor("WeChat.exe=仅纠错")
+        assert rules == []
+        assert "仅纠错" in warning
 
     def test_streamed_think_block_is_not_returned(self):
         fake, client = _fake_httpx_module()

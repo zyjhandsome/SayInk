@@ -206,8 +206,8 @@ def polish_preview_content() -> QWidget:
 
 # Before/after pairs per llm.mode; the second label names the mode.
 POLISH_PREVIEW_SAMPLES = {
-    "polish": (("原文", "嗯那个就是把会议纪要整理一下吧"), ("润色", "请整理会议纪要。")),
-    "correct": (("原文", "嗯那个这套房子增送车位，训盘下周开"), ("纠错", "嗯那个这套房子赠送车位，新盘下周开")),
+    "polish": (("原文", "嗯那个这套房子增送车位，训盘下周开"), ("润色", "这套房子赠送车位，新盘下周开。")),
+    "correct": (("原文", "嗯那个这套房子增送车位，训盘下周开"), ("润色", "这套房子赠送车位，新盘下周开。")),
 }
 
 

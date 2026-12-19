@@ -324,8 +324,11 @@ def test_close_timeout_keeps_journal_incomplete_until_writer_finishes_sync(tmp_p
         return item
 
     journal._queue.get = gated_get  # type: ignore[method-assign]
+    # The writer may already be blocked in the original get(timeout=0.1).
+    # Wait until that call returns so the next get is the gated one.
+    time.sleep(0.25)
     assert journal.append(np.full(RATE, 0.5, dtype=np.float32))
-    assert entered_get.wait(timeout=2.0)
+    assert entered_get.wait(timeout=8.0)
 
     # Writer is paused before writing the 64,000B chunk: close() times out and returns False.
     assert journal.close(timeout=0.05) is False

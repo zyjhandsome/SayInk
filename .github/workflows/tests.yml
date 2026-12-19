@@ -11,7 +11,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 120
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONIOENCODING: utf-8

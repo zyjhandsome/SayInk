@@ -1441,8 +1441,8 @@ def test_single_session_on_demand_ai_polish_and_error_protection(qapp):
 
 
 def test_history_ai_action_follows_correct_mode_and_fidelity_guard(qapp):
-    """In 纠错 mode the button says so, the worker gets the mode, and a reply
-    that rewrites the text is refused exactly like the live pipeline does."""
+    """History polish uses the combined polish path, and a reply that
+    rewrites the text is refused exactly like the live pipeline does."""
     from PyQt6.QtCore import QObject, pyqtSignal
 
     class FakePolisher(QObject):
@@ -1479,23 +1479,23 @@ def test_history_ai_action_follows_correct_mode_and_fidelity_guard(qapp):
     window = HistoryWindow(store, config=FakeConfig(), polisher=polisher)
     window.show()
     window._session_list.setCurrentItem(window.session_items()[1])
-    assert window._polish_btn.text() == "纠错"
+    assert window._polish_btn.text() == "润色"
 
     window._polish_btn.click()
-    assert polisher.kwargs[0]["mode"] == "correct"
-    assert window._polish_btn.text() == "正在纠错"
-    # A rewrite is not a correction: nothing is saved, the user is told why.
-    polisher.polish_complete.emit("关于这套房子的车位赠送政策以及新盘开盘时间，我们会另行通知。")
+    assert polisher.kwargs[0]["mode"] == "polish"
+    assert window._polish_btn.text() == "正在润色"
+    # A rewrite is not accepted: nothing is saved, the user is told why.
+    polisher.polish_complete.emit("以下是润色后的内容：这套房子有车位。")
     assert store.updated_polished == []
     assert "未通过保真检查" in window._feedback_label.text()
-    assert window._polish_btn.text() == "纠错"
+    assert window._polish_btn.text() == "润色"
 
-    # A faithful correction (the glossary variant plus one character) is saved.
+    # A faithful correction plus polish is saved.
     window._polish_btn.click()
     polisher.polish_complete.emit("这套房子赠送车位，新盘下周开。")
     assert store.updated_polished == [("older", {0: "这套房子赠送车位，新盘下周开。"})]
-    assert "已完成纠错" in window._feedback_label.text()
-    assert window._polish_btn.text() == "重新纠错"
+    assert "已完成润色" in window._feedback_label.text()
+    assert window._polish_btn.text() == "重新润色"
 
 
 def test_history_polish_asks_before_sending_when_the_master_switch_is_off(qapp, monkeypatch):

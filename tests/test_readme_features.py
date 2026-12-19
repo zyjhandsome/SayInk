@@ -534,8 +534,40 @@ class TestReadmeAsrOutputAndPaste:
             }
         ) as h:
             h["app"]._on_final_result("测试文本")
-            assert h["floating"].show_polishing.call_args.kwargs["action"] == "纠错"
-            assert h["tray"].set_activity_tooltip.call_args[0][0] == "correcting"
+            h["polisher"].polish.assert_called_once()
+            assert h["floating"].show_polishing.call_args.kwargs["action"] == "润色"
+            assert h["tray"].set_activity_tooltip.call_args[0][0] == "polishing"
+            assert h["polisher"].polish.call_args.kwargs.get("mode", "polish") == "polish"
+
+    def test_polish_disabled_skips_model_even_if_configured(self):
+        with app_harness(
+            {
+                "audio.trigger_mode": "hotkey",
+                "llm.enabled": False,
+                "llm.api_url": "http://localhost/v1",
+                "llm.api_key": "k",
+                "llm.model_name": "m",
+            }
+        ) as h:
+            with patch.object(h["app"], "_output_text") as out:
+                h["app"]._on_final_result("测试文本")
+                h["polisher"].polish.assert_not_called()
+                out.assert_called_once_with("测试文本")
+
+    def test_polish_enabled_without_model_outputs_raw(self):
+        with app_harness(
+            {
+                "audio.trigger_mode": "hotkey",
+                "llm.enabled": True,
+                "llm.api_url": "",
+                "llm.api_key": "",
+                "llm.model_name": "",
+            }
+        ) as h:
+            with patch.object(h["app"], "_output_text") as out:
+                h["app"]._on_final_result("测试文本")
+                h["polisher"].polish.assert_not_called()
+                out.assert_called()
 
     def test_output_text_pastes_without_polish(self):
         with app_harness({"audio.trigger_mode": "hotkey"}) as h:

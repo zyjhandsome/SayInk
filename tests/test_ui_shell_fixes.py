@@ -251,7 +251,6 @@ class TestElidedComboBox:
             ):
                 assert isinstance(combo, ElidedComboBox)
             for combo in (
-                pp.llm_mode_combo,
                 pp.minutes_template_combo,
                 pp.minutes_language_combo,
             ):

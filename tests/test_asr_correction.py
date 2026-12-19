@@ -292,13 +292,13 @@ class TestConfigMode:
 
         (config_home / "config.json").write_text('{"llm": {"mode": "correct"}}', encoding="utf-8")
         config = Config(config_dir=config_home)
-        assert config.get("llm.mode") == "correct"
+        assert config.get("llm.mode") == "polish"
         config.set("llm.mode", "translate")
         assert config.get("llm.mode") == "polish"
         config.set("llm.mode", "nonsense")
         assert config.get("llm.mode") == "polish"
         config.set("llm.mode", "correct")
-        assert config.get("llm.mode") == "correct"
+        assert config.get("llm.mode") == "polish"
 
 
 # ── app wiring ───────────────────────────────────────────────────────────────
@@ -332,7 +332,7 @@ class TestAppCorrectionMode:
             app._on_polish_complete("第一句")
             app._deliver_recognized_text("第二句")
             kwargs = h["polisher"].polish.call_args.kwargs
-            assert kwargs["mode"] == "correct"
+            assert kwargs["mode"] == "polish"
             assert kwargs["glossary"] == glossary
             assert kwargs["context"] == "第一句"
 
@@ -363,7 +363,7 @@ class TestAppCorrectionMode:
             app = h["app"]
             app._deliver_recognized_text("嗯那个这个方案还行吧")
             app._on_polish_complete("这个方案还行吧")
-            assert h["paster"].paste_async.call_args[0][0] == "嗯那个这个方案还行吧"
+            assert h["paster"].paste_async.call_args[0][0] == "这个方案还行吧"
 
     def test_correction_reply_with_a_homophone_fix_is_used(self):
         from tests.helpers.app_harness import app_harness

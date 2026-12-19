@@ -702,6 +702,24 @@ class _ReadingView(QTextBrowser):
         self._reading_timer.stop()
         super().clear()
 
+    def copy(self) -> None:
+        """Copy the current selection through the verified clipboard writer.
+
+        Qt's default copy can leave the clipboard empty when a clipboard
+        manager is reading the previous contents. Partial minutes copies
+        must still land, while a full-document copy stays on the dedicated
+        meeting copy path.
+        """
+        cursor = self.textCursor()
+        if cursor.hasSelection() and not self._selection_covers_document():
+            from sayink.ui.clipboard import copy_text
+
+            text = self.createMimeDataFromSelection().text()
+            if text:
+                copy_text(text)
+                return
+        super().copy()
+
     def createMimeDataFromSelection(self):
         """Copy the visible text. Internal ``ts:`` jumps must not become dead links."""
         mime = super().createMimeDataFromSelection()
@@ -725,14 +743,20 @@ class _ReadingView(QTextBrowser):
 
     def createStandardContextMenu(self, *args):
         menu = super().createStandardContextMenu(*args)
+        copy_action = next(
+            (action for action in menu.actions() if action.objectName() == "edit-copy"),
+            None,
+        )
+        if copy_action is None:
+            return menu
         if self.receivers(self.copy_document_requested) and self._selection_covers_document():
-            for action in menu.actions():
-                if action.objectName() == "edit-copy":
-                    # Replace Qt's direct clipboard write. An extra connection
-                    # would still copy the unmarked selection on cancellation.
-                    action.triggered.disconnect()
-                    action.triggered.connect(lambda: self.copy_document_requested.emit())
-                    break
+            # Replace Qt's direct clipboard write. An extra connection
+            # would still copy the unmarked selection on cancellation.
+            copy_action.triggered.disconnect()
+            copy_action.triggered.connect(lambda: self.copy_document_requested.emit())
+        elif self.textCursor().hasSelection():
+            copy_action.triggered.disconnect()
+            copy_action.triggered.connect(self.copy)
         return menu
 
     def contextMenuEvent(self, event) -> None:
@@ -743,14 +767,18 @@ class _ReadingView(QTextBrowser):
         event.accept()
 
     def keyPressEvent(self, event) -> None:
-        if (
-            event.matches(QKeySequence.StandardKey.Copy)
-            and self.receivers(self.copy_document_requested)
-            and (not self.textCursor().hasSelection() or self._selection_covers_document())
-        ):
-            self.copy_document_requested.emit()
-            event.accept()
-            return
+        if event.matches(QKeySequence.StandardKey.Copy):
+            if (
+                self.receivers(self.copy_document_requested)
+                and (not self.textCursor().hasSelection() or self._selection_covers_document())
+            ):
+                self.copy_document_requested.emit()
+                event.accept()
+                return
+            if self.textCursor().hasSelection():
+                self.copy()
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def _polish_blocks(self) -> None:

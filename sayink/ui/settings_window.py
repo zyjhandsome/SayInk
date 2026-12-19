@@ -160,7 +160,6 @@ _POLISH_LEGACY_NAMES = (
     "_llm_preview_divider",
     "_llm_preview_card",
     "_llm_prompt_container",
-    "_llm_mode_combo",
     "_prompt_reset_btn",
     "_llm_prompt_edit",
     "_minutes_model_edit",
@@ -2483,7 +2482,7 @@ class SettingsWindow(QWidget):
         mode = pp.selected_mode()
         self._config.set(prompt_config_key(mode), pp.llm_prompt_edit.toPlainText().strip())
         pp.llm_prompt_mode = mode
-        self._config.set("llm.mode", mode)
+        self._config.set("llm.mode", "polish")
         self._update_llm_configuration_status()
 
     # ── LLM Connection Test ────────────────────────────────

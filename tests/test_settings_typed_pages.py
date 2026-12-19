@@ -160,7 +160,7 @@ def test_all_subpage_type_annotations_carry_concrete_widget_instances(qapp, tmp_
     expected_counts = (
         (GeneralSettingsPage, general, _GENERAL_LEGACY_NAMES, 69),
         (ModelSettingsPage, model, _MODEL_LEGACY_NAMES, 10),
-        (PolishSettingsPage, polish, _POLISH_LEGACY_NAMES, 24),
+        (PolishSettingsPage, polish, _POLISH_LEGACY_NAMES, 23),
         (AboutSettingsPage, about, _ABOUT_LEGACY_NAMES, 13),
     )
     nullable_before_card_build = {
@@ -232,7 +232,7 @@ def test_settings_window_holds_typed_pages_and_delegates_legacy_attrs_cleanly(
 
         # Legacy aliases are mapped to their subpages and never injected into SettingsWindow.
         assert "_separate_lanes_row" not in _LEGACY_PAGE_ATTRS
-        assert len(_LEGACY_PAGE_ATTRS) == 116
+        assert len(_LEGACY_PAGE_ATTRS) == 115
         assert set(_LEGACY_PAGE_ATTRS).isdisjoint(win.__dict__)
 
         for legacy_name, (page_attr, field_name) in _LEGACY_PAGE_ATTRS.items():

@@ -380,7 +380,7 @@ class TestOutputPipelineDirectAndLLM:
         ctx["clock"][0] = 1050.0
         pipe.deliver_recognized_text("我们今天测试一下这个语音输入工具")
         assert ctx["polisher"].calls[-1]["context"] == "上半句上下文"
-        assert ctx["tray"].tooltips[-1] == "correcting"
+        assert ctx["tray"].tooltips[-1] == "polishing"
 
         # Aggressive rewrite gets rejected by correction_rejection_reason
         pipe.on_polish_complete("完全重写成了毫不相干的总结段落，删除了原本所有词汇。")
