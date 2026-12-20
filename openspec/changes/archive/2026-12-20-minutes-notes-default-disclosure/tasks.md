@@ -39,7 +39,7 @@
   - 完成定义：确认不再回写开关，测试通过
   - 负责人/冲突说明：依赖任务 1 的确认框返回值
 
-- [ ] 任务 3：保留设置排除开关，并更新说明、README 与回归
+- [x] 任务 3：保留设置排除开关，并更新说明、README 与回归
   - 对应需求/场景：设置开关仍可排除笔记外发 / 关闭后排队任务不带笔记；设置开关仍可排除笔记外发 / 原文精整与本机模型边界不变
   - 前置依赖：任务 2
   - 目标文件/符号：`sayink/ui/settings_pages/polish.py`；`README.md`；`tests/test_readme_features.py`；`tests/test_readme_f09_consistency.py`；`tests/test_eval_f01_f08_regressions.py`；`tests/test_opt_hud_settings.py`
