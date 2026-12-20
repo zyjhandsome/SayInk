@@ -336,11 +336,43 @@ def recordings(root: Path) -> list[RecoveryRecording]:
     return sorted(found, key=lambda item: item.metadata.get("started_at", 0), reverse=True)
 
 
+def remove_journal_tree(folder: Path) -> bool:
+    """Delete one recovery journal. Audio files go first so a lock keeps session.json."""
+    try:
+        if folder.is_symlink() or not folder.exists():
+            return not folder.exists()
+        if not folder.is_dir():
+            return False
+        files = [path for path in folder.rglob("*") if path.is_file() and not path.is_symlink()]
+    except OSError:
+        return False
+    for path in files:
+        if path.name.lower() == "session.json":
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            return False
+        if path.exists():
+            return False
+    meta = folder / "session.json"
+    try:
+        if meta.exists() and not meta.is_symlink():
+            meta.unlink()
+        if meta.exists():
+            return False
+        shutil.rmtree(folder)
+    except OSError:
+        return not folder.exists()
+    return not folder.exists()
+
+
 def delete_recording(root: Path, recording: RecoveryRecording) -> None:
     path = recording.path.resolve()
     if path.parent != root.resolve() or recording.path.is_symlink():
         raise ValueError("缓存路径不属于录音目录")
-    shutil.rmtree(path)
+    if not remove_journal_tree(recording.path):
+        raise OSError(f"无法删除录音缓存：{recording.path}")
     _invalidate_pending_bytes_cache(root)
 
 
@@ -455,11 +487,8 @@ def delete_sessions_recovery_files(
                 for f in list(child.glob("*.f32")) + list((child / "pending").glob("*.f32"))
                 if not f.is_symlink()
             )
-            try:
-                shutil.rmtree(child)
+            if remove_journal_tree(child):
                 removed_files += max(1, f32_count)
-            except OSError:
-                continue
 
     if removed_files:
         _invalidate_pending_bytes_cache(root)

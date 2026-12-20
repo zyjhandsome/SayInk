@@ -91,7 +91,7 @@ _LOCAL_PREFERENCES = {
     "llm.proxy_mode", "llm.proxy_bypass_suffixes", "llm.confirmed_remote_hosts",
     "llm.rewrite_confirmed_origins", "meeting.model_name", "meeting.auto_generate",
     "meeting.polish_segments", "meeting.confirmed_remote_hosts", "meeting.confirmed_remote_scopes",
-    "meeting.notes_choice_made", "meeting.send_user_notes", "meeting.batch_export_include_notes",
+    "meeting.notes_choice_made", "meeting.send_user_notes", "meeting.notes_revoked_at", "meeting.batch_export_include_notes",
 }
 
 

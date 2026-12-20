@@ -1918,6 +1918,29 @@ def _dedup_fact_items(items: Sequence[Any], key: str, source_lookup: dict[str, d
     return deduped
 
 
+def _action_item_cancelled(task: str, partials, payload) -> bool:
+    """Drop a backfilled task when a later chunk or the merge cancelled it."""
+    needle = re.sub(r"\s+", "", str(task or ""))
+    if len(needle) < 2:
+        return False
+    blobs: list[str] = []
+    for part in list(partials or []) + [payload]:
+        if not isinstance(part, dict):
+            continue
+        blobs.append(str(part.get("summary") or ""))
+        for item in part.get("decisions") or []:
+            if isinstance(item, dict):
+                blobs.append(str(item.get("text") or ""))
+            elif isinstance(item, str):
+                blobs.append(item)
+    cancel = re.compile(r"取消|撤销|不再|作罢")
+    for blob in blobs:
+        compact = re.sub(r"\s+", "", blob)
+        if needle in compact and cancel.search(compact):
+            return True
+    return False
+
+
 def _preserve_facts(payload, partials):
     """Respect the merge model's consolidated conclusions (so overturned early
     items stay dropped), deduplicate paraphrased/repeated entries, and only
@@ -1933,11 +1956,15 @@ def _preserve_facts(payload, partials):
         deduped_sources = _dedup_fact_items(source_items, key)
         source_by_sig = {_fact_signature(it, key): it for it in deduped_sources}
         merged_items = payload.get(key) if isinstance(payload.get(key), list) else None
-        if merged_items:
+        if merged_items is not None:
+            # An explicit list, including [], is the merge conclusion.
             payload[key] = _dedup_fact_items(merged_items, key, source_lookup=source_by_sig)
         elif key == "action_items":
-            # Keep tasks when a merge model omits action_items altogether.
-            payload[key] = deduped_sources
+            # Backfill only when the merge omitted the field or returned null.
+            payload[key] = [
+                item for item in deduped_sources
+                if not _action_item_cancelled(str(item.get("task") or ""), partials, payload)
+            ]
         elif merged_items is None or not multi_chunk:
             payload[key] = deduped_sources
         else:

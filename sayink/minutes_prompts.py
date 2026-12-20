@@ -296,6 +296,8 @@ def review_note(review: str) -> str:
         notes.append("归属已调整")
     if "overlap" in tokens or "unlearnable" in tokens:
         notes.append("归属待核对")
+        if "overlap" in tokens:
+            notes.append("内容可能缺失")
     if not notes:
         return ""
     return "（" + "，".join(notes) + "）"

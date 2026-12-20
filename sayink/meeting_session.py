@@ -4161,6 +4161,18 @@ class MeetingController(QObject):
     def confirm_remote_host(self, host: str, *, scope: str | None = None) -> None:
         confirm_remote_host(self._config, host, scope=scope)
 
+    def _queued_job_include_notes(self, job) -> bool:
+        """Remote notes stay off for a queued job after any later revoke."""
+        if job.include_notes is False:
+            return False
+        if minutes_remote_origin(self._config):
+            revoked_at = int(self._config.get("meeting.notes_revoked_at", 0) or 0)
+            if revoked_at and int(job.enqueued_at or 0) <= revoked_at:
+                return False
+        if not self._resolve_include_notes(job.meeting_id, None):
+            return False
+        return True
+
     def _resolve_include_notes(self, meeting_id: str, include_user_notes: bool | None) -> bool:
         """Whether this job may send 「我的笔记」.
 
@@ -4271,8 +4283,9 @@ class MeetingController(QObject):
         elif include_user_notes is True:
             self._exclude_user_notes_ids.discard(meeting_id)
         resolved_notes = self._resolve_include_notes(meeting_id, include_user_notes)
-        # A later change may revoke permission, but must not broaden an existing job.
-        queued_notes = None if resolved_notes else False
+        # Persist the enqueue-time decision. A later revoke must stay revoked
+        # even if the switch is turned on again before this job starts.
+        queued_notes = bool(resolved_notes)
         template_id = template_id or record_template_id(self._config, self._store.get_notes(meeting_id))
         if self._generating_for:
             # One worker, and its result is stored against the running id.
@@ -4331,7 +4344,7 @@ class MeetingController(QObject):
             meeting_id,
             template_id,
             priority=QUEUE_PRIORITY_AUTO,
-            include_notes=None if self._resolve_include_notes(meeting_id, None) else False,
+            include_notes=bool(self._resolve_include_notes(meeting_id, None)),
             target_origin=generation_target_token(self._config),
         )
         self._store.flush()
@@ -4382,7 +4395,7 @@ class MeetingController(QObject):
                 continue
             problem = self._start(
                 job.meeting_id, job.template_id,
-                include_user_notes=False if job.include_notes is False else None,
+                include_user_notes=self._queued_job_include_notes(job),
             )
             if problem is None or not problem:
                 return

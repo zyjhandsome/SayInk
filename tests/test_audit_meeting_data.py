@@ -462,8 +462,14 @@ def test_h27_h32_multichunk_mark_slicing_markdown_fallback_and_no_fact_resurrect
     _preserve_facts(merged, partials)
     assert [d["text"] for d in merged["decisions"]] == ["最终采用方案 B"]
     assert merged["open_questions"] == []
-    # Meanwhile, action_items (completely omitted by merge) IS rescued!
-    assert [a["task"] for a in merged["action_items"]] == ["准备发布脚本"]
+    # An explicit empty action list is the merge conclusion, not an omission.
+    assert merged["action_items"] == []
+    omitted = {
+        "decisions": [{"text": "最终采用方案 B", "ts": "00:01:05"}],
+        "open_questions": [],
+    }
+    _preserve_facts(omitted, partials)
+    assert [a["task"] for a in omitted["action_items"]] == ["准备发布脚本"]
 
 
 # ---------------------------------------------------------------------------

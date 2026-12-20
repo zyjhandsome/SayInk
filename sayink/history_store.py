@@ -707,6 +707,7 @@ class HistoryStore:
         *,
         failure_notice: str = WRITE_FAILED_NOTICE,
         after_commit: Callable[[], None] | None = None,
+        after_fail: Callable[[], None] | None = None,
     ) -> int:
         """Run ``fn(conn)`` on the single writer thread (meeting tables etc.).
 
@@ -714,8 +715,9 @@ class HistoryStore:
         back if it raises. Keeps the "one writer" invariant for everything
         stored in ``history.db``.
         ``after_commit`` runs on the writer only after a successful commit.
+        ``after_fail`` runs on the writer after rollback when the write fails.
         """
-        return self._enqueue_op("write", (fn, failure_notice, after_commit))
+        return self._enqueue_op("write", (fn, failure_notice, after_commit, after_fail))
 
     @staticmethod
     def _row_filter(trigger_mode: str | None, respect_locks: bool) -> tuple[str, tuple]:
@@ -1510,7 +1512,7 @@ class HistoryStore:
                 done_evt.set()
                 return
             elif op == "write":
-                fn, notice, after_commit = payload
+                fn, notice, after_commit, after_fail = payload
                 try:
                     fn(conn)
                     conn.commit()
@@ -1520,6 +1522,11 @@ class HistoryStore:
                         conn.rollback()
                     except Exception:
                         logger.exception("HistoryStore rollback after custom write failed")
+                    if after_fail is not None:
+                        try:
+                            after_fail()
+                        except Exception:
+                            logger.exception("HistoryStore post-failure restore failed")
                     self._record_write_failure(ticket)
                     self._notify_failed(notice)
                     return

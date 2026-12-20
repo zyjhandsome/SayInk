@@ -1296,7 +1296,9 @@ def test_merge_inherits_language_template_notes_and_preserves_tasks(fake_httpx):
     assert "SayInk" in build_merge_prompt(context, [{"summary": "x"}])
     task = {"task": "ship", "owner": "A", "due": "Friday", "ts": "00:00:01"}
     merged = _preserve_facts({"summary": "merged", "action_items": []}, [{"action_items": [task]}])
-    assert merged["action_items"] == [task]
+    assert merged["action_items"] == []
+    omitted = _preserve_facts({"summary": "merged"}, [{"action_items": [task]}])
+    assert omitted["action_items"] == [task]
 
 
 def test_hierarchical_merge_never_sends_oversized_requests(fake_httpx):

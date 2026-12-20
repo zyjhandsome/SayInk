@@ -3,7 +3,8 @@
 Guardrails (docs/meeting-notes-design.md §4.5):
 * a ``ts`` outside the meeting's duration is dropped, the text kept;
 * dates / numbers / names in action items and decisions that do not occur in
-  the transcript are flagged 「待核对」 rather than silently removed;
+  the transcript, or that disagree with the cited source line, are flagged
+  「待核对」 rather than silently removed;
 * a missing section renders as 「本场未识别到」 instead of failing.
 """
 
@@ -197,10 +198,52 @@ def flag_unverified(
     return text
 
 
+_TRANSCRIPT_SOURCE_LINE = re.compile(
+    r"^(?:\[#(?P<sid>\d+)\]\s*)?(?:\[(?P<ts>\d{1,2}:\d{2}:\d{2})\]\s*)?"
+    r"(?:(?P<speaker>[^：\n]+?)：)?(?P<text>.*)$"
+)
+
+
+def _cited_source_text(transcript_text: str, source_ids: Any) -> str:
+    """Spoken text of the cited 1-based transcript lines, if those ids resolve."""
+    if not isinstance(source_ids, list) or not transcript_text:
+        return ""
+    bodies: list[str] = []
+    for raw in transcript_text.splitlines():
+        match = _TRANSCRIPT_SOURCE_LINE.match(raw.strip())
+        bodies.append((match.group("text") if match is not None else raw).strip())
+    parts: list[str] = []
+    for value in source_ids:
+        if isinstance(value, bool) or not isinstance(value, int):
+            continue
+        if 1 <= value <= len(bodies) and bodies[value - 1]:
+            parts.append(bodies[value - 1])
+    return "\n".join(parts)
+
+
+def flag_unverified_against_sources(
+    text: str,
+    transcript_text: str,
+    source_ids: Any,
+    *,
+    _normalized_transcript: str | None = None,
+) -> str:
+    """Flag a fact that is absent from the transcript or from its cited lines."""
+    flagged = flag_unverified(text, transcript_text, _normalized_transcript=_normalized_transcript)
+    if flagged != text or not text:
+        return flagged
+    cited = _cited_source_text(transcript_text, source_ids)
+    if not cited:
+        return text
+    return flag_unverified(text, cited)
+
+
 _TRANSCRIPT_REVIEW_LINE = re.compile(
     r"^(?:\[(?P<ts>\d{2}:\d{2}:\d{2})\]\s*)?(?P<speaker>[^：\n]+?)：(?P<text>.*)$"
 )
-_REVIEW_MARK = re.compile(r"（(?:归属待核对|归属已调整)(?:，(?:归属待核对|归属已调整))*）")
+_REVIEW_MARK = re.compile(
+    r"（(?:归属待核对|归属已调整|内容可能缺失)(?:，(?:归属待核对|归属已调整|内容可能缺失))*）"
+)
 
 
 def _transcript_review_lines(transcript_text: str) -> list[tuple[str, str, str, bool]]:
@@ -321,7 +364,28 @@ def _line_conflicts_with_owner(owner: str, task: str, speaker: str, text: str) -
         and _line_clearly_assigns(clean_speaker, compact_task, clean_speaker, text)
     ):
         return True
+    for other in _explicit_assignees(speaker, text):
+        compact_other = re.sub(r"\s+", "", other)
+        if (
+            compact_other
+            and compact_other != compact_owner
+            and compact_other not in _GENERIC_OWNER_PLACEHOLDERS
+            and _line_clearly_assigns(other, compact_task, speaker, text)
+        ):
+            return True
     return False
+
+
+def _explicit_assignees(speaker: str, text: str) -> list[str]:
+    """Names a line directly puts in charge, plus the speaker when they say 我负责."""
+    compact = re.sub(r"\s+", "", text or "")
+    found: list[str] = []
+    for match in re.finditer(r"由([^，,；;。.!！?？]{1,8}?)(?:来)?负责", compact):
+        found.append(match.group(1))
+    clean_speaker = re.sub(r"\s+", "", speaker or "")
+    if clean_speaker and re.search(rf"(?:我|{re.escape(clean_speaker)})(?:来)?负责", compact):
+        found.append(clean_speaker)
+    return found
 
 
 def _owner_needs_confirmation(owner: str, task: str, timestamp: str, transcript_text: str) -> bool:
@@ -335,8 +399,13 @@ def _owner_needs_confirmation(owner: str, task: str, timestamp: str, transcript_
     cited = [row for row in lines if timestamp and row[0] == timestamp]
     task_rows = [row for row in lines if _task_mentioned(task, row[2])]
     disputed = any(row[3] for row in cited) or any(row[3] for row in task_rows)
+    known_names = {row[1] for row in lines if row[1]}
     has_conflict = any(
         _line_conflicts_with_owner(clean, task, row[1], row[2]) for row in task_rows
+    ) or any(
+        other != clean and _line_clearly_assigns(other, task, row[1], row[2])
+        for row in task_rows
+        for other in known_names
     )
     only_questions = bool(task_rows) and all(
         bool(re.search(r"[?？]|[吗么呢]$|谁|哪位|是否|能否|可否|要不要", row[2]))
@@ -586,7 +655,13 @@ def _render_bullet_section(
         if not text:
             continue
         if key == SECTION_DECISIONS:
-            text = flag_unverified(text, transcript_text, _normalized_transcript=normalized_transcript)
+            source_ids = item.get("source_ids") if isinstance(item, dict) else None
+            text = flag_unverified_against_sources(
+                text,
+                transcript_text,
+                source_ids,
+                _normalized_transcript=normalized_transcript,
+            )
         cite = _citation_suffix(item, duration_ms) if isinstance(item, dict) else ""
         lines.append(f"- {fix(text)}{(' ' + cite) if cite else ''}")
     return "\n".join(lines)
@@ -621,10 +696,20 @@ def _render_action_items_section(
         source_ts = _as_text(item.get("ts")).strip()
         if item.get("_uncertain_source") or _owner_needs_confirmation(owner, task, source_ts, transcript_text):
             owner = "待确认"
-        task = flag_unverified(task, transcript_text, _normalized_transcript=normalized_transcript)
+        task = flag_unverified_against_sources(
+            task,
+            transcript_text,
+            item.get("source_ids"),
+            _normalized_transcript=normalized_transcript,
+        )
         due = _as_text(item.get("due")) or "未提及"
         if due != "未提及":
-            due = flag_unverified(due, transcript_text, _normalized_transcript=normalized_transcript)
+            due = flag_unverified_against_sources(
+                due,
+                transcript_text,
+                item.get("source_ids"),
+                _normalized_transcript=normalized_transcript,
+            )
         cite = _citation_suffix(item, duration_ms)
         lines.append(f"- [ ] {fix(task)} — @{owner} · {due}{(' ' + cite) if cite else ''}")
     return "\n".join(lines)

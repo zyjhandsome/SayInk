@@ -160,6 +160,9 @@ DEFAULT_CONFIG = {
         # Whether minutes prompts may include 「我的笔记」. Remembered across
         # meetings and restarts; the consent checkbox and AI settings edit it.
         "send_user_notes": True,
+        # Milliseconds when note upload was last turned off. Queued jobs from
+        # before that moment stay notes-free even if the switch is turned on again.
+        "notes_revoked_at": 0,
         # False until the user has seen the notes checkbox (or the settings switch).
         # Remote jobs stay notes-free until then, so a transcript-only confirm
         # cannot silently upload private notes later.
@@ -1136,6 +1139,12 @@ class Config:
                 config[k] = {}
             config = config[k]
         config[keys[-1]] = value
+        if key == "meeting.send_user_notes" and not bool(value):
+            meeting = self._config.setdefault("meeting", {})
+            meeting["notes_revoked_at"] = int(time.time() * 1000)
+            save_now = getattr(self, "save_immediate", None)
+            if callable(save_now):
+                save_now()
         if key == "audio.trigger_mode":
             self._realign_active_output()
         elif key in ("output.mode", "output.follow_input_source"):

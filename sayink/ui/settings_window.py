@@ -2028,20 +2028,34 @@ class SettingsWindow(QWidget):
             destructive=True,
         ):
             return
-        removed, freed = clear_saved_meeting_recordings(rec_root) if rec_root is not None else (0, 0)
+        removed, freed = 0, 0
         if self._history_store is not None:
             try:
                 from sayink.meeting_store import MeetingStore
 
-                MeetingStore(self._history_store).clear_all_saved_meeting_audio(recovery_root=rec_root)
+                removed, freed = MeetingStore(self._history_store).clear_all_saved_meeting_audio(
+                    recovery_root=rec_root
+                )
             except Exception:
-                pass
-        freed_mb = max(0.1, freed / (1024 * 1024)) if removed > 0 else 0.0
-        gp.meeting_audio_cleanup_hint.setText(
-            f"已清理 {removed} 场会议录音（释放约 {freed_mb:.1f} MB），文字稿与纪要已保留。"
-            if removed > 0
-            else "当前没有可清理的已保存会议录音。"
+                removed, freed = 0, 0
+        elif rec_root is not None:
+            removed, freed = clear_saved_meeting_recordings(rec_root)
+        after_count, _after_bytes = (
+            saved_meeting_recordings_stats(rec_root) if rec_root is not None else (0, 0)
         )
+        freed_mb = max(0.1, freed / (1024 * 1024)) if removed > 0 else 0.0
+        if after_count > 0:
+            gp.meeting_audio_cleanup_hint.setText(
+                f"已清理 {removed} 场会议录音，仍有 {after_count} 场未能删除，请重试。"
+                if removed > 0
+                else "录音删除失败，请重试。"
+            )
+        elif removed > 0:
+            gp.meeting_audio_cleanup_hint.setText(
+                f"已清理 {removed} 场会议录音（释放约 {freed_mb:.1f} MB），文字稿与纪要已保留。"
+            )
+        else:
+            gp.meeting_audio_cleanup_hint.setText("当前没有可清理的已保存会议录音。")
         gp.meeting_audio_cleanup_hint.show()
         self.meeting_audio_cleared.emit()
 

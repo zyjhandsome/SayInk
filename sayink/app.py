@@ -2218,6 +2218,26 @@ class App(QObject):
             self._later(SEGMENT_PUMP_DELAY_MS, self._pump_segment_queue)
             return
         hwnd, app_name = target
+        current_selection = ""
+        try:
+            current_selection = str(self._window_input_backend().read_selected_text(app_name) or "").strip()
+        except Exception:
+            current_selection = ""
+        if not selection or current_selection != selection.strip():
+            pipe.busy = False
+            pipe.stage = OutputStage.IDLE
+            pipe.stage_text = ""
+            self._tray.set_activity_tooltip(None)
+            try:
+                pyperclip.copy(cleaned)
+            except Exception:
+                log.debug("改写结果写入剪贴板失败", exc_info=True)
+            self._floating.show_info(
+                "选区已变化，未自动替换",
+                "改写结果已复制，确认选区后可手动粘贴",
+            )
+            self._later(SEGMENT_PUMP_DELAY_MS, self._pump_segment_queue)
+            return
         pipe.raw_text = ""
         pipe.stage = OutputStage.PASTE
         pipe.stage_text = cleaned

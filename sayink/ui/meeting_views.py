@@ -244,14 +244,17 @@ def _review_badge_html(review: str, *, seek_ms: int | None, saved_recording: boo
     if "adjusted" in tokens:
         bits.append(f"<span style='{style}'>归属已调整</span>")
     if "overlap" in tokens or "unlearnable" in tokens:
+        missing = "内容可能缺失，" if "overlap" in tokens else ""
+        missing_plain = " · 内容可能缺失" if "overlap" in tokens else ""
         if seek_ms is not None:
             bits.append(
-                f"<a href='seek-ms:{int(seek_ms)}' title='跳到这一段回听' style='{style}'>请回听核对</a>"
+                f"<a href='seek-ms:{int(seek_ms)}' title='跳到这一段回听' style='{style}'>"
+                f"{missing}请回听核对</a>"
             )
         elif saved_recording:
-            bits.append(f"<span style='{style}'>归属待核对</span>")
+            bits.append(f"<span style='{style}'>归属待核对{missing_plain}</span>")
         else:
-            bits.append(f"<span style='{style}'>归属待核对 · 本场未保存录音</span>")
+            bits.append(f"<span style='{style}'>归属待核对{missing_plain} · 本场未保存录音</span>")
     if not bits:
         return ""
     return " " + " ".join(bits)

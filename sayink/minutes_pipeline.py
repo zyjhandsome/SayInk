@@ -420,11 +420,13 @@ def _backfill_item_from_sources(
     if not entries:
         return
     if timestamps_available:
-        cur_ts = str(item.get(ts_field) or "").strip()
-        if parse_timestamp(cur_ts) is None:
-            timed = next((e for e in entries if e.time_known), None)
-            if timed is not None:
-                item[ts_field] = format_timestamp(timed.offset_ms)
+        timed = [e for e in entries if e.time_known]
+        if timed:
+            cur_ts = str(item.get(ts_field) or "").strip()
+            cur_ms = parse_timestamp(cur_ts)
+            source_ms = {e.offset_ms for e in timed}
+            if cur_ms is None or cur_ms not in source_ms:
+                item[ts_field] = format_timestamp(timed[0].offset_ms)
     if all(e.uncertain_attribution for e in entries):
         item["_uncertain_source"] = True
 

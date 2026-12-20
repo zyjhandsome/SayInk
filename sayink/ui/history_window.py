@@ -2906,15 +2906,21 @@ class HistoryWindow(QWidget):
         from sayink.meeting_store import MeetingStore
 
         promoter = getattr(self._store, "create_meeting_from_sessions", None)
+        meeting_store = None
         if callable(promoter):
             record = promoter(ids)
         else:
             meeting_store = MeetingStore(self._store)
             record = meeting_store.create_meeting_from_sessions(ids)
-            meeting_store.flush(timeout=2.0)
         if record is None:
             self._show_feedback("无法转为会议：未找到有效分段")
             return
+        if meeting_store is not None:
+            flushed = meeting_store.flush(timeout=2.0)
+            saved = meeting_store.get_meeting(record.id) if flushed else None
+            if not flushed or saved is None:
+                self._show_feedback("转为会议失败，请重试")
+                return
         if self._selection_mode:
             self._set_selection_mode(False)
         self._show_feedback("已转为会议")

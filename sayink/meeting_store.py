@@ -17,7 +17,6 @@ import json
 import logging
 from pathlib import Path
 import re
-import shutil
 import sqlite3
 import tempfile
 import threading
@@ -30,6 +29,7 @@ import sayink.audio_recovery as _audio_recovery_mod
 from sayink.audio_recovery import (
     _invalidate_pending_bytes_cache,
     delete_session_recovery_files,
+    remove_journal_tree,
 )
 from sayink.history_store import MEETING_TRIGGER_MODE, HistoryStore, SegmentRecord, escape_like, row_to_segment
 from sayink.media_import import MEDIA_SOURCE
@@ -609,7 +609,7 @@ def _remove_owned_audio_candidate(
             ):
                 journal_names.add(candidate.parent.name)
                 quota_root = candidate.parent.parent
-                shutil.rmtree(candidate.parent, ignore_errors=True)
+                remove_journal_tree(candidate.parent)
                 _invalidate_pending_bytes_cache(quota_root)
                 return
             if candidate.stem and candidate.stem.lower() not in _JOURNAL_FILE_NAMES:
@@ -622,7 +622,7 @@ def _remove_owned_audio_candidate(
         elif candidate.is_dir() and _is_dedicated_journal_dir(candidate, allowed_roots):
             journal_names.add(candidate.name)
             quota_root = candidate.parent
-            shutil.rmtree(candidate, ignore_errors=True)
+            remove_journal_tree(candidate)
             _invalidate_pending_bytes_cache(quota_root)
     except OSError:
         pass
@@ -645,19 +645,76 @@ def _cleanup_playback_wavs(temp_root: Path, journal_names: set[str]) -> None:
         pass
 
 
-def _cleanup_owned_meetings_audio(db_path: Path, audio_rows: Iterable[tuple[str, str, str]]) -> None:
-    """Best-effort batch removal of SayInk-owned cached audio for deleted meetings.
+_QUARANTINE_SUFFIX = ".sayink-deleting"
+
+
+def _quarantine_path(path: Path) -> Path:
+    return path.with_name(path.name + _QUARANTINE_SUFFIX)
+
+
+def _path_still_has_owned_audio(raw: str) -> bool:
+    if not raw:
+        return False
+    path = Path(raw)
+    try:
+        if path.is_symlink():
+            return False
+        candidate = path if path.exists() else _quarantine_path(path)
+        if candidate.is_symlink() or not candidate.exists():
+            return False
+        if candidate.is_file():
+            return path.suffix.lower() in _OWNED_AUDIO_SUFFIXES or candidate.suffix.lower() in _OWNED_AUDIO_SUFFIXES
+        if candidate.is_dir():
+            return any(
+                child.is_file() and not child.is_symlink() and child.suffix.lower() in _OWNED_AUDIO_SUFFIXES
+                for child in candidate.rglob("*")
+            )
+    except OSError:
+        return True
+    return False
+
+
+def _owned_meeting_audio_remaining(db_path: Path, audio_rows: Iterable[tuple[str, str, str]]) -> bool:
+    rows = list(audio_rows)
+    meeting_ids = {meeting_id for meeting_id, _source, _path in rows if meeting_id}
+    for _meeting_id, source, audio_path in rows:
+        if source in (MEDIA_SOURCE, IMPORT_SOURCE):
+            continue
+        if _path_still_has_owned_audio(str(audio_path or "")):
+            return True
+    try:
+        recovery_root = db_path.resolve().parent / "audio-recovery"
+        if not recovery_root.is_dir() or recovery_root.is_symlink():
+            return False
+        for child in recovery_root.iterdir():
+            if not child.is_dir() or child.is_symlink():
+                continue
+            journal_name = child.name[: -len(_QUARANTINE_SUFFIX)] if child.name.endswith(_QUARANTINE_SUFFIX) else child.name
+            if len(journal_name) != 32:
+                continue
+            if journal_name in meeting_ids or journal_name.lower() in {item.lower() for item in meeting_ids}:
+                if _path_still_has_owned_audio(str(child)):
+                    return True
+            if _session_json_matches_any_meeting(child / "session.json", meeting_ids) and _path_still_has_owned_audio(str(child)):
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _cleanup_owned_meetings_audio(db_path: Path, audio_rows: Iterable[tuple[str, str, str]]) -> bool:
+    """Remove SayInk-owned cached audio. False when any owned recording file remains.
 
     External user media/transcript files and symlinks are never touched.
     """
     rows = list(audio_rows)
     if not rows:
-        return
+        return True
     try:
         db_resolved = db_path.resolve()
         db_root = db_resolved.parent
     except OSError:
-        return
+        return False
 
     temp_root = Path(tempfile.gettempdir())
     allowed_roots = _allowed_cleanup_roots(db_root, temp_root)
@@ -681,11 +738,120 @@ def _cleanup_owned_meetings_audio(db_path: Path, audio_rows: Iterable[tuple[str,
             journal_names=journal_names,
         )
     _cleanup_playback_wavs(temp_root, journal_names)
+    return not _owned_meeting_audio_remaining(db_path, rows)
 
 
 def _cleanup_owned_meeting_audio(db_path: Path, meeting_id: str, source: str, audio_path: str) -> None:
     """Best-effort removal of SayInk-owned cached audio for a deleted meeting."""
     _cleanup_owned_meetings_audio(db_path, ((meeting_id, source, audio_path),))
+
+
+def _restore_quarantined_audio(pairs: list[tuple[Path, Path]]) -> None:
+    for original, quarantined in reversed(pairs):
+        try:
+            if quarantined.exists() and not original.exists():
+                quarantined.rename(original)
+        except OSError:
+            pass
+
+
+def _iter_owned_audio_targets(db_path: Path, audio_rows: Iterable[tuple[str, str, str]]) -> list[Path]:
+    rows = list(audio_rows)
+    db_resolved = db_path.resolve()
+    db_root = db_resolved.parent
+    allowed_roots = _allowed_cleanup_roots(db_root, Path(tempfile.gettempdir()))
+    meeting_ids = {meeting_id for meeting_id, _source, _path in rows if meeting_id}
+    found: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path) -> None:
+        try:
+            if path.is_symlink() or not path.exists():
+                return
+            key = str(path.resolve())
+        except OSError:
+            return
+        if key not in seen:
+            seen.add(key)
+            found.append(path)
+
+    recovery_root = db_root / "audio-recovery"
+    owned_raws = [
+        str(audio_path or "")
+        for _meeting_id, source, audio_path in rows
+        if source not in (MEDIA_SOURCE, IMPORT_SOURCE) and str(audio_path or "").strip()
+    ]
+    if recovery_root.is_dir() and not recovery_root.is_symlink():
+        rec_resolved = recovery_root.resolve()
+        for raw in owned_raws:
+            try:
+                cand_resolved = Path(raw).resolve()
+                if cand_resolved != rec_resolved and cand_resolved.is_relative_to(rec_resolved):
+                    rel_parts = cand_resolved.relative_to(rec_resolved).parts
+                    if rel_parts and len(rel_parts[0]) == 32:
+                        add(recovery_root / rel_parts[0])
+            except OSError:
+                pass
+        lower_ids = {item.lower() for item in meeting_ids}
+        for child in list(recovery_root.iterdir()):
+            if not child.is_dir() or child.is_symlink() or len(child.name) != 32:
+                continue
+            if child.name.lower() in lower_ids or _session_json_matches_any_meeting(child / "session.json", meeting_ids):
+                add(child)
+
+    for raw in owned_raws:
+        candidate = Path(raw)
+        try:
+            if candidate.is_symlink() or not candidate.exists():
+                continue
+            resolved = candidate.resolve()
+            in_allowed = any(
+                resolved != root and resolved.is_relative_to(root)
+                for root in allowed_roots
+            )
+            if not in_allowed or resolved == db_resolved:
+                continue
+            if candidate.is_file() and candidate.suffix.lower() in _OWNED_AUDIO_SUFFIXES:
+                if (
+                    candidate.name.lower() == "audio.f32"
+                    and candidate.parent != db_root
+                    and _is_dedicated_journal_dir(candidate.parent, allowed_roots)
+                ):
+                    add(candidate.parent)
+                else:
+                    add(candidate)
+            elif candidate.is_dir() and _is_dedicated_journal_dir(candidate, allowed_roots):
+                add(candidate)
+        except OSError:
+            continue
+    return found
+
+
+def _quarantine_owned_audio(
+    db_path: Path, audio_rows: Iterable[tuple[str, str, str]]
+) -> list[tuple[Path, Path]] | None:
+    """Move owned recordings aside. None means a lock or IO error left them in place."""
+    try:
+        targets = _iter_owned_audio_targets(db_path, audio_rows)
+    except OSError:
+        return None
+    moved: list[tuple[Path, Path]] = []
+    for path in targets:
+        dest = _quarantine_path(path)
+        try:
+            if dest.exists():
+                if dest.is_dir() and not dest.is_symlink():
+                    if not remove_journal_tree(dest):
+                        _restore_quarantined_audio(moved)
+                        return None
+                elif dest.is_file() and not dest.is_symlink():
+                    dest.unlink()
+            path.rename(dest)
+            moved.append((path, dest))
+        except OSError:
+            _restore_quarantined_audio(moved)
+            return None
+    return moved
 
 
 def _segment_display_text(segment: SegmentRecord) -> str:
@@ -894,9 +1060,12 @@ class MeetingStore:
             self._pending_local_tickets().append(resolved)
         return resolved
 
-    def _write(self, fn, *, after_commit=None) -> int:
+    def _write(self, fn, *, after_commit=None, after_fail=None) -> int:
         ticket = self._history.enqueue_write(
-            fn, failure_notice=MEETING_WRITE_FAILED_NOTICE, after_commit=after_commit,
+            fn,
+            failure_notice=MEETING_WRITE_FAILED_NOTICE,
+            after_commit=after_commit,
+            after_fail=after_fail,
         )
         return self._record_ticket(ticket)
 
@@ -1492,6 +1661,19 @@ class MeetingStore:
             return 0
         db_path = self._history.db_path
         audio_rows: list[tuple[str, str, str]] = []
+        preview = self._history.read(
+            lambda conn: [
+                (str(row[0]), str(row[1] or ""), str(row[2] or ""))
+                for row in conn.execute(
+                    f"SELECT id, source, audio_path FROM meetings WHERE id IN ({','.join('?' for _ in ids)})",
+                    tuple(ids),
+                ).fetchall()
+            ],
+            default=[],
+        )
+        quarantined = _quarantine_owned_audio(db_path, preview) if preview else []
+        if preview and quarantined is None:
+            return 0
 
         def _delete_all(conn: sqlite3.Connection) -> None:
             for start in range(0, len(ids), 500):
@@ -1518,9 +1700,16 @@ class MeetingStore:
                 conn.execute(f"DELETE FROM meetings WHERE id IN ({placeholders})", params)
 
         def _cleanup_audio() -> None:
-            _cleanup_owned_meetings_audio(db_path, audio_rows)
+            _restore_quarantined_audio(quarantined or [])
+            _cleanup_owned_meetings_audio(db_path, audio_rows or preview)
 
-        return self._write(_delete_all, after_commit=_cleanup_audio)
+        def _restore_audio() -> None:
+            _restore_quarantined_audio(quarantined or [])
+
+        ticket = self._write(_delete_all, after_commit=_cleanup_audio, after_fail=_restore_audio)
+        if not ticket:
+            _restore_audio()
+        return ticket
 
     def clear_meeting_audio(self, meeting_id: str) -> int:
         """Delete SayInk-owned local recording cache for one ended meeting while keeping transcript and minutes."""
@@ -1529,6 +1718,23 @@ class MeetingStore:
             return 0
         db_path = self._history.db_path
         audio_rows: list[tuple[str, str, str]] = []
+        preview = self._history.read(
+            lambda conn: conn.execute(
+                "SELECT source, audio_path, status FROM meetings WHERE id = ?",
+                (mid,),
+            ).fetchone(),
+            default=None,
+        )
+        if preview is None:
+            return 0
+        source = str(preview[0] or "")
+        audio_path = str(preview[1] or "")
+        status = str(preview[2] or "")
+        if status == STATUS_LIVE or source in (MEDIA_SOURCE, IMPORT_SOURCE):
+            return 0
+        quarantined = _quarantine_owned_audio(db_path, ((mid, source, audio_path),))
+        if quarantined is None:
+            return 0
 
         def _clear_one(conn: sqlite3.Connection) -> None:
             row = conn.execute(
@@ -1549,10 +1755,17 @@ class MeetingStore:
             )
 
         def _cleanup_audio() -> None:
+            _restore_quarantined_audio(quarantined)
             if audio_rows:
                 _cleanup_owned_meetings_audio(db_path, audio_rows)
 
-        return self._write(_clear_one, after_commit=_cleanup_audio)
+        def _restore_audio() -> None:
+            _restore_quarantined_audio(quarantined)
+
+        ticket = self._write(_clear_one, after_commit=_cleanup_audio, after_fail=_restore_audio)
+        if not ticket:
+            _restore_audio()
+        return ticket
 
     def clear_all_saved_meeting_audio(
         self,
@@ -1572,23 +1785,28 @@ class MeetingStore:
         before_count, before_bytes = saved_meeting_recordings_stats(
             rec_root, exclude_session_ids=excluded_ids
         )
-        audio_rows: list[tuple[str, str, str]] = []
+        preview = self._history.read(
+            lambda conn: [
+                (str(row[0] or ""), str(row[1] or ""), str(row[2] or ""))
+                for row in conn.execute(
+                    "SELECT id, source, audio_path FROM meetings WHERE status != ? AND source NOT IN (?, ?)",
+                    (STATUS_LIVE, MEDIA_SOURCE, IMPORT_SOURCE),
+                ).fetchall()
+                if str(row[0] or "").strip() and str(row[0] or "").strip() != active_id
+            ],
+            default=[],
+        )
+        quarantined: list[tuple[Path, Path]] = []
+        cleared_ids: set[str] = set()
+        for meeting_id, source, audio_path in preview:
+            moved = _quarantine_owned_audio(db_path, ((meeting_id, source, audio_path),))
+            if moved is None:
+                continue
+            quarantined.extend(moved)
+            cleared_ids.add(meeting_id)
 
-        def _clear_many(conn: sqlite3.Connection) -> None:
-            rows = conn.execute(
-                "SELECT id, source, audio_path, status FROM meetings WHERE status != ? AND source NOT IN (?, ?)",
-                (STATUS_LIVE, MEDIA_SOURCE, IMPORT_SOURCE),
-            ).fetchall()
-            target_ids: list[str] = []
-            for row in rows:
-                mid = str(row[0] or "").strip()
-                if not mid or mid == active_id:
-                    continue
-                source = str(row[1] or "")
-                audio_path = str(row[2] or "")
-                audio_rows.append((mid, source, audio_path))
-                if audio_path:
-                    target_ids.append(mid)
+        def _clear_many_verified(conn: sqlite3.Connection) -> None:
+            target_ids = [meeting_id for meeting_id in cleared_ids if meeting_id]
             for start in range(0, len(target_ids), 500):
                 batch = target_ids[start : start + 500]
                 placeholders = ",".join("?" for _ in batch)
@@ -1598,11 +1816,15 @@ class MeetingStore:
                 )
 
         def _cleanup_audio() -> None:
-            if audio_rows:
-                _cleanup_owned_meetings_audio(db_path, audio_rows)
+            _restore_quarantined_audio(quarantined)
             clear_saved_meeting_recordings(rec_root, exclude_session_ids=excluded_ids)
 
-        self._write(_clear_many, after_commit=_cleanup_audio)
+        def _restore_audio() -> None:
+            _restore_quarantined_audio(quarantined)
+
+        ticket = self._write(_clear_many_verified, after_commit=_cleanup_audio, after_fail=_restore_audio)
+        if not ticket:
+            _restore_audio()
         self.flush()
         after_count, after_bytes = saved_meeting_recordings_stats(
             rec_root, exclude_session_ids=excluded_ids
