@@ -1801,13 +1801,16 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         if not minutes_settings_complete(self._config):
             self.configure_requested.emit()
             return
+        if not self.flush_all_drafts(sync=True):
+            self._set_status("会议资料尚未保存，请先保存后再生成。")
+            return
         template_id = str(
             (self._batch_template_combo.currentData() if hasattr(self, "_batch_template_combo") else "")
             or self._config.get("meeting.template_id", "general")
             or "general"
         )
         is_ref = self._is_refinement(template_id)
-        ok, include_notes = self._ask_remote_minutes(template_id, batch=True)
+        ok, include_notes = self._ask_remote_minutes(template_id, batch=True, meeting_ids=ids)
         if not ok:
             return
         kw = {"include_user_notes": include_notes} if include_notes is not None else {}
@@ -3299,7 +3302,11 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             if minutes_remote_origin(self._config):
                 self._ctrl.generate(self._detail_id, template_id=template_id)
                 return
-        ok, include_notes = self._ask_remote_minutes(template_id, batch=False)
+        ok, include_notes = self._ask_remote_minutes(
+            template_id,
+            batch=False,
+            meeting_ids=[self._detail_id] if self._detail_id else None,
+        )
         if not ok:
             return
         kw = {"include_user_notes": include_notes} if include_notes is not None else {}

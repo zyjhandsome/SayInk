@@ -1996,7 +1996,7 @@ def test_stale_batch_regeneration_confirms_before_dispatch(meeting, monkeypatch,
         next(button for button in box.buttons() if button.text() == label).click()
         return 0
 
-    def confirm(template_id, *, batch):
+    def confirm(template_id, *, batch, meeting_ids=None):
         assert not jobs
         requests.append((template_id, batch))
         return consent, False
@@ -2038,7 +2038,7 @@ def test_mixed_batch_checks_the_remote_notes_choice_before_any_job(meeting, monk
         prompts.append(box.text())
         assert "minutes.example.invalid" in box.text() and "还没有纪要" not in box.text()
         assert box.defaultButton().text() == "取消"
-        box.checkBox().setChecked(True)
+        assert box.checkBox() is None
         label = "发送并生成" if allow else "取消"
         next(button for button in box.buttons() if button.text() == label).click()
         return 0

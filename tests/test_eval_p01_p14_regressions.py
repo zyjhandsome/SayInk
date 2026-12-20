@@ -138,14 +138,14 @@ def test_p02_switching_ai_services_reconfirms_expanded_minutes_and_notes_scope(q
     monkeypatch.setattr(MinutesGenerator, "generate", lambda _, request: dispatched.append(request))
     page = MeetingPage(cfg, controller)
 
-    dialogs_seen: list[tuple[str, bool]] = []
-    next_notes_choice: list[bool] = [True, False]
+    dialogs_seen: list[tuple[str, str, bool]] = []
 
     def _fake_exec(box: QMessageBox) -> int:
-        cbs = box.findChildren(QCheckBox)
-        dialogs_seen.append((box.text(), bool(cbs)))
-        if cbs and next_notes_choice:
-            cbs[0].setChecked(next_notes_choice.pop(0))
+        cbs = [
+            cb for cb in box.findChildren(QCheckBox)
+            if "我的笔记" in (cb.text() or "")
+        ]
+        dialogs_seen.append((box.text(), box.informativeText(), bool(cbs)))
         for btn in box.buttons():
             if box.buttonRole(btn) == QMessageBox.ButtonRole.AcceptRole:
                 monkeypatch.setattr(box, "clickedButton", lambda b=btn: b)
@@ -159,35 +159,40 @@ def test_p02_switching_ai_services_reconfirms_expanded_minutes_and_notes_scope(q
         page.refresh()
         page.show_meeting(mid)
 
-        # Step 1: Service A general minutes -> 1 dialog with notes checkbox (checked=True).
+        # Step 1: Service A general minutes -> 1 dialog that discloses notes, without a notes checkbox.
         cfg.set("llm.api_url", "https://service-a.example.org/v1")
         idx_gen = _control(page, QComboBox, "会议模板").findData(GENERAL_TEMPLATE_ID)
         _control(page, QComboBox, "会议模板").setCurrentIndex(idx_gen)
         page.trigger_generate()
         assert len(dialogs_seen) == 1
-        assert dialogs_seen[-1][1] is True
+        assert dialogs_seen[-1][2] is False
+        assert "将同时发送「我的笔记」" in dialogs_seen[-1][1]
         assert dispatched[-1].context.notes_user == "仅给A服务的私人笔记"
         controller.remove_from_queue(mid)
 
-        # Step 2: Switch to Service B for refinement -> 1 narrow dialog without notes checkbox.
+        # Step 2: Switch to Service B for refinement -> 1 narrow dialog without notes disclosure.
         cfg.set("llm.api_url", "https://service-b.example.org/v1")
         idx_ref = _control(page, QComboBox, "会议模板").findData(REFINE_TEMPLATE_ID)
         _control(page, QComboBox, "会议模板").setCurrentIndex(idx_ref)
         page.trigger_generate()
         assert len(dialogs_seen) == 2
-        assert dialogs_seen[-1][1] is False
+        assert dialogs_seen[-1][2] is False
+        assert "我的笔记" not in dialogs_seen[-1][0]
+        assert "我的笔记" not in dialogs_seen[-1][1]
         assert dispatched[-1].context.notes_user == ""
         controller.remove_from_queue(mid)
 
         # Step 3: Service B general minutes -> MUST prompt again (scope expands from refine -> minutes)
-        # and respect user unchecking notes for Service B!
+        # and follow the saved notes setting, which stays on.
         assert controller.remote_host_needing_confirmation(template_id=GENERAL_TEMPLATE_ID) == "https://service-b.example.org"
         _control(page, QComboBox, "会议模板").setCurrentIndex(idx_gen)
         page.trigger_generate()
         assert len(dialogs_seen) == 3
-        assert dialogs_seen[-1][1] is True
-        assert dispatched[-1].include_user_notes is False
-        assert dispatched[-1].context.notes_user == ""
+        assert dialogs_seen[-1][2] is False
+        assert "将同时发送「我的笔记」" in dialogs_seen[-1][1]
+        assert dispatched[-1].include_user_notes is True
+        assert dispatched[-1].context.notes_user == "仅给A服务的私人笔记"
+        assert cfg.get("meeting.send_user_notes") is True
     finally:
         page.close()
         controller.shutdown()

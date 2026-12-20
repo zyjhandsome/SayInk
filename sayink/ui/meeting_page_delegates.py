@@ -130,7 +130,31 @@ class MeetingPageDelegates:
 
         self.start_requested.emit(MeetingOptions.from_config(self._config))
 
-    def _ask_remote_minutes(self, template_id: str, *, batch: bool) -> tuple[bool, bool | None]:
+    def _meetings_have_user_notes(self, meeting_ids: list[str] | None) -> bool:
+        store = getattr(self, "_store", None)
+        if store is None or not meeting_ids:
+            return True
+        getter = getattr(store, "get_meeting", None)
+        if not callable(getter):
+            return True
+        for meeting_id in meeting_ids:
+            try:
+                record = getter(meeting_id)
+            except Exception:
+                return True
+            if record is None:
+                return True
+            if str(getattr(record, "notes_user", "") or "").strip():
+                return True
+        return False
+
+    def _ask_remote_minutes(
+        self,
+        template_id: str,
+        *,
+        batch: bool,
+        meeting_ids: list[str] | None = None,
+    ) -> tuple[bool, bool | None]:
         """Confirm a remote minutes host and scope, remembering per-origin consent."""
         from sayink.meeting_session import (
             REMOTE_SCOPE_MINUTES,
@@ -150,21 +174,25 @@ class MeetingPageDelegates:
         send_notes_pref = bool(self._config.get("meeting.send_user_notes", True))
         needs_scope_upgrade = not refinement and scope == REMOTE_SCOPE_MINUTES and send_notes_pref
         if needs_host or needs_scope_upgrade:
-            ok, include_notes = confirm_remote_ai_consent(
-                self, origin, is_refinement=refinement, batch=batch,
+            ok, _include_notes = confirm_remote_ai_consent(
+                self,
+                origin,
+                is_refinement=refinement,
+                batch=batch,
+                include_notes=send_notes_pref,
+                has_user_notes=self._meetings_have_user_notes(meeting_ids),
             )
             if not ok:
                 return False, None
             new_scope = (
                 REMOTE_SCOPE_REFINE
                 if refinement
-                else (REMOTE_SCOPE_MINUTES_NOTES if include_notes else REMOTE_SCOPE_MINUTES)
+                else (REMOTE_SCOPE_MINUTES_NOTES if send_notes_pref else REMOTE_SCOPE_MINUTES)
             )
             self._ctrl.confirm_remote_host(origin, scope=new_scope)
-            if include_notes is not None:
-                self._config.set("meeting.send_user_notes", bool(include_notes))
+            if not refinement:
                 self._config.set("meeting.notes_choice_made", True)
-            return True, include_notes
+            return True, None if refinement else send_notes_pref
         if refinement:
             return True, None
         effective_notes = send_notes_pref and scope == REMOTE_SCOPE_MINUTES_NOTES

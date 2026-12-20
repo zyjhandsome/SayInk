@@ -1,0 +1,141 @@
+{
+  "schema_version": "delivery-handoff/v1",
+  "family_version": "delivery-family/1.6",
+  "type": "delivery-handoff",
+  "handoff_id": "minutes-notes-default-disclosure-execute-verify-20261220T054536-644fef06-3c0e-4ede-b268-e9aa6e3cddc7",
+  "previous_handoff_id": "minutes-notes-default-disclosure-execute-verify-20261220T053118-94c636ab-3f4b-432e-9bcd-c51ceebd76d6",
+  "generated_at": "2026-12-20T05:45:36Z",
+  "stage": "delivery-execute-verify",
+  "source_revision": {
+    "repo_head": "4d7c62e6c60da917f820ae368e70169a0d78fc61",
+    "artifact_revision": "sha256:329320832bede186e389135c9125496d1a513204b3e14b6fac8034b7de873b47",
+    "revision_algo": 2,
+    "state_observed_at": "2026-12-20T05:45:36Z"
+  },
+  "state_source": {
+    "kind": "openspec_change",
+    "label": "change #minutes-notes-default-disclosure",
+    "anchor": "openspec/changes/minutes-notes-default-disclosure"
+  },
+  "capability_snapshot": {
+    "memory": "ok",
+    "openspec": "initialized",
+    "superpowers": "inline"
+  },
+  "capability_bindings": {
+    "openspec": {
+      "version": "2.2.0",
+      "schema": "spec-driven",
+      "operations": {
+        "initialize_repo": "openspec init",
+        "create_change": "openspec new change",
+        "inspect_change": "openspec status --change --json",
+        "continue_artifacts": "openspec instructions",
+        "apply_tasks": "openspec instructions apply",
+        "validate_structure": "openspec validate --type change --json",
+        "verify_coherence": "agent scenario walkthrough",
+        "archive_change": "openspec archive"
+      }
+    },
+    "memory": {
+      "server": "codebase-memory-mcp",
+      "schema_version": null,
+      "resolved_tools": ["index_status", "index_repository", "search_graph", "search_code", "get_code_snippet", "trace_path", "check_index_coverage", "detect_changes"]
+    },
+    "superpowers": {
+      "source": "delivery-inline",
+      "version": null,
+      "resolved_methods": ["test-driven-development", "systematic-debugging", "verification-before-completion", "requesting-code-review"]
+    },
+    "subagents": {
+      "max_concurrency": 1,
+      "worktree_support": "unknown",
+      "independent_review": "available"
+    }
+  },
+  "presentation_capability": {
+    "mode": "markdown",
+    "source": "unknown"
+  },
+  "gate_status": {
+    "status": "pass",
+    "summary": "实现闸门已由 user 批准，绑定当前修订。最终验证未全绿，不能 verified。",
+    "evidence": [
+      "sha256:329320832bede186e389135c9125496d1a513204b3e14b6fac8034b7de873b47"
+    ],
+    "approved_by": "user",
+    "approved_at": "2026-12-20T05:15:48Z",
+    "binds_to_revision": "sha256:329320832bede186e389135c9125496d1a513204b3e14b6fac8034b7de873b47",
+    "accepted_warning_ids": []
+  },
+  "evidence_mode": "full",
+  "next_skill": null,
+  "next_action": null,
+  "required_inputs": [],
+  "stop_condition": "计划最终套件因未归档 OpenSpec change 失败；任务 3 仍未勾选。",
+  "stage_payload": {
+    "overall_status": "blocked",
+    "task_status": [
+      {"id": "1", "status": "complete"},
+      {"id": "2", "status": "complete"},
+      {"id": "3", "status": "in_progress"}
+    ],
+    "current_failures_or_blocks": [
+      "tests/test_readme_features.py::TestReadmeReliabilityPromises::test_feedback_entry_and_truth_source_are_documented failed because openspec/changes/minutes-notes-default-disclosure is unarchived"
+    ],
+    "artifact_backflow": "none",
+    "alignment_backflow": null,
+    "fresh_verification_evidence": [
+      "2026-12-20T05:40:44Z targeted consent tests: exit 0 / 7 passed",
+      "2026-12-20T05:41:02Z task 3 suite: exit 1 / 100 passed / 1 failed",
+      "2026-12-20T05:41:41Z planned pytest: exit 1 / 245 passed / 1 failed",
+      "2026-12-20T05:41:03Z openspec validate: valid true",
+      "2026-12-20T05:40:45Z ruff: All checks passed",
+      "2026-12-20T05:45:36Z visual validator: PASS"
+    ],
+    "visual_evidence": {
+      "required": true,
+      "report": "openspec/changes/minutes-notes-default-disclosure/visual-evidence.md",
+      "source_artifact_revision": "sha256:329320832bede186e389135c9125496d1a513204b3e14b6fac8034b7de873b47",
+      "g9": "pass"
+    },
+    "spec_coherence": "pass",
+    "code_review": {
+      "status": "warn",
+      "mode": "independent",
+      "independent_review": null,
+      "reviewer": "5cbf4c56-a421-4b67-92fc-28e56f7f02a5",
+      "binds_to_revision": "sha256:329320832bede186e389135c9125496d1a513204b3e14b6fac8034b7de873b47",
+      "findings": [
+        "warn: missing or unreadable meeting records must disclose as has-notes; follow-up implemented and tested",
+        "warn: batch generate must flush drafts before consent; follow-up implemented and tested",
+        "warn: coverage gaps for refinement, empty notes with switch off, and lookup failure; follow-up tests added and passed"
+      ]
+    },
+    "archive": {
+      "status": "blocked",
+      "reason": "execute-verify must not sync/archive; verified close-out not reached"
+    },
+    "asset_writeback": [
+      "README.md",
+      "sayink/ui/settings_pages/polish.py",
+      "sayink/config.py"
+    ],
+    "implementation_gate": {
+      "approved_by": "user",
+      "approved_at": "2026-12-20T05:15:48Z",
+      "binds_to_revision": "sha256:329320832bede186e389135c9125496d1a513204b3e14b6fac8034b7de873b47"
+    }
+  },
+  "presentation": {
+    "schema": "delivery-presentation/v1",
+    "from_task": "实施·验证",
+    "to_task": "完成最终验证",
+    "summary": "确认框已改为按设置披露「我的笔记」，已关闭配置保持关闭；最终套件因未归档 change 未全绿。",
+    "evidence": [
+      "245 passed, 1 failed in planned suite",
+      "independent review warn with no CRITICAL; follow-up tests passed"
+    ],
+    "continue_prompt": "end"
+  }
+}

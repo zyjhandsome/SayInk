@@ -490,13 +490,13 @@ class PolishSettingsPage(SettingsPage):
         lay.addWidget(group_divider())
         self.minutes_auto_row = ToggleOptionRow(
             "会议结束后自动生成纪要",
-            "用默认模板在后台生成，连续多场按顺序排队；会将完整文字稿、会议标题、参会人、议程、标记、自定义词汇与说话人称呼发送到上方配置的服务（不发送音频）。发送「我的笔记」需开启下方开关并确认该服务的发送范围。",
+            "用默认模板在后台生成，连续多场按顺序排队；会将完整文字稿、会议标题、参会人、议程、标记、自定义词汇与说话人称呼发送到上方配置的服务（不发送音频）。「我的笔记」默认一并发送，可在下方关闭；首次发送该服务时会确认范围。",
         )
         self.minutes_auto_row.toggled.connect(self.minutes_auto_toggled.emit)
         lay.addWidget(self.minutes_auto_row)
         self.minutes_send_notes_row = ToggleOptionRow(
             "向远端模型发送「我的笔记」",
-            "关闭后，排队中的远端任务也不会上传笔记。开启后需按服务确认，仅影响新任务。本机模型不受影响。",
+            "默认开启。关闭后，排队中的远端任务也不会上传笔记。重新开启需按服务确认，仅影响新任务。本机模型不受影响。",
         )
         self.minutes_send_notes_row.toggled.connect(self.minutes_send_notes_toggled.emit)
         lay.addWidget(self.minutes_send_notes_row)

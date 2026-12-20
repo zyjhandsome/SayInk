@@ -325,8 +325,9 @@ def test_meeting_3_remote_consent_disclosure_exclude_notes_and_batch_copy(
             history, store, _make_segment(mid1, 1, "第一场讨论内容", captured_at=rec1.started_at + 1_000)
         )
         ctrl.add_mark("重点里程碑")
-        assert ctrl.update_meeting(mid1, notes_user="这是不希望发给云端的个人私密笔记111")
         ctrl.request_end()
+        assert ctrl.update_meeting(mid1, notes_user="这是不希望发给云端的个人私密笔记111")
+        assert store.flush()
 
         rec2 = ctrl.begin(
             MeetingOptions(title="产品规划B", participants="王五", agenda="排期确认"),
@@ -336,19 +337,18 @@ def test_meeting_3_remote_consent_disclosure_exclude_notes_and_batch_copy(
         _insert_segment_sync(
             history, store, _make_segment(mid2, 1, "第二场讨论内容", captured_at=rec2.started_at + 1_000)
         )
-        assert ctrl.update_meeting(mid2, notes_user="第二场私密笔记222")
         ctrl.request_end()
+        assert ctrl.update_meeting(mid2, notes_user="第二场私密笔记222")
+        assert store.flush()
 
         ui.show_meeting(mid1)
         qapp.processEvents()
 
         dialogs_seen: list[dict[str, object]] = []
 
-        def _fake_exec_exclude_notes(box: QMessageBox):
+        def _fake_exec_accept(box: QMessageBox):
             cb = box.checkBox()
             has_cb = isinstance(cb, QCheckBox)
-            if has_cb:
-                cb.setChecked(False)
             dialogs_seen.append(
                 {
                     "text": box.text(),
@@ -361,14 +361,14 @@ def test_meeting_3_remote_consent_disclosure_exclude_notes_and_batch_copy(
             box._clicked_override = chosen
             return int(QMessageBox.StandardButton.Ok)
 
-        monkeypatch.setattr(QMessageBox, "exec", _fake_exec_exclude_notes)
+        monkeypatch.setattr(QMessageBox, "exec", _fake_exec_accept)
         monkeypatch.setattr(
             QMessageBox,
             "clickedButton",
             lambda box: getattr(box, "_clicked_override", box.defaultButton()),
         )
 
-        # 1) Single-meeting minutes consent: full field list + unchecking 我的笔记
+        # 1) Single-meeting minutes consent: disclose notes from the saved setting
         ui.trigger_generate()
         assert len(dialogs_seen) == 1
         d1 = dialogs_seen[0]
@@ -382,12 +382,15 @@ def test_meeting_3_remote_consent_disclosure_exclude_notes_and_batch_copy(
             "说话人称呼",
         ):
             assert expected_term in str(d1["text"])
-        assert "我的笔记" not in str(d1["text"])
-        assert "勾选" in str(d1["info"])
+        disclosed = f"{d1['text']}\n{d1['info']}"
+        assert "我的笔记" in disclosed
+        assert "将同时发送「我的笔记」" in disclosed
+        assert "发送时包含「我的笔记」" not in disclosed
         assert d1["default"] == "取消"
-        assert d1["cb_text"] == "发送时包含「我的笔记」"
+        assert d1["cb_text"] == ""
+        assert cfg.get("meeting.send_user_notes") is True
         assert len(captured_requests) == 1
-        assert captured_requests[0].context.notes_user == ""
+        assert captured_requests[0].context.notes_user == "这是不希望发给云端的个人私密笔记111"
 
         # 2) Reset confirmed hosts and test 原文精整 disclosure
         cfg.set("meeting.confirmed_remote_hosts", [])
@@ -403,6 +406,8 @@ def test_meeting_3_remote_consent_disclosure_exclude_notes_and_batch_copy(
         d_refine = dialogs_seen[0]
         for term in ("文字稿", "说话人称呼", "自定义词汇"):
             assert term in str(d_refine["text"])
+        assert "我的笔记" not in str(d_refine["text"])
+        assert "我的笔记" not in str(d_refine["info"])
         assert d_refine["cb_text"] == ""
 
         # 3) Reset confirmed hosts and test batch generation copy & note exclusion
@@ -420,11 +425,194 @@ def test_meeting_3_remote_consent_disclosure_exclude_notes_and_batch_copy(
         d_batch = dialogs_seen[0]
         assert "确认后本机记住该地址，后续生成不再重复询问" in str(d_batch["info"])
         assert "这次批量生成只问这一次" not in str(d_batch["info"])
-        assert "我的笔记" not in str(d_batch["text"])
-        assert "勾选" in str(d_batch["info"])
+        batch_disclosed = f"{d_batch['text']}\n{d_batch['info']}"
+        assert "将同时发送「我的笔记」" in batch_disclosed
+        assert d_batch["cb_text"] == ""
         assert d_batch["default"] == "取消"
         assert len(captured_requests) >= 1
+        assert captured_requests[0].context.notes_user in {
+            "这是不希望发给云端的个人私密笔记111",
+            "第二场私密笔记222",
+        }
+    finally:
+        ui.close()
+        ctrl.shutdown()
+        history.close()
+
+
+def test_remote_consent_keeps_saved_notes_off_and_omits_empty_notes(
+    qapp, tmp_path: Path, monkeypatch
+):
+    cfg, history, store, ctrl, captured_requests, _pending = _make_env(
+        tmp_path,
+        {
+            "llm.api_url": "https://api.remote-llm.example/v1",
+            "llm.api_key": "sk-test",
+            "llm.model_name": "gpt-4o-mini",
+            "meeting.send_user_notes": False,
+        },
+    )
+    ui = MeetingPage(cfg, ctrl)
+    dialogs_seen: list[dict[str, object]] = []
+
+    def _fake_exec_accept(box: QMessageBox):
+        cb = box.checkBox()
+        dialogs_seen.append(
+            {
+                "text": box.text(),
+                "info": box.informativeText(),
+                "cb_text": cb.text() if isinstance(cb, QCheckBox) else "",
+            }
+        )
+        chosen = next(button for button in box.buttons() if button.text() == "发送并生成")
+        box._clicked_override = chosen
+        return int(QMessageBox.StandardButton.Ok)
+
+    monkeypatch.setattr(QMessageBox, "exec", _fake_exec_accept)
+    monkeypatch.setattr(
+        QMessageBox,
+        "clickedButton",
+        lambda box: getattr(box, "_clicked_override", box.defaultButton()),
+    )
+    try:
+        rec = ctrl.begin(MeetingOptions(title="关闭笔记", participants="张三", agenda="预算"), _caps())
+        mid = rec.id
+        _insert_segment_sync(
+            history, store, _make_segment(mid, 1, "讨论预算安排", captured_at=rec.started_at + 1_000)
+        )
+        ctrl.request_end()
+        assert ctrl.update_meeting(mid, notes_user="不要发给远端的笔记")
+        assert store.flush()
+        ui.show_meeting(mid)
+        qapp.processEvents()
+        ui.trigger_generate()
+        assert len(dialogs_seen) == 1
+        disclosed = f"{dialogs_seen[0]['text']}\n{dialogs_seen[0]['info']}"
+        assert "本次不发送「我的笔记」" in disclosed
+        assert dialogs_seen[0]["cb_text"] == ""
+        assert cfg.get("meeting.send_user_notes") is False
+        assert len(captured_requests) == 1
         assert captured_requests[0].context.notes_user == ""
+
+        cfg.set("meeting.confirmed_remote_hosts", [])
+        cfg.set("meeting.confirmed_remote_scopes", {})
+        cfg.set("meeting.send_user_notes", True)
+        ctrl.remove_from_queue(mid)
+        ctrl._generating_for = ""
+        captured_requests.clear()
+        dialogs_seen.clear()
+        rec2 = ctrl.begin(MeetingOptions(title="无笔记", participants="李四", agenda="排期"), _caps())
+        mid2 = rec2.id
+        _insert_segment_sync(
+            history, store, _make_segment(mid2, 1, "讨论排期", captured_at=rec2.started_at + 1_000)
+        )
+        ctrl.request_end()
+        ui.show_meeting(mid2)
+        qapp.processEvents()
+        ui.trigger_generate()
+        assert len(dialogs_seen) == 1
+        empty_disclosed = f"{dialogs_seen[0]['text']}\n{dialogs_seen[0]['info']}"
+        assert "将同时发送「我的笔记」" not in empty_disclosed
+        assert "本次不发送「我的笔记」" not in empty_disclosed
+        assert "之后含有「我的笔记」的会议将按设置一并发送" in empty_disclosed
+        assert dialogs_seen[0]["cb_text"] == ""
+        assert cfg.get("meeting.send_user_notes") is True
+
+        cfg.set("meeting.confirmed_remote_hosts", [])
+        cfg.set("meeting.confirmed_remote_scopes", {})
+        cfg.set("meeting.send_user_notes", False)
+        ctrl.remove_from_queue(mid2)
+        ctrl._generating_for = ""
+        captured_requests.clear()
+        dialogs_seen.clear()
+        ui.trigger_generate()
+        assert len(dialogs_seen) == 1
+        empty_off = f"{dialogs_seen[0]['text']}\n{dialogs_seen[0]['info']}"
+        assert "我的笔记" not in empty_off
+        assert dialogs_seen[0]["cb_text"] == ""
+        assert cfg.get("meeting.send_user_notes") is False
+        assert len(captured_requests) == 1
+        assert captured_requests[0].context.notes_user == ""
+    finally:
+        ui.close()
+        ctrl.shutdown()
+        history.close()
+
+
+def test_missing_meeting_record_discloses_notes_fail_closed(qapp, tmp_path: Path):
+    cfg, history, store, ctrl, _captured, _pending = _make_env(
+        tmp_path,
+        {
+            "llm.api_url": "https://api.remote-llm.example/v1",
+            "llm.api_key": "sk-test",
+            "llm.model_name": "gpt-4o-mini",
+        },
+    )
+    ui = MeetingPage(cfg, ctrl)
+    try:
+        rec = ctrl.begin(MeetingOptions(title="记录缺失", participants="张三", agenda="预算"), _caps())
+        mid = rec.id
+        ctrl.request_end()
+        store.get_meeting = lambda _meeting_id: None  # type: ignore[method-assign]
+        assert ui._meetings_have_user_notes([mid]) is True
+        assert ui._meetings_have_user_notes(None) is True
+
+        def _boom(_meeting_id: str):
+            raise RuntimeError("notes lookup failed")
+
+        store.get_meeting = _boom  # type: ignore[method-assign]
+        assert ui._meetings_have_user_notes([mid]) is True
+    finally:
+        ui.close()
+        ctrl.shutdown()
+        history.close()
+
+
+def test_batch_generate_flushes_unsaved_notes_before_consent(
+    qapp, tmp_path: Path, monkeypatch
+):
+    cfg, history, store, ctrl, captured_requests, _pending = _make_env(
+        tmp_path,
+        {
+            "llm.api_url": "https://api.remote-llm.example/v1",
+            "llm.api_key": "sk-test",
+            "llm.model_name": "gpt-4o-mini",
+        },
+    )
+    ui = MeetingPage(cfg, ctrl)
+    dialogs_seen: list[str] = []
+
+    def _fake_exec_accept(box: QMessageBox):
+        dialogs_seen.append(f"{box.text()}\n{box.informativeText()}")
+        chosen = next(button for button in box.buttons() if button.text() == "发送并生成")
+        box._clicked_override = chosen
+        return int(QMessageBox.StandardButton.Ok)
+
+    monkeypatch.setattr(QMessageBox, "exec", _fake_exec_accept)
+    monkeypatch.setattr(
+        QMessageBox,
+        "clickedButton",
+        lambda box: getattr(box, "_clicked_override", box.defaultButton()),
+    )
+    try:
+        rec = ctrl.begin(MeetingOptions(title="未保存笔记", participants="张三", agenda="预算"), _caps())
+        mid = rec.id
+        _insert_segment_sync(
+            history, store, _make_segment(mid, 1, "讨论预算安排", captured_at=rec.started_at + 1_000)
+        )
+        ctrl.request_end()
+        ui.show_meeting(mid)
+        qapp.processEvents()
+        ui.select_meetings_for_batch([mid])
+        ui._record_notes.setPlainText("批量生成前尚未保存的笔记")
+        ui._drafts.record_notes_meeting_id = mid
+        ui._drafts.record_notes_dirty = True
+        ui.trigger_batch_generate()
+        assert len(dialogs_seen) == 1
+        assert "将同时发送「我的笔记」" in dialogs_seen[0]
+        assert store.get_meeting(mid).notes_user == "批量生成前尚未保存的笔记"
+        assert len(captured_requests) == 1
+        assert captured_requests[0].context.notes_user == "批量生成前尚未保存的笔记"
     finally:
         ui.close()
         ctrl.shutdown()

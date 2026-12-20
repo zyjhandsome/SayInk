@@ -904,14 +904,25 @@ def export_single_meeting(page, scope: str = "all") -> None:
         page._set_status("已导出" + label + ("（包含当前草稿）" if page._editing_notes and eff_scope != "transcript" else ""))
 
 
+def _remote_notes_disclosure(*, include_notes: bool, has_user_notes: bool) -> str:
+    if has_user_notes and include_notes:
+        return "将同时发送「我的笔记」（会中手写提纲）。"
+    if has_user_notes:
+        return "本次不发送「我的笔记」。可在设置 → AI 服务 → 会议纪要中重新开启。"
+    if include_notes:
+        return "之后含有「我的笔记」的会议将按设置一并发送。"
+    return ""
+
+
 def confirm_remote_ai_consent(
     page,
     host: str,
     *,
     is_refinement: bool,
     batch: bool = False,
+    include_notes: bool | None = None,
+    has_user_notes: bool = True,
 ) -> tuple[bool, bool | None]:
-    from PyQt6.QtWidgets import QCheckBox
     from sayink.ui import meeting_page as mp
 
     box = mp.QMessageBox(page)
@@ -933,21 +944,19 @@ def confirm_remote_ai_consent(
             f"自定义词汇与说话人称呼将发送到 {host} 生成纪要。"
         )
     box.setText(lead)
-    notes_clause = "" if is_refinement else "是否包含「我的笔记」以下方勾选为准。"
+    cfg = getattr(page, "_config", None)
+    notes_enabled = True if include_notes is None else bool(include_notes)
+    if include_notes is None and cfg is not None:
+        notes_enabled = bool(cfg.get("meeting.send_user_notes", True))
+    notes_clause = "" if is_refinement else _remote_notes_disclosure(
+        include_notes=notes_enabled,
+        has_user_notes=bool(has_user_notes),
+    )
     box.setInformativeText(
         "不会发送音频。"
         + (f"{notes_clause}" if notes_clause else "")
         + "确认后本机记住该地址，后续生成不再重复询问。"
     )
-    notes_cb: QCheckBox | None = None
-    if not is_refinement:
-        notes_cb = QCheckBox("发送时包含「我的笔记」", page)
-        cfg = getattr(page, "_config", None)
-        checked = True if cfg is None else bool(cfg.get("meeting.send_user_notes", True))
-        notes_cb.setChecked(checked)
-        set_cb = getattr(box, "setCheckBox", None)
-        if callable(set_cb):
-            set_cb(notes_cb)
     ok = box.addButton("发送并生成", mp.QMessageBox.ButtonRole.AcceptRole)
     cancel = box.addButton("取消", mp.QMessageBox.ButtonRole.RejectRole)
     box.setDefaultButton(cancel)
@@ -959,8 +968,7 @@ def confirm_remote_ai_consent(
             box.exec()
         if box.clickedButton() != ok:
             return (False, None)
-        include_notes = bool(notes_cb.isChecked()) if notes_cb is not None else None
-        return (True, include_notes)
+        return (True, None if is_refinement else notes_enabled)
     finally:
         retire_modal_dialog(box)
 

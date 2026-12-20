@@ -168,7 +168,9 @@ class MeetingSpeakerActions:
         templates = {mid: notes.template_id or "general" for mid, notes in pending.items()}
         regular = {mid for mid, template in templates.items() if not h._is_refinement(template)}
         first = next((mid for mid in pending if mid in regular), next(iter(pending)))
-        ok, include_notes = h._ask_remote_minutes(templates[first], batch=True)
+        ok, include_notes = h._ask_remote_minutes(
+            templates[first], batch=True, meeting_ids=list(pending),
+        )
         if not ok:
             return
 
