@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 
 from PyQt6.QtCore import QDateTime, QEvent, Qt
-from PyQt6.QtGui import QTextCursor
+from PyQt6.QtGui import QCloseEvent, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -628,7 +629,123 @@ class _SegmentTextDialog(QDialog):
         self.accept()
 
 
+class _MeetingMaterialsDialog(QDialog):
+    """Edit post-meeting participants, agenda, notes, and marks outside the reading column."""
+
+    def __init__(self, page: QWidget):
+        super().__init__(page)
+        from sayink.ui.meeting_views import _CompactTextBrowser
+        from sayink.ui.meeting_workspace_chrome import _AgendaTextEdit
+
+        self._page = page
+        self.setObjectName("meetingMaterialsDialog")
+        self.setWindowTitle("会议资料")
+        self.setModal(True)
+        self.setMinimumSize(360, 420)
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            self.resize(
+                min(520, max(360, available.width() - 48)),
+                min(560, max(420, available.height() - 64)),
+            )
+        else:
+            self.resize(520, 560)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(8)
+
+        self.participants_label = QLabel("参会人")
+        lay.addWidget(self.participants_label)
+        self.participants_edit = QLineEdit()
+        self.participants_edit.setPlaceholderText("参会人，用顿号或逗号分隔")
+        self.participants_edit.setAccessibleName("参会人")
+        lay.addWidget(self.participants_edit)
+
+        self.agenda_label = QLabel("议程")
+        lay.addWidget(self.agenda_label)
+        self.agenda_edit = _AgendaTextEdit()
+        self.agenda_edit.setAccessibleName("议程")
+        self.agenda_edit.setPlaceholderText("补充会议议程或讨论议题（一行一条，生成纪要时会对照核验）")
+        self.agenda_edit.setMinimumHeight(72)
+        lay.addWidget(self.agenda_edit)
+
+        self.notes_label = QLabel("我的笔记")
+        lay.addWidget(self.notes_label)
+        self.notes_edit = QPlainTextEdit()
+        self.notes_edit.setAccessibleName("我的笔记")
+        self.notes_edit.setPlaceholderText("会中记下的内容；离开时自动保存。")
+        self.notes_edit.setMinimumHeight(96)
+        lay.addWidget(self.notes_edit, 1)
+
+        self.marks_label = QLabel("标记")
+        lay.addWidget(self.marks_label)
+        self.marks_view = _CompactTextBrowser()
+        self.marks_view.setAccessibleName("标记")
+        self.marks_view.setOpenLinks(False)
+        self.marks_view.setMinimumHeight(48)
+        self.marks_view.setMaximumHeight(120)
+        lay.addWidget(self.marks_view)
+
+        self.error = QLabel()
+        self.error.setWordWrap(True)
+        self.error.setAccessibleName("会议资料保存状态")
+        self.error.hide()
+        lay.addWidget(self.error)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        self.done_btn = QPushButton("完成")
+        self.done_btn.setAccessibleName("完成会议资料编辑")
+        self.done_btn.clicked.connect(self.close)
+        footer.addWidget(self.done_btn)
+        lay.addLayout(footer)
+        self.reapply_theme()
+
+    def reapply_theme(self) -> None:
+        from sayink.ui import design_tokens as tok
+        from sayink.ui import settings_styles as ss
+        from sayink.ui.theme import sync_window_dark_titlebar
+
+        self.setStyleSheet(
+            ss.WINDOW_CSS
+            + f"""
+            QDialog#meetingMaterialsDialog {{ background: {tok.SURFACE}; color: {tok.TEXT}; }}
+            QLabel {{ background: transparent; color: {tok.TEXT}; font-size: {tok.TYPE_BODY_SM}px; }}
+            QLineEdit, QPlainTextEdit, QTextBrowser {{
+                background: {tok.SURFACE_PEARL}; color: {tok.TEXT};
+                border: 1px solid {tok.HAIRLINE}; border-radius: {tok.RADIUS_MD}px;
+                padding: 6px 8px; font-size: {tok.READING_FONT_PX}px;
+                selection-background-color: {tok.ACCENT_SOFT}; selection-color: {tok.TEXT};
+            }}
+            """
+        )
+        self.error.setStyleSheet(f"color: {tok.RED}; font-weight: 700; background: transparent;")
+        self.done_btn.setStyleSheet(ss.BTN_PRIMARY)
+        self.done_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        sync_window_dark_titlebar(self, getattr(tok, "ACTIVE_THEME", "light") == "dark")
+
+    def show_save_error(self, message: str) -> None:
+        self.error.setText(message)
+        self.error.show()
+
+    def reject(self) -> None:
+        # Escape uses reject(), which would hide the dialog without closeEvent.
+        self.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        save = getattr(self._page, "_save_materials_editor", None)
+        if callable(save) and not save():
+            self.show_save_error("会议资料尚未保存，输入已保留。")
+            event.ignore()
+            return
+        self.error.hide()
+        event.accept()
+
+
 __all__ = [
+    "_MeetingMaterialsDialog",
     "_MeetingTimeDialog",
     "_SegmentSpeakerDialog",
     "_SegmentSplitDialog",

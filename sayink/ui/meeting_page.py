@@ -71,6 +71,7 @@ from sayink.ui.history_window import (
 )
 from sayink.ui.meeting_batch import confirm_batch_delete as confirm_batch_delete, fit_action_button
 from sayink.ui.meeting_dialogs import (
+    _MeetingMaterialsDialog as _MeetingMaterialsDialog,
     _MeetingTimeDialog as _MeetingTimeDialog,
     _SegmentSpeakerDialog as _SegmentSpeakerDialog,
     _SegmentTextDialog as _SegmentTextDialog,
@@ -828,66 +829,28 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         materials_lay.setContentsMargins(0, 0, 0, 0)
         materials_lay.setSpacing(4)
         self._materials_summary_text = "会议资料"
-        self._materials_toggle = QPushButton("▸ 会议资料")
-        self._materials_toggle.setCheckable(True)
-        self._materials_toggle.setChecked(False)
+        self._materials_toggle = QPushButton("会议资料")
         self._materials_toggle.setAccessibleName("会议资料")
-        self._materials_toggle.setToolTip("点击展开或收起议程、随手笔记和标记。笔记在离开时自动保存。")
+        self._materials_toggle.setToolTip("点击后在弹窗中查看或修改参会人、议程、我的笔记和标记。")
         materials_lay.addWidget(self._materials_toggle, 0, Qt.AlignmentFlag.AlignLeft)
-        self._materials_body = QWidget()
-        body_lay = QVBoxLayout(self._materials_body)
-        body_lay.setContentsMargins(0, 2, 4, 2)
-        body_lay.setSpacing(4)
-        self._materials_participants_label = QLabel("参会人")
-        body_lay.addWidget(self._materials_participants_label)
-        self._participants_edit = QLineEdit()
-        self._participants_edit.setPlaceholderText("参会人，用顿号或逗号分隔")
-        self._participants_edit.setAccessibleName("参会人")
+        self._materials_dialog = _MeetingMaterialsDialog(self)
+        self._materials_participants_label = self._materials_dialog.participants_label
+        self._participants_edit = self._materials_dialog.participants_edit
         self._participants_edit.editingFinished.connect(self._save_participants)
-        body_lay.addWidget(self._participants_edit)
-        self._materials_agenda_label = QLabel("议程")
-        body_lay.addWidget(self._materials_agenda_label)
-        from sayink.ui.meeting_workspace_chrome import _AgendaTextEdit
-
-        self._materials_agenda = _AgendaTextEdit()
-        self._materials_agenda.setAccessibleName("议程")
-        self._materials_agenda.setPlaceholderText("补充会议议程或讨论议题（一行一条，生成纪要时会对照核验）")
-        self._materials_agenda.setMinimumHeight(34)
-        self._materials_agenda.setMaximumHeight(60)
+        self._materials_agenda_label = self._materials_dialog.agenda_label
+        self._materials_agenda = self._materials_dialog.agenda_edit
         self._materials_agenda.editingFinished.connect(self._save_agenda)
-        body_lay.addWidget(self._materials_agenda)
-        self._materials_notes_label = QLabel("我的笔记")
-        body_lay.addWidget(self._materials_notes_label)
-        self._record_notes = QPlainTextEdit()
-        self._record_notes.setAccessibleName("我的笔记")
-        self._record_notes.setPlaceholderText("会中记下的内容；离开时自动保存。")
-        self._record_notes.setMinimumHeight(38)
-        self._record_notes.setMaximumHeight(84)
+        self._materials_notes_label = self._materials_dialog.notes_label
+        self._record_notes = self._materials_dialog.notes_edit
         self._record_notes_timer = QTimer(self)
         self._record_notes_timer.setSingleShot(True)
         self._record_notes_timer.setInterval(800)
         self._record_notes_timer.timeout.connect(self._autosave_record_notes)
         self._record_notes.textChanged.connect(self._on_record_notes_changed)
-        body_lay.addWidget(self._record_notes)
-        self._materials_marks_label = QLabel("标记")
-        body_lay.addWidget(self._materials_marks_label)
-        self._record_marks = _CompactTextBrowser()
-        self._record_marks.setAccessibleName("标记")
-        self._record_marks.setOpenLinks(False)
-        self._record_marks.setMinimumHeight(32)
-        self._record_marks.setMaximumHeight(76)
+        self._materials_marks_label = self._materials_dialog.marks_label
+        self._record_marks = self._materials_dialog.marks_view
         self._record_marks.anchorClicked.connect(self._on_notes_link)
-        body_lay.addWidget(self._record_marks)
-        self._materials_scroll = QScrollArea()
-        self._materials_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._materials_scroll.setWidgetResizable(True)
-        self._materials_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._materials_scroll.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        self._materials_scroll.setMaximumHeight(168)
-        self._materials_scroll.setWidget(self._materials_body)
-        self._materials_scroll.hide()
-        self._materials_toggle.toggled.connect(self._on_materials_toggled)
-        materials_lay.addWidget(self._materials_scroll)
+        self._materials_toggle.clicked.connect(self._open_materials_dialog)
         self._materials.hide()
         right_lay.addWidget(self._materials)
 
@@ -1182,6 +1145,9 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         from sayink.ui.meeting_workspace_chrome import reapply_theme as _reapply_theme
 
         _reapply_theme(self)
+        dialog = getattr(self, "_materials_dialog", None)
+        if dialog is not None:
+            dialog.reapply_theme()
 
     # ── list / browse ─────────────────────────────────────────────
 
@@ -1573,7 +1539,14 @@ class MeetingPage(MeetingPageDelegates, QWidget):
                 and self._status_label.text() != status_before
             )
             self._audio_player.stop()
-            self._materials_toggle.setChecked(False)
+            if not self._close_materials_dialog():
+                with QSignalBlocker(self._list):
+                    for index in range(self._list.count()):
+                        item = self._list.item(index)
+                        if item.data(Qt.ItemDataRole.UserRole) == self._detail_id:
+                            self._list.setCurrentItem(item)
+                            break
+                return
             self._transcript_highlight = -1
             self._citation_return = None
             self._correcting_speakers = False
@@ -1600,6 +1573,11 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         enabled = bool(enabled)
         if enabled and not self._batch_mode:
             if not self._save_detail_drafts():
+                self._selection_mode_btn.blockSignals(True)
+                self._selection_mode_btn.setChecked(False)
+                self._selection_mode_btn.blockSignals(False)
+                return
+            if not self._close_materials_dialog():
                 self._selection_mode_btn.blockSignals(True)
                 self._selection_mode_btn.setChecked(False)
                 self._selection_mode_btn.blockSignals(False)
@@ -1802,7 +1780,9 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self.configure_requested.emit()
             return
         if not self.flush_all_drafts(sync=True):
-            self._set_status("会议资料尚未保存，请先保存后再生成。")
+            from sayink.ui.meeting_workspace_chrome import announce_materials_unsaved
+
+            announce_materials_unsaved(self, "会议资料尚未保存，请先保存后再生成。")
             return
         template_id = str(
             (self._batch_template_combo.currentData() if hasattr(self, "_batch_template_combo") else "")
@@ -1897,7 +1877,8 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             return
         if meeting_id != self._detail_id:
             self._audio_player.stop()
-            self._materials_toggle.setChecked(False)
+            if not self._close_materials_dialog():
+                return
         self._search_timer.stop()
         self._search_query = ""
         self._search_edit.blockSignals(True)
@@ -1994,11 +1975,17 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._start_btn.setVisible(True)
             self.refresh()
             if other_record_unsaved or unsaved_live:
-                self._set_status("笔记尚未保存，输入已保留。")
+                from sayink.ui.meeting_workspace_chrome import announce_materials_unsaved
+
+                announce_materials_unsaved(self, "笔记尚未保存，输入已保留。")
             return
         if not unsaved_live and not self._save_record_notes():
             unsaved_live = True
-        self._materials_toggle.setChecked(bool(unsaved_live))
+        if not self._close_materials_dialog():
+            from sayink.ui.meeting_workspace_chrome import announce_materials_unsaved
+
+            announce_materials_unsaved(self, "会议资料尚未保存，输入已保留。")
+            return
         self._search_timer.stop()
         self._search_query = ""
         self._search_edit.blockSignals(True)
@@ -2023,7 +2010,9 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._set_batch_mode(False)
         self.refresh()
         if unsaved_live or self._has_unsaved_record_notes():
-            self._set_status("笔记尚未保存，输入已保留。")
+            from sayink.ui.meeting_workspace_chrome import announce_materials_unsaved
+
+            announce_materials_unsaved(self, "笔记尚未保存，输入已保留。")
         else:
             notice_fn = getattr(self._ctrl, "end_auto_generate_notice", None)
             notice = str(notice_fn(meeting_id) or "").strip() if callable(notice_fn) else ""
@@ -2072,6 +2061,8 @@ class MeetingPage(MeetingPageDelegates, QWidget):
 
     def _clear_detail(self, *, clear_status: bool = True) -> None:
         if not self._save_detail_drafts():
+            return
+        if not self._close_materials_dialog():
             return
         self._audio_player.unload_source()
         self._audio_player.hide()
@@ -2901,6 +2892,14 @@ class MeetingPage(MeetingPageDelegates, QWidget):
 
     def _on_notes_link(self, url) -> None:
         if url.scheme() == "ts" and url.path().isdigit():
+            dialog = getattr(self, "_materials_dialog", None)
+            if dialog is not None and dialog.isVisible():
+                if not self._save_materials_editor():
+                    dialog.show_save_error("会议资料尚未保存，输入已保留。")
+                    return
+                if self._jump_to_transcript(int(url.path()) * 1000):
+                    dialog.close()
+                return
             self._jump_to_transcript(int(url.path()) * 1000)
         elif url.scheme() == "src" and url.path().isdigit():
             self._jump_to_source_id(int(url.path()))
@@ -2927,22 +2926,22 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             # [#N] counts paragraphs; a split or merge after generation shifts the count.
             self._set_status("文字稿在生成后改过段落，[#编号] 定位可能偏移，请在附近核对。", transient=True)
 
-    def _jump_to_transcript(self, offset_ms: int) -> None:
+    def _jump_to_transcript(self, offset_ms: int) -> bool:
         """Show the transcript line a minutes citation or mark points at."""
         if 1 <= self._source_filter.currentIndex() <= 3:
             self._source_filter.setCurrentIndex(0)
         if not self._transcript_has_times:
             self._set_status("这场文字稿没有时间戳，无法跳转", transient=True)
-            return
+            return False
         if not self._transcript_offsets:
-            return
+            return False
         timed_indices = [
             idx for idx in range(len(self._transcript_offsets))
             if idx >= len(self._transcript_time_known) or self._transcript_time_known[idx]
         ]
         if not timed_indices:
             self._set_status("这一段没有时间戳，无法跳转", transient=True)
-            return
+            return False
         timed_offsets = [self._transcript_offsets[idx] for idx in timed_indices]
         is_monotonic = all(
             timed_offsets[i] >= timed_offsets[i - 1] for i in range(1, len(timed_offsets))
@@ -2971,6 +2970,7 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._render_detail()
         self._transcript_view._reading_timer.stop()
         self._transcript_view.scrollToAnchor(f"seg{index}")
+        return True
 
     def _return_to_notes(self) -> None:
         if self._citation_return is None or self._citation_return[0] != self._detail_id:
@@ -3287,7 +3287,9 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             if self._editing_notes:
                 return
         if not self.flush_all_drafts(sync=True):
-            self._set_status("会议资料尚未保存，请先保存后再生成。")
+            from sayink.ui.meeting_workspace_chrome import announce_materials_unsaved
+
+            announce_materials_unsaved(self, "会议资料尚未保存，请先保存后再生成。")
             return
         if not self._confirm_regenerate():
             return
@@ -3516,10 +3518,13 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._set_status("笔记尚未保存，输入已保留。")
             return False
         if not self._save_record_notes():
+            self._open_materials_dialog()
             return False
         if not self._flush_stashed_live_notes():
             return False
-        return self._save_notes_draft(announce=True)
+        if not self._save_notes_draft(announce=True):
+            return False
+        return self._close_materials_dialog()
 
     def hideEvent(self, event) -> None:
         if hasattr(self, "_notes_edit"):
@@ -3531,7 +3536,21 @@ class MeetingPage(MeetingPageDelegates, QWidget):
             self._save_agenda()
             self._save_record_notes()
             self._flush_stashed_live_notes()
+            if not self._close_materials_dialog():
+                QTimer.singleShot(0, self._restore_after_failed_materials_hide)
         super().hideEvent(event)
+
+    def _restore_after_failed_materials_hide(self) -> None:
+        dialog = getattr(self, "_materials_dialog", None)
+        if dialog is None or not dialog.isVisible():
+            return
+        window = self.window()
+        if window is not None and not window.isVisible():
+            window.show()
+        if not self.isVisible():
+            self.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -3683,12 +3702,29 @@ class MeetingPage(MeetingPageDelegates, QWidget):
         self._record_notes_timer.start()
 
     def _sync_record_notes_height(self) -> None:
-        text = self._record_notes.toPlainText()
-        line_count = max(1, text.count("\n") + 1) if text.strip() else 1
-        line_h = max(18, self._record_notes.fontMetrics().lineSpacing())
-        desired = min(84, max(38, line_count * line_h + 18))
-        self._record_notes.setMinimumHeight(38)
-        self._record_notes.setMaximumHeight(desired)
+        # Notes now live in the materials dialog, so keep a usable editor height.
+        self._record_notes.setMinimumHeight(96)
+        self._record_notes.setMaximumHeight(16777215)
+
+    def _save_materials_editor(self) -> bool:
+        saved = bool(
+            self._save_participants()
+            and self._save_agenda()
+            and self._save_record_notes()
+        )
+        if saved and self._detail_id:
+            record = self._store.get_meeting(self._detail_id)
+            if record is not None and record.status != "live":
+                self._show_materials(record)
+        return saved
+
+    def _open_materials_dialog(self) -> None:
+        from sayink.ui import meeting_workspace_chrome as mwc
+        mwc.open_materials_dialog(self)
+
+    def _close_materials_dialog(self) -> bool:
+        from sayink.ui import meeting_workspace_chrome as mwc
+        return mwc.close_materials_dialog(self)
 
     def _on_materials_toggled(self, checked: bool) -> None:
         from sayink.ui import meeting_workspace_chrome as mwc

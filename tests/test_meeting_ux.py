@@ -2177,6 +2177,7 @@ def test_search_preserves_unsaved_materials_until_retry(meeting, monkeypatch, fi
         page._render_detail()
         assert edit.text() == "待保存" + label
         assert label + "尚未保存" in page._status_label.text()
+        assert page._materials_dialog.isVisible()
     assert page.try_leave()
     assert getattr(controller.store.get_meeting(record.id), field) == "待保存" + label
 

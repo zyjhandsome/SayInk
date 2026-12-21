@@ -114,7 +114,9 @@ class MeetingSpeakerActions:
             h.configure_requested.emit()
             return
         if not h.flush_all_drafts(sync=True):
-            h._set_status("会议资料尚未保存，请先保存后再生成。")
+            from sayink.ui.meeting_workspace_chrome import announce_materials_unsaved
+
+            announce_materials_unsaved(h, "会议资料尚未保存，请先保存后再生成。")
             return
 
         pending = {}

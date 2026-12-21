@@ -14,6 +14,7 @@ from sayink.ui.meeting_views import build_transcript_html
 from sayink.ui.meeting_page import (
     PAGE_BROWSE,
     PAGE_LIVE,
+    PAGE_START,
     MeetingPage,
     _SegmentTextDialog,
     _TranscriptView,
@@ -323,6 +324,319 @@ def test_live_notes_are_written_again_when_the_first_save_does_not_land(config, 
         history.close(timeout=2)
 
 
+def test_live_meeting_keeps_right_side_notes_without_post_meeting_dialog(config, tmp_path):
+    page, controller, history, _record = _page(config, tmp_path)
+    try:
+        live = _live(page, controller, history)
+        QApplication.processEvents()
+        assert page._stack.currentIndex() == PAGE_LIVE
+        assert page._user_notes.isVisible()
+        page._user_notes.setPlainText("会中右侧笔记")
+        page._open_materials_dialog()
+        assert not page._materials_dialog.isVisible()
+        assert page._user_notes.toPlainText() == "会中右侧笔记"
+        assert controller.store.get_meeting(live.id).status == "live"
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_ended_meeting_materials_dialog_opens_while_another_meeting_is_live(config, tmp_path):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        live = _live(page, controller, history)
+        QApplication.processEvents()
+        assert page._stack.currentIndex() == PAGE_LIVE
+        page.show_meeting(record.id)
+        QApplication.processEvents()
+        assert controller.is_active
+        assert page._stack.currentIndex() == PAGE_BROWSE
+        assert page.current_meeting_id == record.id
+        assert page._materials.isVisible()
+        page._materials_toggle.click()
+        assert page._materials_dialog.isVisible()
+        assert "确认范围" in page._materials_agenda.text()
+        assert page._user_notes.toPlainText() == ""
+        assert controller.store.get_meeting(live.id).status == "live"
+        assert page._return_live_btn.isVisible()
+        page._return_to_live_meeting()
+        QApplication.processEvents()
+        assert page._stack.currentIndex() == PAGE_LIVE
+        assert not page._materials_dialog.isVisible()
+        assert page._user_notes.isVisible()
+        assert controller.store.get_meeting(live.id).status == "live"
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_start_card_closes_open_materials_dialog(config, tmp_path):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        assert page._materials_dialog.isVisible()
+        page.show_start_card()
+        QApplication.processEvents()
+        assert page._stack.currentIndex() == PAGE_START
+        assert not page._materials_dialog.isVisible()
+        assert page.current_meeting_id == record.id
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_try_leave_closes_materials_dialog_after_save(config, tmp_path):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("离开前写下的笔记")
+        assert page.try_leave() is True
+        assert not page._materials_dialog.isVisible()
+        assert controller.store.get_meeting(record.id).notes_user == "离开前写下的笔记"
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_hide_closes_materials_dialog_after_save(config, tmp_path):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("隐藏前写下的笔记")
+        page.hide()
+        QApplication.processEvents()
+        assert not page._materials_dialog.isVisible()
+        assert controller.store.get_meeting(record.id).notes_user == "隐藏前写下的笔记"
+        page.show()
+        QApplication.processEvents()
+        assert not page._materials_dialog.isVisible()
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_failed_return_to_live_keeps_materials_dialog(config, tmp_path, monkeypatch):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        live = _live(page, controller, history)
+        QApplication.processEvents()
+        page.show_meeting(record.id)
+        QApplication.processEvents()
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("回会中前未能保存")
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        page._return_to_live_meeting()
+        QApplication.processEvents()
+        assert page._stack.currentIndex() == PAGE_BROWSE
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "回会中前未能保存"
+        assert controller.store.get_meeting(live.id).status == "live"
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_materials_marks_keep_dialog_height(config, tmp_path):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        for index in range(6):
+            controller.store.add_mark(record.id, 1000 + index * 500, f"标记{index}")
+        controller.store.flush()
+        page.refresh()
+        page._materials_toggle.click()
+        QApplication.processEvents()
+        assert page._materials_dialog.isVisible()
+        assert page._record_marks.maximumHeight() >= 120
+        assert page._record_marks.minimumHeight() >= 48
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_mark_jump_without_timestamp_keeps_materials_dialog(config, tmp_path):
+    config.set("llm.api_url", "http://localhost:11434/v1")
+    config.set("llm.model_name", "local-model")
+    history = HistoryStore(db_path=tmp_path / "marks-no-time.db")
+    controller = MeetingController(config, history, pending_segments=lambda: 0)
+    record = controller.store.create_meeting(title="无时间戳会议")
+    controller.store.add_mark(record.id, 12000, "关键结论")
+    controller.store.end_meeting(record.id, ended_at=record.started_at + 1000)
+    controller.store.flush()
+    page = MeetingPage(config, controller)
+    page.resize(1050, 700)
+    page.show()
+    try:
+        page.show_meeting(record.id)
+        page._materials_toggle.click()
+        assert page._materials_dialog.isVisible()
+        page.activate_notes_citation("ts:12")
+        QApplication.processEvents()
+        assert page._materials_dialog.isVisible()
+        assert page._content_stack.currentIndex() == 0
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_clear_detail_closes_materials_dialog(config, tmp_path):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("清空详情前的笔记")
+        page._clear_detail()
+        QApplication.processEvents()
+        assert not page._materials_dialog.isVisible()
+        assert controller.store.get_meeting(record.id).notes_user == "清空详情前的笔记"
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_compact_list_closes_materials_dialog(config, tmp_path):
+    from sayink.ui.main_window import MainWindow
+
+    config.set("llm.api_url", "http://localhost:11434/v1")
+    config.set("llm.model_name", "local-model")
+    history = HistoryStore(db_path=tmp_path / "compact-list.db")
+    controller = MeetingController(config, history, pending_segments=lambda: 0)
+    record = controller.store.create_meeting(title="窄窗列表", agenda="确认范围")
+    controller.store.end_meeting(record.id, ended_at=record.started_at + 1000)
+    controller.store.flush()
+    win = MainWindow(config, history, meeting=controller)
+    try:
+        win.show_page("meeting")
+        win.resize(640, 580)
+        win.show()
+        QApplication.processEvents()
+        page = win._meeting
+        page.show_meeting(record.id)
+        QApplication.processEvents()
+        assert page.is_compact_single_pane
+        page._materials_toggle.click()
+        assert page._materials_dialog.isVisible()
+        page.show_compact_list()
+        QApplication.processEvents()
+        assert not page._materials_dialog.isVisible()
+        assert page._list.isVisible()
+    finally:
+        win.hide()
+        win.close()
+        win.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_batch_mode_closes_materials_dialog(config, tmp_path):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("进入选择前的笔记")
+        assert page._materials_dialog.isVisible()
+        page._set_batch_mode(True)
+        QApplication.processEvents()
+        assert page._batch_mode
+        assert not page._materials_dialog.isVisible()
+        assert controller.store.get_meeting(record.id).notes_user == "进入选择前的笔记"
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_failed_batch_mode_keeps_materials_dialog(config, tmp_path, monkeypatch):
+    page, controller, history, _record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("选择前未能保存")
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        page._set_batch_mode(True)
+        QApplication.processEvents()
+        assert not page._batch_mode
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "选择前未能保存"
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_failed_hide_keeps_materials_dialog_reachable(config, tmp_path, monkeypatch):
+    from sayink.ui.main_window import MainWindow
+
+    config.set("llm.api_url", "http://localhost:11434/v1")
+    config.set("llm.model_name", "local-model")
+    history = HistoryStore(db_path=tmp_path / "hide-fail.db")
+    controller = MeetingController(config, history, pending_segments=lambda: 0)
+    record = controller.store.create_meeting(title="隐藏失败", agenda="确认范围")
+    controller.store.end_meeting(record.id, ended_at=record.started_at + 1000)
+    controller.store.flush()
+    win = MainWindow(config, history, meeting=controller)
+    try:
+        win.show_page("meeting")
+        win.resize(1050, 700)
+        win.show()
+        QApplication.processEvents()
+        page = win._meeting
+        page.show_meeting(record.id)
+        QApplication.processEvents()
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("隐藏时未能保存")
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        win.hide()
+        QApplication.processEvents()
+        QApplication.processEvents()
+        assert win.isVisible()
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "隐藏时未能保存"
+        monkeypatch.undo()
+        win.hide()
+        QApplication.processEvents()
+        QApplication.processEvents()
+        assert not win.isVisible()
+        assert not page._materials_dialog.isVisible()
+        assert controller.store.get_meeting(record.id).notes_user == "隐藏时未能保存"
+    finally:
+        monkeypatch.undo()
+        win.hide()
+        win.close()
+        win.deleteLater()
+        config._save_timer.stop()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_meeting_switch_stops_when_materials_dialog_cannot_close(config, tmp_path, monkeypatch):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        other = controller.store.create_meeting(title="另一场已结束")
+        controller.store.end_meeting(other.id, ended_at=other.started_at + 1000)
+        controller.store.flush()
+        page.refresh()
+        page._materials_toggle.click()
+        assert page._materials_dialog.isVisible()
+        monkeypatch.setattr(page, "_close_materials_dialog", lambda: False)
+        page.show_meeting(other.id)
+        QApplication.processEvents()
+        assert page.current_meeting_id == record.id
+        assert page._materials_dialog.isVisible()
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
 def test_external_end_saves_the_note_still_waiting_for_autosave(config, tmp_path):
     page, controller, history, _record = _page(config, tmp_path)
     try:
@@ -465,6 +779,39 @@ def test_empty_marks_use_a_wrapping_document(config, tmp_path):
         history.close(timeout=2)
 
 
+def test_empty_materials_summary_keeps_supplement_hint(config, tmp_path):
+    config.set("llm.api_url", "http://localhost:11434/v1")
+    config.set("llm.model_name", "local-model")
+    history = HistoryStore(db_path=tmp_path / "empty-materials.db")
+    controller = MeetingController(config, history, pending_segments=lambda: 0)
+    record = controller.store.create_meeting(title="空资料会议")
+    controller.store.end_meeting(record.id, ended_at=record.started_at + 1000)
+    controller.store.flush()
+    page = MeetingPage(config, controller)
+    page.resize(1050, 700)
+    page.show()
+    try:
+        page.show_meeting(record.id)
+        assert page._materials.isVisible()
+        assert "补充参会人 / 议程 / 我的笔记" in page._materials_toggle.text()
+        assert not page._participants_edit.isVisible()
+        assert not page._materials_agenda.isVisible()
+        assert not page._record_notes.isVisible()
+        page._materials_toggle.click()
+        assert page._materials_dialog.isVisible()
+        page._participants_edit.setText("张三、李四")
+        page._materials_dialog.close()
+        assert not page._materials_dialog.isVisible()
+        assert controller.store.get_meeting(record.id).participants == "张三、李四"
+        assert "参会人" in page._materials_toggle.text()
+        assert "补充参会人 / 议程 / 我的笔记" not in page._materials_toggle.text()
+        assert not page._participants_edit.isVisible()
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
 def test_saved_notes_marks_and_agenda_remain_available(config, tmp_path):
     page, controller, history, record = _page(config, tmp_path)
     try:
@@ -473,18 +820,96 @@ def test_saved_notes_marks_and_agenda_remain_available(config, tmp_path):
         controller.store.flush()
         page.refresh()
         assert page._materials.isVisible()
-        assert not page._materials_body.isVisible()
+        assert not page._record_notes.isVisible()
+        assert not page._materials_agenda.isVisible()
         page._materials_toggle.click()
+        dialog = page._materials_dialog
+        assert dialog is not None and dialog.isVisible()
         assert page._materials_notes_label.text() == "我的笔记"
         assert page._materials_marks_label.isVisible()
         assert page._record_notes.toPlainText() == "我的会中笔记"
         assert "关键标记" in page._record_marks.toPlainText()
         assert "确认范围" in page._materials_agenda.text()
+        assert page._record_notes.window() is dialog
         exported = controller.export_markdown(record.id)
         assert "## 议程" in exported and "确认范围" in exported
         assert "## 我的笔记" in exported and "我的会中笔记" in exported
         assert "## 标记" in exported and "关键标记" in exported
         assert "## 文字稿" in exported
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_failed_materials_close_keeps_dialog_and_input(config, tmp_path, monkeypatch):
+    page, controller, history, _record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        assert page._materials_dialog.isVisible()
+        page._record_notes.setPlainText("关闭前未能保存的笔记")
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        page._materials_dialog.close()
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "关闭前未能保存的笔记"
+        assert "尚未保存" in page._materials_dialog.error.text()
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_escape_saves_materials_and_updates_summary(config, tmp_path):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        assert page._materials_dialog.isVisible()
+        page._record_notes.setPlainText("Escape 前写下的笔记")
+        QTest.keyClick(page._materials_dialog, Qt.Key.Key_Escape)
+        QApplication.processEvents()
+        assert not page._materials_dialog.isVisible()
+        assert controller.store.get_meeting(record.id).notes_user == "Escape 前写下的笔记"
+        assert "我的笔记" in page._materials_toggle.text()
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_escape_keeps_dialog_when_materials_save_fails(config, tmp_path, monkeypatch):
+    page, controller, history, _record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        assert page._materials_dialog.isVisible()
+        page._record_notes.setPlainText("Escape 时未能保存的笔记")
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        QTest.keyClick(page._materials_dialog, Qt.Key.Key_Escape)
+        QApplication.processEvents()
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "Escape 时未能保存的笔记"
+        assert "尚未保存" in page._materials_dialog.error.text()
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_generate_stops_when_materials_cannot_be_saved(config, tmp_path, monkeypatch):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page._record_notes.setPlainText("生成前未能保存的笔记")
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        started = []
+        monkeypatch.setattr(controller, "generate", lambda *args, **kwargs: started.append(True))
+        page._generate()
+        assert started == []
+        assert controller.generating_for != record.id
+        assert "请先保存后再生成" in page._status_label.text()
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "生成前未能保存的笔记"
     finally:
         page.deleteLater()
         controller.shutdown()
@@ -582,6 +1007,10 @@ def test_refresh_keeps_notes_that_have_not_been_saved_yet(config, tmp_path):
         assert page._record_notes_timer.isActive()
         page.refresh()
         assert page._record_notes.toPlainText() == "正在输入"
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.window() is page._materials_dialog
+        assert page._materials_dialog.error.isVisible()
+        assert "尚未保存" in page._materials_dialog.error.text()
     finally:
         page.deleteLater()
         controller.shutdown()
@@ -604,8 +1033,10 @@ def test_failed_record_note_save_stays_on_this_meeting(config, tmp_path, monkeyp
         assert page._record_notes.toPlainText() == "不能丢掉的笔记"
         assert controller.store.get_meeting(record.id).notes_user in ("", None)
         assert "笔记尚未保存" in page._status_label.text()
+        assert page._materials_dialog.isVisible()
         page.refresh()
         assert page._record_notes.toPlainText() == "不能丢掉的笔记"
+        assert page._materials_dialog.isVisible()
     finally:
         page.deleteLater()
         controller.shutdown()
@@ -695,6 +1126,9 @@ def test_external_end_with_failed_live_note_save_lands_on_browse_with_visible_wa
         assert page.current_meeting_id == live.id
         assert page._materials.isVisible()
         assert page._record_notes.toPlainText() == "托盘结束前的随手笔记"
+        assert page._materials_dialog.isVisible()
+        assert page._materials_dialog.error.isVisible()
+        assert "尚未保存" in page._materials_dialog.error.text()
         assert page._status_label.isVisible()
         assert "笔记尚未保存" in page._status_label.text()
     finally:
@@ -1004,6 +1438,205 @@ def test_page_handles_unsaved_finalize_recovery_failed_mark_and_atomic_speaker_m
         page._rename_speaker(2, "王工", meeting_id=record.id)
         assert controller.speaker_names(record.id) == {1: "王工"}
         assert [s.speaker_id for s in controller.store.get_speakers(record.id)] == [1]
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_generate_fail_shows_unsaved_prompt_in_materials_dialog(config, tmp_path, monkeypatch):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("生成前未能保存的笔记")
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        started = []
+        monkeypatch.setattr(controller, "generate", lambda *args, **kwargs: started.append(True))
+        page._generate()
+        QApplication.processEvents()
+        assert started == []
+        assert controller.generating_for != record.id
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "生成前未能保存的笔记"
+        assert page._materials_dialog.error.isVisible()
+        assert "尚未保存" in page._materials_dialog.error.text()
+        assert "请先保存" in page._materials_dialog.error.text()
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_participant_save_fail_shows_unsaved_prompt_in_materials_dialog(config, tmp_path, monkeypatch):
+    page, controller, history, _record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        page._participants_edit.setText("未能保存的参会人")
+        page._participants_edit.setModified(True)
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        assert page._save_participants() is False
+        QApplication.processEvents()
+        assert page._materials_dialog.isVisible()
+        assert page._participants_edit.text() == "未能保存的参会人"
+        assert page._materials_dialog.error.isVisible()
+        assert "尚未保存" in page._materials_dialog.error.text()
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_try_leave_fail_shows_unsaved_prompt_in_materials_dialog(config, tmp_path, monkeypatch):
+    page, controller, history, _record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("离开前未能保存的笔记")
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        assert page.try_leave() is False
+        QApplication.processEvents()
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "离开前未能保存的笔记"
+        assert page._materials_dialog.error.isVisible()
+        assert "尚未保存" in page._materials_dialog.error.text()
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_start_card_does_not_open_post_meeting_materials_dialog(config, tmp_path):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page.show_start_card()
+        QApplication.processEvents()
+        assert page._stack.currentIndex() == PAGE_START
+        page._drafts.record_notes_meeting_id = record.id
+        page._record_notes.setPlainText("开始卡上的未保存笔记")
+        page._drafts.record_notes_dirty = True
+        page.refresh()
+        QApplication.processEvents()
+        page._open_materials_dialog()
+        QApplication.processEvents()
+        assert page._stack.currentIndex() == PAGE_START
+        assert not page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "开始卡上的未保存笔记"
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_ended_meeting_switch_stops_when_materials_dialog_cannot_close(config, tmp_path, monkeypatch):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        other = controller.store.create_meeting(title="另一场已结束")
+        controller.store.end_meeting(other.id, ended_at=other.started_at + 1000)
+        controller.store.flush()
+        page.refresh()
+        page.show_meeting(other.id)
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("结束切换前仍打开的笔记")
+        assert page._save_record_notes()
+        monkeypatch.setattr(page, "_close_materials_dialog", lambda: False)
+        page._show_ended_meeting(record.id)
+        QApplication.processEvents()
+        assert page.current_meeting_id == other.id
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "结束切换前仍打开的笔记"
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_import_detail_closes_materials_dialog(config, tmp_path):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("导入前写下的笔记")
+        assert page._materials_dialog.isVisible()
+        page._import_ui.show_import_detail()
+        QApplication.processEvents()
+        assert not page._materials_dialog.isVisible()
+        assert controller.store.get_meeting(record.id).notes_user == "导入前写下的笔记"
+        assert page._import_owns_detail
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_failed_import_detail_keeps_materials_dialog(config, tmp_path, monkeypatch):
+    page, controller, history, _record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("导入前未能保存的笔记")
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        page._import_ui.show_import_detail()
+        QApplication.processEvents()
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "导入前未能保存的笔记"
+        assert not page._import_owns_detail
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_failed_arm_import_view_does_not_block_materials_reopen(config, tmp_path, monkeypatch):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page._materials_toggle.click()
+        page._record_notes.setPlainText("导入前未能保存的笔记")
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        page._import_ui.arm_import_view(tmp_path / "probe.wav", title="probe")
+        QApplication.processEvents()
+        assert page._materials_dialog.isVisible()
+        assert page._record_notes.toPlainText() == "导入前未能保存的笔记"
+        assert page._materials_dialog.error.isVisible()
+        assert "尚未保存" in page._materials_dialog.error.text()
+        assert not page._import_owns_detail
+        monkeypatch.undo()
+        page._materials_dialog.close()
+        QApplication.processEvents()
+        assert not page._materials_dialog.isVisible()
+        assert controller.store.get_meeting(record.id).notes_user == "导入前未能保存的笔记"
+        page._materials_toggle.click()
+        QApplication.processEvents()
+        assert page._materials_dialog.isVisible()
+    finally:
+        page.deleteLater()
+        controller.shutdown()
+        history.close(timeout=2)
+
+
+def test_failed_batch_generate_leaves_batch_mode_and_opens_materials_dialog(
+    config, tmp_path, monkeypatch
+):
+    page, controller, history, record = _page(config, tmp_path)
+    try:
+        page.select_meetings_for_batch([record.id])
+        QApplication.processEvents()
+        assert page._batch_mode
+        assert not page._materials_dialog.isVisible()
+        page._record_notes.setPlainText("批量生成前未保存")
+        page._drafts.record_notes_meeting_id = record.id
+        page._drafts.record_notes_dirty = True
+        monkeypatch.setattr(controller, "update_meeting", lambda *args, **kwargs: None)
+        monkeypatch.setattr(controller.store, "flush", lambda timeout=10: False)
+        page.trigger_batch_generate()
+        QApplication.processEvents()
+        assert not controller.generating_for
+        assert page._record_notes.toPlainText() == "批量生成前未保存"
+        assert not page._batch_mode
+        assert page._materials_dialog.isVisible()
+        assert page._materials_dialog.error.isVisible()
+        assert "尚未保存" in page._materials_dialog.error.text()
     finally:
         page.deleteLater()
         controller.shutdown()

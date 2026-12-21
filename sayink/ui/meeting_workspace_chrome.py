@@ -14,7 +14,7 @@ from sayink.ui import design_tokens as tok
 from sayink.ui.flow_layout import defer_while_live_resize, flush_live_resize
 from sayink.ui.history_window import session_list_item_css
 from sayink.ui.meeting_batch import fit_action_button
-from sayink.ui.meeting_page import PAGE_LIVE
+from sayink.ui.meeting_page import PAGE_BROWSE, PAGE_LIVE
 from sayink.ui.meeting_views import find_in_reading_view
 
 
@@ -353,6 +353,9 @@ def show_compact_list(page) -> None:
         save = getattr(page, "_save_notes_draft", None)
         if callable(save):
             save(announce=True)
+    closer = getattr(page, "_close_materials_dialog", None)
+    if callable(closer) and not closer():
+        return
     if was_editing and not bool(getattr(page, "_editing_notes", False)):
         render = getattr(page, "_render_detail", None)
         if callable(render):
@@ -402,10 +405,6 @@ def _apply_compact_pane_visibility(page) -> None:
 
 
 def _sync_materials_and_overlay(page) -> None:
-    if hasattr(page, "_materials_scroll"):
-        cap = max(108, min(200, int(page.height() * 0.28)))
-        if page._materials_scroll.maximumHeight() != cap:
-            page._materials_scroll.setMaximumHeight(cap)
     page._position_live_new_msg_btn()
 
 
@@ -1223,9 +1222,56 @@ class _AgendaTextEdit(QPlainTextEdit):
 
 
 def on_materials_toggled(page, checked: bool) -> None:
-    page._materials_scroll.setVisible(bool(checked))
+    if checked:
+        open_materials_dialog(page)
+    else:
+        close_materials_dialog(page)
+
+
+def open_materials_dialog(page) -> None:
+    stack = getattr(page, "_stack", None)
+    if stack is not None and stack.currentIndex() != PAGE_BROWSE:
+        return
+    if getattr(page, "_import_owns_detail", False):
+        return
+    if getattr(page, "_batch_mode", False):
+        return
+    record = page._store.get_meeting(page._detail_id) if page._detail_id else None
+    if record is None or record.status == "live":
+        return
+    dialog = getattr(page, "_materials_dialog", None)
+    if dialog is None:
+        return
     summary = getattr(page, "_materials_summary_text", "会议资料") or "会议资料"
-    page._materials_toggle.setText(f"▾ 收起{summary}" if checked else f"▸ 展开{summary}")
+    page._materials_toggle.setText(summary)
+    dialog.reapply_theme()
+    dialog.show()
+    dialog.raise_()
+    dialog.activateWindow()
+
+
+def announce_materials_unsaved(page, message: str) -> None:
+    if getattr(page, "_batch_mode", False):
+        leave_batch = getattr(page, "_set_batch_mode", None)
+        if callable(leave_batch):
+            leave_batch(False)
+    setter = getattr(page, "_set_status", None)
+    if callable(setter):
+        setter(message)
+    open_materials_dialog(page)
+    dialog = getattr(page, "_materials_dialog", None)
+    if dialog is not None and dialog.isVisible():
+        shower = getattr(dialog, "show_save_error", None)
+        if callable(shower):
+            shower(message)
+
+
+def close_materials_dialog(page) -> bool:
+    dialog = getattr(page, "_materials_dialog", None)
+    if dialog is None or not dialog.isVisible():
+        return True
+    dialog.close()
+    return not dialog.isVisible()
 
 
 def show_materials(page, record) -> None:
@@ -1299,10 +1345,15 @@ def show_materials(page, record) -> None:
         ("会议资料（补充参会人 / 议程 / 我的笔记）" if record.status != "live" else "会议资料")
     )
     page._materials.setVisible(has or record.status != "live")
-    if unsaved and not page._materials_toggle.isChecked():
-        page._materials_toggle.setChecked(True)
-    on_materials_toggled(page, page._materials_toggle.isChecked())
+    page._materials_toggle.setText(page._materials_summary_text)
     page._sync_record_notes_height()
+    still_unsaved = (
+        page._drafts.record_notes_meeting_id == record.id
+        and page._drafts.record_notes_dirty
+        and page._record_notes.toPlainText() != (record.notes_user or "")
+    )
+    if record.status != "live" and (unsaved or still_unsaved):
+        announce_materials_unsaved(page, "笔记尚未保存，输入已保留。")
     if hasattr(page, "_materials_agenda_label"):
         page._materials_agenda_label.setVisible(True)
     page._materials_agenda.setVisible(True)
@@ -1316,7 +1367,7 @@ def show_materials(page, record) -> None:
     page._materials_marks_label.setVisible(bool(marks))
     page._record_marks.setVisible(bool(marks))
     if marks:
-        mark_h = min(76, max(32, len(marks) * 22 + 12))
+        mark_h = min(120, max(48, len(marks) * 22 + 12))
         page._record_marks.setMaximumHeight(mark_h)
     if marks_html != page._drafts.record_marks_html:
         page._drafts.record_marks_html = marks_html
@@ -1346,6 +1397,9 @@ def autosave_record_notes(page) -> None:
             page._store, meeting_id, text, token, page._record_notes.toPlainText()
         ):
             page._set_status("笔记尚未保存，输入已保留。")
+            dialog = getattr(page, "_materials_dialog", None)
+            if dialog is not None and dialog.isVisible():
+                dialog.show_save_error("笔记尚未保存，输入已保留。")
         return
     weak_page = weakref.ref(page)
     history.enqueue_write(
@@ -1358,6 +1412,9 @@ def on_record_notes_write_settled(page, meeting_id: str, text: str, token: int) 
     current = page._record_notes.toPlainText() if hasattr(page, "_record_notes") else ""
     if not page._drafts.settle_record_notes_write(page._store, meeting_id, text, token, current):
         page._set_status("笔记尚未保存，输入已保留。")
+        dialog = getattr(page, "_materials_dialog", None)
+        if dialog is not None and dialog.isVisible():
+            dialog.show_save_error("笔记尚未保存，输入已保留。")
         return
     page._announce_materials_updated(meeting_id)
 
@@ -1379,7 +1436,7 @@ def save_record_notes(page) -> bool:
     page._ctrl.update_meeting(meeting_id, notes_user=text)
     saved = page._store.get_meeting(meeting_id) if page._store.flush() else None
     if saved is None or saved.notes_user != text:
-        page._set_status("笔记尚未保存，输入已保留。")
+        announce_materials_unsaved(page, "笔记尚未保存，输入已保留。")
         return False
     page._drafts.record_notes_dirty = False
     if timer is not None:

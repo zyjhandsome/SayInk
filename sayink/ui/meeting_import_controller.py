@@ -575,7 +575,6 @@ class MeetingImportController:
         h._pending_media_import_path = str(path)
         h._media_import_started = time.monotonic()
         self._reset_eta()
-        h._import_owns_detail = True
         h._media_import_title = (title or path.stem).strip()
         h._media_progress_text = "正在读取音频…"
         self.clear_import_live()
@@ -642,6 +641,12 @@ class MeetingImportController:
                 feedback.setText("正在录会，导入进度在结束后可到会议列表查看。")
                 feedback.show()
             h._import_owns_detail = False
+            return
+        closer = getattr(h, "_close_materials_dialog", None)
+        if callable(closer) and not closer():
+            dialog = getattr(h, "_materials_dialog", None)
+            if dialog is not None and dialog.isVisible():
+                dialog.show_save_error("会议资料尚未保存，输入已保留。")
             return
         if h._stack.currentIndex() != PAGE_BROWSE:
             h._stack.setCurrentIndex(PAGE_BROWSE)

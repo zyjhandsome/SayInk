@@ -542,21 +542,60 @@ class TestMeetingControllerAndPagePolish:
             assert ctrl.store.flush()
 
             page.show_meeting(rec.id)
+            page._materials_toggle.click()
+            assert page._materials_dialog.isVisible()
             marks_html = page._record_marks.toHtml()
             assert "ts:0" in marks_html
             assert "ts:9" in marks_html
 
-            # Clicking mark at 9.2s jumps to segment 1 (offset 9000ms).
+            # Clicking mark at 9.2s jumps to segment 1 (offset 9000ms) and closes the dialog.
             page._record_marks.anchorClicked.emit(QUrl("ts:9"))
             assert page._content_stack.currentWidget() is page._transcript_view
             assert page._transcript_highlight == 1
             assert tok.HIGHLIGHT_BG.lower() in page._transcript_view.toHtml().lower()
+            assert not page._materials_dialog.isVisible()
 
             # Clicking early mark at 0.5s (before first segment at 2.0s) clamps to segment 0.
             page._switch_tab(0)
+            page._materials_toggle.click()
+            assert page._materials_dialog.isVisible()
             page._record_marks.anchorClicked.emit(QUrl("ts:0"))
             assert page._content_stack.currentWidget() is page._transcript_view
             assert page._transcript_highlight == 0
+            assert not page._materials_dialog.isVisible()
+        finally:
+            page.deleteLater()
+            ctrl.shutdown()
+            history.close(timeout=2.0)
+
+    def test_record_marks_jump_keeps_dialog_when_save_fails(self, qapp, tmp_path, monkeypatch):
+        history = HistoryStore(db_path=tmp_path / "marks-fail.db")
+        config = Config(config_dir=tmp_path / "cfg-fail")
+        ctrl = MeetingController(config, history, pending_segments=lambda: 0)
+        page = MeetingPage(config, ctrl)
+        try:
+            rec = ctrl.store.create_meeting(title="标记保存失败")
+            history.enqueue(
+                SegmentRecord(
+                    rec.id, 0, rec.started_at + 2000,
+                    raw_text="第一段内容", speaker_id=1, trigger_mode="meeting",
+                    captured_at=rec.started_at + 2000,
+                )
+            )
+            ctrl.store.add_mark(rec.id, 2000, "关键结论")
+            ctrl.store.end_meeting(rec.id, ended_at=rec.started_at + 15_000)
+            assert ctrl.store.flush()
+            page.show_meeting(rec.id)
+            page._switch_tab(0)
+            page._materials_toggle.click()
+            page._record_notes.setPlainText("跳转前未能保存")
+            monkeypatch.setattr(ctrl, "update_meeting", lambda *args, **kwargs: None)
+            monkeypatch.setattr(ctrl.store, "flush", lambda timeout=10: False)
+            page._record_marks.anchorClicked.emit(QUrl("ts:2"))
+            assert page._materials_dialog.isVisible()
+            assert page._record_notes.toPlainText() == "跳转前未能保存"
+            assert page._content_stack.currentIndex() == 0
+            assert page._transcript_highlight != 0
         finally:
             page.deleteLater()
             ctrl.shutdown()

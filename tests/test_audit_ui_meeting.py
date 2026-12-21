@@ -131,6 +131,7 @@ def test_c10_materials_default_collapsed_and_zero_overlap_across_sizes(tmp_path,
         )
         controller.store.update_meeting(rec.id, notes_user="重点关注蓝牙耳机通信端点回环。")
         controller.store.add_mark(rec.id, 12_000, "关键结论")
+        controller.store.end_meeting(rec.id, ended_at=rec.started_at + 60_000)
         for i in range(6):
             history.enqueue(
                 SegmentRecord(
@@ -159,41 +160,129 @@ def test_c10_materials_default_collapsed_and_zero_overlap_across_sizes(tmp_path,
         p.show_meeting(rec.id)
         _settle(6)
 
-        # Default collapsed when viewing saved meeting
+        # Default summary only: the detail column must not host the materials form.
         assert p._materials.isVisible()
-        assert not p._materials_toggle.isChecked()
-        assert not p._materials_scroll.isVisible()
-        assert "展开会议资料（" in p._materials_toggle.text()
-        assert p._notes_view.height() >= 200
+        assert "会议资料（" in p._materials_toggle.text()
+        assert "展开" not in p._materials_toggle.text()
+        assert not p._participants_edit.isVisible()
+        assert not p._materials_agenda.isVisible()
+        assert not p._record_notes.isVisible()
+        assert not p._record_marks.isVisible()
+        default_notes_h = p._notes_view.height()
+        default_stack_h = p._content_stack.height()
+        # Ended-meeting chrome at 880×580 already left the reading area at 148px
+        # before this change; 1024×680 still keeps the original 200px collapsed bar.
+        if size[0] >= 1024:
+            assert default_notes_h >= 200
+            assert default_stack_h >= 200
+        else:
+            assert default_notes_h >= 140
+            assert default_stack_h >= 140
 
-        # No overlap among visible vertical children in detail pane (collapsed)
         _assert_no_overlap(
             [p._detail_title, p._detail_meta, p._materials, p._tab_bar, p._tab_tools, p._content_stack],
-            f"detail_collapsed_{theme}_{size}",
+            f"detail_summary_{theme}_{size}",
         )
 
-        # Expand materials: adaptive _record_notes height (not hardcoded 96) and 0px overlap
         p._materials_toggle.click()
         _settle(6)
-        assert p._materials_toggle.isChecked()
-        assert p._materials_scroll.isVisible()
-        assert p._record_notes.maximumHeight() <= 84
-        assert p._content_stack.height() >= 130
+        dialog = p._materials_dialog
+        assert dialog is not None and dialog.isVisible()
+        assert dialog.isModal()
+        assert p._participants_edit.isVisible()
+        assert p._materials_agenda.isVisible()
+        assert p._record_notes.isVisible()
+        assert p._record_marks.isVisible()
+        assert p._participants_edit.window() is dialog
+        assert p._materials_agenda.window() is dialog
+        assert p._record_notes.window() is dialog
+        assert "张三" in p._participants_edit.text()
+        assert "音频管线可靠性" in p._materials_agenda.toPlainText()
+        assert "蓝牙耳机" in p._record_notes.toPlainText()
+        assert "关键结论" in p._record_marks.toPlainText()
+        assert dialog.isAncestorOf(p._participants_edit)
+        assert dialog.isAncestorOf(p._materials_agenda)
+        assert dialog.isAncestorOf(p._record_notes)
+        assert dialog.isAncestorOf(p._record_marks)
+        assert not p._detail_pane.isAncestorOf(p._participants_edit)
+        assert not p._detail_pane.isAncestorOf(p._materials_agenda)
+        assert not p._detail_pane.isAncestorOf(p._record_notes)
+        assert not p._detail_pane.isAncestorOf(p._record_marks)
+        assert p._notes_view.height() >= default_notes_h
+        assert p._content_stack.height() >= default_stack_h
 
         _assert_no_overlap(
-            [
-                p._materials_agenda,
-                p._materials_marks_label,
-                p._record_marks,
-                p._materials_notes_label,
-                p._record_notes,
-            ],
-            f"materials_expanded_{theme}_{size}",
-        )
-        _assert_no_overlap(
             [p._detail_title, p._detail_meta, p._materials, p._tab_bar, p._tab_tools, p._content_stack],
-            f"detail_expanded_{theme}_{size}",
+            f"detail_dialog_open_{theme}_{size}",
         )
+
+        p._participants_edit.setText("张三, 李四")
+        p._save_participants()
+        dialog.close()
+        _settle(6)
+        assert not dialog.isVisible()
+        assert "参会人" in p._materials_toggle.text()
+        assert not p._participants_edit.isVisible()
+        assert not p._detail_pane.isAncestorOf(p._participants_edit)
+        # Saving materials shows the existing regenerate status banner, which can
+        # take a strip of height; the form itself must stay out of the reading column.
+        assert p._content_stack.height() >= 140
+        assert p._notes_view.height() >= 140
+    finally:
+        win.hide()
+        win.close()
+        win.deleteLater()
+        cfg._save_timer.stop()
+        controller.shutdown()
+        history.close(timeout=2.0)
+
+
+def test_compact_single_pane_keeps_materials_summary_only(tmp_path, monkeypatch):
+    _stub_unused_settings_builders(monkeypatch)
+    cfg = Config(config_dir=tmp_path / "cfg")
+    cfg.set("llm.api_url", "http://localhost:11434/v1")
+    cfg.set("llm.model_name", "local-model")
+    history = HistoryStore(db_path=tmp_path / "history.db")
+    controller = MeetingController(cfg, history, pending_segments=lambda: 0)
+    app = QApplication.instance()
+    win = MainWindow(cfg, history, meeting=controller)
+    try:
+        rec = controller.store.create_meeting(
+            title="窄窗单栏会议",
+            participants="张三",
+            agenda="确认范围",
+        )
+        controller.store.update_meeting(rec.id, notes_user="窄窗笔记")
+        controller.store.add_mark(rec.id, 12_000, "关键结论")
+        controller.store.end_meeting(rec.id, ended_at=rec.started_at + 60_000)
+        history.flush()
+        win.show_page("meeting")
+        apply_theme(app, mode="light", surfaces=[win, win._settings, win._history, win._meeting])
+        win.resize(640, 580)
+        win.show()
+        p = win._meeting
+        p.show_meeting(rec.id)
+        for _ in range(6):
+            QApplication.processEvents()
+        assert win.width() < 680
+        assert p.is_compact_single_pane
+        assert p._materials.isVisible()
+        assert "会议资料（" in p._materials_toggle.text()
+        assert not p._participants_edit.isVisible()
+        assert not p._materials_agenda.isVisible()
+        assert not p._record_notes.isVisible()
+        assert not p._record_marks.isVisible()
+        p._materials_toggle.click()
+        for _ in range(6):
+            QApplication.processEvents()
+        dialog = p._materials_dialog
+        assert dialog is not None and dialog.isVisible()
+        assert p._participants_edit.window() is dialog
+        assert "张三" in p._participants_edit.text()
+        assert "确认范围" in p._materials_agenda.toPlainText()
+        assert "窄窗笔记" in p._record_notes.toPlainText()
+        assert "关键结论" in p._record_marks.toPlainText()
+        assert not p._detail_pane.isAncestorOf(p._participants_edit)
     finally:
         win.hide()
         win.close()

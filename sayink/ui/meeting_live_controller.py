@@ -489,6 +489,9 @@ class MeetingLiveController:
         h = self._host
         if not h._save_detail_drafts():
             return
+        closer = getattr(h, "_close_materials_dialog", None)
+        if callable(closer) and not closer():
+            return
         h._audio_player.stop()
         if h._ctrl.is_active:
             self.enter_live()
@@ -857,6 +860,9 @@ class MeetingLiveController:
         from sayink.ui import meeting_page as mp
 
         h = self._host
+        closer = getattr(h, "_close_materials_dialog", None)
+        if callable(closer) and not closer():
+            return
         self._clear_start_card_after_begin()
         record = h._ctrl.current
         meeting_id = record.id if record is not None else ""

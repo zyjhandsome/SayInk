@@ -50,6 +50,9 @@ class MeetingPageDelegates:
         self._live_ui.position_live_new_msg_btn()
 
     def _enter_live(self) -> None:
+        closer = getattr(self, "_close_materials_dialog", None)
+        if callable(closer) and not closer():
+            return
         self._live_ui.enter_live()
 
     def _sync_live_state(self) -> None:
@@ -79,12 +82,17 @@ class MeetingPageDelegates:
             return
         if not self._save_detail_drafts(announce=True):
             return
+        closer = getattr(self, "_close_materials_dialog", None)
+        if callable(closer) and not closer():
+            return
         self._audio_player.stop()
         self._stack.setCurrentIndex(PAGE_LIVE)
 
     def prepare_to_start_meeting(self) -> bool:
         if not self.flush_all_drafts(sync=True):
-            self._set_status("会议资料尚未保存，请先保存后再开始。")
+            from sayink.ui.meeting_workspace_chrome import announce_materials_unsaved
+
+            announce_materials_unsaved(self, "会议资料尚未保存，请先保存后再开始。")
             return False
         player = getattr(self, "_audio_player", None)
         if player is not None and callable(getattr(player, "stop", None)):
@@ -234,7 +242,9 @@ class MeetingPageDelegates:
             return True
         if not self._ctrl.update_meeting(meeting_id, participants=text) or not self._store.flush():
             edit.setModified(True)
-            self._set_status("参会人尚未保存，输入已保留。")
+            from sayink.ui.meeting_workspace_chrome import announce_materials_unsaved
+
+            announce_materials_unsaved(self, "参会人尚未保存，输入已保留。")
             return False
         edit.setModified(False)
         self._announce_materials_updated(meeting_id)
@@ -252,7 +262,9 @@ class MeetingPageDelegates:
             return True
         if not self._ctrl.update_meeting(meeting_id, agenda=text) or not self._store.flush():
             edit.document().setModified(True)
-            self._set_status("议程尚未保存，输入已保留。")
+            from sayink.ui.meeting_workspace_chrome import announce_materials_unsaved
+
+            announce_materials_unsaved(self, "议程尚未保存，输入已保留。")
             return False
         edit.document().setModified(False)
         self._announce_materials_updated(meeting_id)
@@ -532,6 +544,9 @@ class MeetingPageDelegates:
         return self._live_ui.build_live()
 
     def show_start_card(self, *, reset: bool = False) -> None:
+        closer = getattr(self, "_close_materials_dialog", None)
+        if callable(closer) and not closer():
+            return
         self._live_ui.show_start_card(reset=reset)
 
     def reset_start_card(self) -> None:
